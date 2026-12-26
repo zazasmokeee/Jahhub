@@ -6,13 +6,20 @@ local Players=game:GetService("Players"); local RS=game:GetService("ReplicatedSt
 local LP=Players.LocalPlayer; local R=RS.PraxDeckbuilder.Remotes
 local PS=LP.PlayerScripts; local APC=require(PS.ActionPayloadControls)
 local OPTIONS="RenpoAuto_options.json"; local C={enabled=true,fastCombat=true}
+local TRAIL_FILE="RenpoAuto_trail.log"
 pcall(function() local d=game:GetService("HttpService"):JSONDecode(readfile(OPTIONS)); if type(d)=="table" then for k in pairs(C) do if type(d[k])==type(C[k]) then C[k]=d[k] end end end end)
 local S={running=true,last="Starting…",actions=0,plays=0,endTurns=0,rooms=0,rewards=0,errors=0,seq=0,mode="?",floor=0,hp=0,maxHp=0,gold=0,turn=0,energy=0,hand=0,incoming=0,lastActAt=0,history={}}
 local SESSION=tostring(LP.UserId).."-auto-"..tostring(os.time())
 local PlayerGui=LP:WaitForChild("PlayerGui")
 if type(C.autoLobby)~="boolean" then C.autoLobby=true end
 local function save() pcall(function() writefile(OPTIONS,game:GetService("HttpService"):JSONEncode(C)) end) end
-local function note(t) S.last=t; table.insert(S.history,1,os.date("%H:%M:%S").." "..t); while #S.history>16 do table.remove(S.history) end end
+local function note(t)
+    S.last=t; local line=os.date("%H:%M:%S").." "..t; table.insert(S.history,1,line); while #S.history>60 do table.remove(S.history) end
+    if not pcall(appendfile,TRAIL_FILE,line.."\n") then
+        local old=""; local ok,prev=pcall(readfile,TRAIL_FILE); if ok and type(prev)=="string" then old=prev end
+        pcall(writefile,TRAIL_FILE,old..line.."\n")
+    end
+end
 local function clone(t) if type(t)~="table" then return t end local r={}; for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function uiVisible(d)
     local p=d
@@ -205,7 +212,11 @@ local function rewardStep(st)
     send("FinishReward",{}); note("Reward finished → continue run"); return
 end
 local function roomType(st,idx)
-    local fl=st.floor or (st.map and st.map.floor) or 1; local rooms=(st.map and st.map.floors and st.map.floors[fl]) or (st.map and st.map.floors and st.map.floors[tostring(fl)]) or {}
+    -- st.floor is the last room the player entered. On the route map,
+    -- st.map.floor is the NEXT row that available indices refer to. Reading
+    -- st.floor first graded the previous row and could send a 4 HP player
+    -- into a fight beside an available campfire.
+    local fl=(st.map and tonumber(st.map.floor)) or tonumber(st.floor) or 1; local rooms=(st.map and st.map.floors and st.map.floors[fl]) or (st.map and st.map.floors and st.map.floors[tostring(fl)]) or {}
     local direct=rooms[idx] or rooms[tostring(idx)]; if type(direct)=="table" and direct.type then return direct.type end
     for _,r in pairs(rooms) do if type(r)=="table" and ((tonumber(r.column) or tonumber(r.index) or 0)==tonumber(idx)) then return r.type or "?" end end
     return "?"
@@ -215,15 +226,28 @@ local function chooseRoomIndex(st)
     for k,v in pairs((st.map and st.map.available) or {}) do local n=tonumber(v) or tonumber(k); if n then choices[#choices+1]=n end end
     table.sort(choices)
     if #choices==0 then return nil end
-    local hp=tonumber(st.hp) or 0; local mx=tonumber(st.maxHp) or 100; local fl=tonumber(st.floor) or 0
+    local hp=tonumber(st.hp) or 0; local mx=tonumber(st.maxHp) or 100; local fl=tonumber(st.map and st.map.floor) or tonumber(st.floor) or 0
     local total=tonumber(st.totalFloor) or (((tonumber(st.act) or 1)-1)*16+fl)
     local ratio=hp/math.max(1,mx); local dangerous=total>=20; local needRest=ratio<0.55 or (dangerous and ratio<0.70)
-    local best=choices[1]; local bs=-1e9
+    local best=choices[1]; local bs=-1e9; local details={}
     for _,idx in ipairs(choices) do local ty=roomType(st,idx); local sc=0
-        if ty=="rest" then sc=needRest and 180 or ((ratio<0.78) and 28 or 20) elseif ty=="treasure" then sc=80 elseif ty=="shop" then sc=((tonumber(st.gold) or 0)>=50) and 55 or 10 elseif ty=="event" then sc=40 elseif ty=="combat" then sc=30 elseif ty=="elite" then sc=(ratio>0.72) and 35 or 5 elseif ty=="boss" then sc=90 end
+        if ty=="rest" then sc=needRest and 180 or ((ratio<0.78) and 28 or 20)
+        elseif ty=="treasure" then sc=80
+        elseif ty=="shop" then sc=((tonumber(st.gold) or 0)>=50) and 55 or 10
+        elseif ty=="event" then sc=40
+        elseif ty=="combat" then sc=30
+        elseif ty=="elite" then sc=(ratio>0.72) and 35 or 5
+        elseif ty=="boss" then sc=90 end
+        -- When hurt, treat non-rest rooms as damage-avoidance choices too.
+        -- Rest stays first; if none is offered, prefer treasure/shop/event
+        -- over another fight rather than walking straight into an NPC.
+        if needRest and ty~="rest" then
+            if ty=="treasure" then sc=85 elseif ty=="shop" then sc=70 elseif ty=="event" then sc=35 elseif ty=="combat" then sc=5 elseif ty=="elite" then sc=-15 elseif ty=="boss" then sc=-20 end
+        end
+        details[#details+1]=tostring(idx)..":"..ty.."="..tostring(sc)
         if sc>bs then bs=sc; best=idx end
     end
-    return best
+    return best,table.concat(details,", ")
 end
 local function step()
     if not C.enabled then S.last="Paused by toggle."; return end
@@ -300,8 +324,8 @@ local function step()
         for i,c in ipairs(runes) do local text=string.lower(tostring(c.name or "").." "..tostring(c.desc or "")); local sc=0; if text:find("upgrade") then sc=sc+100 end; if text:find("max hp") or text:find("heal") then sc=sc+60 end; if text:find("transform") then sc=sc+30 end; if sc>pickS then pickI,pickS=i,sc end end
         send("ChooseStartingRune",{index=pickI}); note("Act boon: choose #"..pickI.." "..tostring(runes[pickI] and runes[pickI].name or ""))
     elseif st.mode=="map" then
-        local idx=chooseRoomIndex(st); if not idx then S.last="Map has no available room."; return end
-        local ty=roomType(st,idx); send("ChooseRoom",{index=idx}); S.rooms=S.rooms+1; note("ChooseRoom "..tostring(idx).." ["..ty.."]")
+        local idx,details=chooseRoomIndex(st); if not idx then S.last="Map has no available room."; return end
+        local ty=roomType(st,idx); send("ChooseRoom",{index=idx}); S.rooms=S.rooms+1; note("ChooseRoom "..tostring(idx).." ["..ty.."] hp "..tostring(st.hp).."/"..tostring(st.maxHp).." row "..tostring(st.map and st.map.floor).." {"..tostring(details).."}")
     elseif st.mode=="battle" and b then
         if b.playerTurn==false or b.partyTurnReady==true then S.last="Waiting for turn / party."; return end
         local req=b.pendingCardRequirement
