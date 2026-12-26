@@ -1,1 +1,2529 @@
+--!nocheck
+-- Fall of Constellia Hub for Jah Hub.
+-- Place-aware client dashboard + manual-toggle combat utilities + box-only ESP.
+-- No auto-join, teleport, item ESP, tracers, or server exploit is included.
 
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local Stats = game:GetService("Stats")
+local TweenService = game:GetService("TweenService")
+local LocalPlayer = Players.LocalPlayer
+local OPTIONS_FILE = "ConstelliaHub_options.json"
+local OPTIONS_BACKUP_FILE = "ConstelliaHub_options.backup.json"
+local LEARNER_FILE = "ConstelliaHub_learner_profiles.json"
+local LOG_FILE = "ConstelliaHub.log"
+local ENV = (typeof(getgenv) == "function" and getgenv()) or _G
+local MODE = (game.PlaceId == 81290194894543) and "SETUP" or ((game.PlaceId == 71318493069893) and "GAMEPLAY" or "UNKNOWN")
+
+local DEFAULTS = {
+    AutoSwing = false, AutoParry = false, AutoMantra = false, ESP = false,
+    SwingInterval = 0.45, MantraInterval = 1.25,
+    ParryLead = 0.14, MultiHitFollowups = 4,
+    ParryRange = 18, ParryRangeVisualizer = true,
+    HotkeyAutoSwing = "F6", HotkeyAutoParry = "F7", HotkeyAutoMantra = "F8", HotkeyPanic = "F9", HotkeyESP = "F10", HotkeyHUD = true,
+    ESPBoxColor = "#ef4444", ESPTextColor = "#f5f5f5", ESPHealthColor = "#22dc5f", ParryRingColor = "#ffaa37",
+    LearnerParry = false, LearnerPanel = true, LearnerProfiles = "", LegacyRestoreLearner = false,
+    LearnerTrainingBot = false, TrainingBotStandDistance = 6,
+    APBuilderMarkers = "{}", APBuilderAnimations = "{}", APBuilderSelected = "", APBuilderIgnored = "{}", APBuilderKnown = "{}",
+    UiTransparency = 0,
+}
+local CONFIG = {}
+for k, v in pairs(DEFAULTS) do CONFIG[k] = v end
+-- Executing the hub again replaces the old instance before reloading options.
+-- This avoids two dashboards/hotkey listeners staying alive side by side.
+local previousHub = ENV.ConstelliaHub
+if type(previousHub) == "table" and type(previousHub.stop) == "function" then
+    local okStop = pcall(previousHub.stop, "re-executed — reloading")
+    if not okStop and ENV.ConstelliaHub == previousHub then ENV.ConstelliaHub = nil end
+    task.wait(0.12)
+end
+local logLines = {}
+
+local function log(fmt, ...)
+    local ok, msg = pcall(string.format, fmt, ...)
+    if not ok then msg = tostring(fmt) end
+    local line = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(msg))
+    logLines[#logLines + 1] = line
+    if #logLines > 200 then table.remove(logLines, 1) end
+    pcall(writefile, LOG_FILE, table.concat(logLines, "\n"))
+    pcall(print, "[ConstelliaHub] " .. tostring(msg))
+end
+
+local savingOptions, saveOptionsAgain = false, false
+local function saveOptions()
+    if savingOptions then saveOptionsAgain = true; return end
+    savingOptions = true
+    repeat
+        saveOptionsAgain = false
+        local ok, encoded = pcall(HttpService.JSONEncode, HttpService, CONFIG)
+        if ok and type(encoded) == "string" then
+            -- Redundant copy first: if the game closes mid-write the other file survives.
+            pcall(writefile, OPTIONS_BACKUP_FILE, encoded)
+            pcall(writefile, OPTIONS_FILE, encoded)
+            if State then State.lastSaveClock = os.clock() end
+        end
+    until not saveOptionsAgain
+    savingOptions = false
+end
+local function loadOptions()
+    for _, path in ipairs({ OPTIONS_FILE, OPTIONS_BACKUP_FILE }) do
+        pcall(function()
+        if typeof(isfile) == "function" and isfile(path) then
+            local saved = HttpService:JSONDecode(readfile(path))
+            if type(saved) == "table" then
+                for k, default in pairs(DEFAULTS) do
+                    if type(saved[k]) == type(default) then
+                        if type(default) == "number" then
+                            local n = tonumber(saved[k]); if n and n == n then CONFIG[k] = n end
+                        elseif type(default) == "string" then
+                            -- Hotkeys/colors are short, but LearnerProfiles is a
+                            -- full JSON array and must never be truncated. Only
+                            -- accept it after its own JSON validation passes.
+                            if k == "LearnerProfiles" or k == "APBuilderMarkers" or k == "APBuilderAnimations" or k == "APBuilderIgnored" or k == "APBuilderKnown" then
+                                local okP, parsedP = pcall(HttpService.JSONDecode, HttpService, saved[k])
+                                if okP and type(parsedP) == "table" then CONFIG[k] = saved[k] end
+                            elseif k == "APBuilderSelected" then
+                                CONFIG[k] = tostring(saved[k]):sub(1, 64)
+                            else
+                                CONFIG[k] = tostring(saved[k]):sub(1, 48)
+                            end
+                        else
+                            CONFIG[k] = saved[k] == true
+                        end
+                    end
+                end
+            end
+        end
+        end)
+        local okCheck, parsed = pcall(function() return HttpService:JSONDecode(readfile(path)) end)
+        if okCheck and type(parsed) == "table" then break end
+    end
+end
+loadOptions()
+if CONFIG.LearnerParry == true then CONFIG.AutoParry = false; CONFIG.LegacyRestoreLearner = false end
+
+local function normalizeHexColor(value)
+    local s = tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("^#", "")
+    if not s:match("^%x%x%x%x%x%x$") then return nil end
+    return "#" .. s:lower()
+end
+local function parseHexColor(value)
+    local s = normalizeHexColor(value); if not s then return nil end
+    return Color3.fromRGB(tonumber(s:sub(2, 3), 16), tonumber(s:sub(4, 5), 16), tonumber(s:sub(6, 7), 16))
+end
+local COLOR_FALLBACKS = { ESPBoxColor = Color3.fromRGB(239, 68, 68), ESPTextColor = Color3.fromRGB(245, 245, 245), ESPHealthColor = Color3.fromRGB(34, 220, 95), ParryRingColor = Color3.fromRGB(255, 170, 55) }
+local State
+local function refreshCustomColors()
+    for key, fallback in pairs(COLOR_FALLBACKS) do State.colors[key] = parseHexColor(CONFIG[key]) or fallback end
+end
+
+State = {
+    running = true,
+    threads = {}, conns = {}, ui = {}, uiIgnoreUntil = 0,
+    stats = { swings = 0, mantras = 0, parryAlerts = 0, parries = 0, hitsTaken = 0, feints = 0, lateAlerts = 0, blockedNoEvent = 0, outOfRange = 0 },
+    parry = { pending = {}, profiles = {}, lastOutcome = "Auto parry is off.", lastProfileKey = nil, forcingBlock = false },
+    esp = { gui = nil, boxes = {}, count = 0, offscreen = 0 },
+    hud = { gui = nil, rows = {}, lastUpdate = 0 },
+    parryRangeVisual = { folder = nil, parts = {}, radius = 0 },
+    colors = {},
+    learner = { profiles = {}, active = {}, watch = nil, animWatch = {}, animWatchReady = false, animCandidates = {}, ignoreAnimationUntil = {}, animMotion = {}, lastMessage = "Animation learner is off.", panel = {}, counters = { attempts = 0, parries = 0, dodges = 0, blocks = 0, hits = 0 } },
+    trainingBot = { active = false, targetName = nil, targetUserId = nil, distance = nil, lastProgressAt = 0, lastProgressPos = nil, path = nil, pathIndex = 1, pathTarget = nil, pathAt = 0, pathBusy = false, deprioritizeUntil = {}, lastAttemptCount = 0, lastAttemptAt = 0 },
+    builder = { observed = {}, markers = {}, ignored = {}, knownPick = {}, selectedId = nil, time = 0, lastObservedId = nil },
+    crosshairGui = nil,
+    net = { rtt = 0.05, baseline = 0.05, jitter = 0, spikeUntil = 0, samples = 0 },
+    lastSwingAt = 0, lastMantraAt = 0, lastMantraName = "",
+    character = nil, humanoid = nil, healthConn = nil,
+}
+local HUB_ENV = ENV
+refreshCustomColors()
+local okEffectReplicator, effectReplicatorModule = pcall(require, RS:FindFirstChild("EffectReplicator"))
+if okEffectReplicator and type(effectReplicatorModule) == "table" then State.effectReplicator = effectReplicatorModule end
+local function saveBuilderMarkers()
+    local ok, encoded = pcall(HttpService.JSONEncode, HttpService, State.builder.markers)
+    if ok then CONFIG.APBuilderMarkers = encoded; saveOptions() end
+end
+local function saveBuilderIgnored()
+    local ok, encoded = pcall(HttpService.JSONEncode, HttpService, State.builder.ignored)
+    local okK, encodedK = pcall(HttpService.JSONEncode, HttpService, State.builder.knownPick)
+    if ok then CONFIG.APBuilderIgnored = encoded
+        if okK then CONFIG.APBuilderKnown = encodedK end
+        saveOptions()
+    end
+end
+local function loadBuilderMarkers()
+    State.builder.markers = {}
+    pcall(function()
+        local data = HttpService:JSONDecode(tostring(CONFIG.APBuilderMarkers or "{}"))
+        if type(data) ~= "table" then return end
+        for id, list in pairs(data) do
+            if type(list) == "table" then
+                local clean = {}
+                for _, v in ipairs(list) do if type(v) == "number" and v >= 0 then clean[#clean + 1] = v end end
+                table.sort(clean); if #clean > 0 then State.builder.markers[tostring(id)] = clean end
+            end
+        end
+    end)
+    State.builder.observed = {}
+    pcall(function()
+        local data = HttpService:JSONDecode(tostring(CONFIG.APBuilderAnimations or "{}"))
+        if type(data) == "table" then
+            for id, info in pairs(data) do
+                if type(info) == "table" then
+                    State.builder.observed[tostring(id)] = { length = tonumber(info.length) or 0, weapon = tostring(info.weapon or "?"), enemy = tostring(info.enemy or ""), lastSeen = tonumber(info.lastSeen) or 0 }
+                end
+            end
+        end
+    end)
+    State.builder.selectedId = tostring(CONFIG.APBuilderSelected or "") ~= "" and tostring(CONFIG.APBuilderSelected) or nil
+    if not State.builder.selectedId then
+        for id in pairs(State.builder.markers) do State.builder.selectedId = id; CONFIG.APBuilderSelected = id; break end
+    end
+    State.builder.ignored = {}
+    pcall(function()
+        local data = HttpService:JSONDecode(tostring(CONFIG.APBuilderIgnored or "{}"))
+        if type(data) == "table" then for id, flag in pairs(data) do if flag then State.builder.ignored[tostring(id)] = true end end end
+    end)
+    State.builder.knownPick = {}
+    pcall(function()
+        local data = HttpService:JSONDecode(tostring(CONFIG.APBuilderKnown or "{}"))
+        if type(data) == "table" then for id, flag in pairs(data) do if flag then State.builder.knownPick[tostring(id)] = true end end end
+    end)
+    for id in pairs(State.builder.markers) do State.builder.knownPick[id] = true end
+    for id in pairs(State.builder.ignored) do State.builder.knownPick[id] = true end
+end
+local function builderIsIgnored(id)
+    return State.builder.ignored[tostring(id)] == true
+end
+local function parryCooldownActive()
+    -- A successful parry refreshes the player's parry availability. Clear the
+    -- stale local prediction cooldown for the immediately following hit so the
+    -- learner keeps parrying instead of dodge-falling back after a success.
+    if State.learner.parrySuccessResetAt and os.clock() - State.learner.parrySuccessResetAt < 0.80 then
+        return false, "successful parry refreshed parry"
+    end
+    if State.effectReplicator then
+        local ok, effect = pcall(function() return State.effectReplicator:FindEffect("ParryCool") end)
+        if ok then return effect ~= nil, "game ParryCool" end
+    end
+    -- Only a fallback when the game module is unavailable. Normally we read
+    -- the replicated ParryCool effect from the player's EffectReplicator.
+    return os.clock() < (State.learner.parryCooldownUntil or 0), "fallback timer"
+end
+
+local function safeCall(fn, ...)
+    local r = table.pack(pcall(fn, ...))
+    return r[1], r[2]
+end
+local function releaseOverrides()
+    local kb = State.keyBinds
+    if kb then
+        pcall(kb.ForceActionUp, "Block")
+        pcall(kb.ForceActionUp, "LightAttack")
+    end
+    State.parry.forcingBlock = false
+end
+-- WindUI keeps four global ScreenGuis in gethui(), separate from the visible
+-- Window object. Window:Destroy() alone leaves those behind (one full leaked
+-- set per re-execution). Keep the library handle and remove all four, plus
+-- scan away orphan Constellia copies created by older hub builds.
+local function hiddenGuiParent()
+    local ok, p = pcall(function() if type(gethui) == "function" then return gethui() end end)
+    if ok and typeof(p) == "Instance" then return p end
+    local okCore, p2 = pcall(function() return game:GetService("CoreGui") end)
+    if okCore and typeof(p2) == "Instance" then return p2 end
+    return nil
+end
+local function isConstelliaWindUI(gui)
+    if not gui:IsA("ScreenGui") or gui.Name ~= "WindUI" then return false end
+    local win = gui:FindFirstChild("Window")
+    if not win then return false end
+    for _, d in ipairs(win:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text == "Constellia Hub" then return true end
+    end
+    return false
+end
+local function unloadWindUIArtifacts()
+    local lib = State.windUI
+    if type(lib) == "table" then
+        for _, field in ipairs({ "ScreenGui", "NotificationGui", "DropdownGui", "TooltipGui" }) do
+            local g = lib[field]
+            if typeof(g) == "Instance" then pcall(function() g:Destroy() end) end
+        end
+        State.windUI = nil
+    end
+    local parent = hiddenGuiParent()
+    if not parent then return end
+    local removedOwned = false
+    for _, c in ipairs(parent:GetChildren()) do
+        if isConstelliaWindUI(c) then pcall(function() c:Destroy() end); removedOwned = true end
+    end
+    if removedOwned then
+        local otherWindUIMain = false
+        for _, c in ipairs(parent:GetChildren()) do if c.Name == "WindUI" then otherWindUIMain = true end end
+        if not otherWindUIMain then
+            for _, c in ipairs(parent:GetChildren()) do
+                if c.Name == "WindUI/Notifications" or c.Name == "WindUI/Dropdowns" or c.Name == "WindUI/Tooltips" then pcall(function() c:Destroy() end) end
+            end
+        end
+    end
+end
+local function stopHub(reason)
+    if not State.running then return end
+    State.running = false
+    releaseOverrides()
+    do
+        local bc = State.character or LocalPlayer.Character
+        local bh = bc and bc:FindFirstChildOfClass("Humanoid")
+        if bh then pcall(function() bh:Move(Vector3.zero, false) end) end
+    end
+    for _, c in ipairs(State.conns) do pcall(function() c:Disconnect() end) end
+    State.conns = {}
+    local cur = coroutine.running()
+    for _, t in ipairs(State.threads) do if t ~= cur then pcall(task.cancel, t) end end
+    State.threads = {}
+    if State.esp.gui then pcall(function() State.esp.gui:Destroy() end); State.esp.gui = nil end
+    if State.crosshairGui then pcall(function() State.crosshairGui:Destroy() end); State.crosshairGui = nil end
+    if State.parryRangeVisual.folder then pcall(function() State.parryRangeVisual.folder:Destroy() end); State.parryRangeVisual.folder = nil; State.parryRangeVisual.parts = {} end
+    if State.hud.gui then pcall(function() State.hud.gui:Destroy() end); State.hud.gui, State.hud.frame, State.hud.rows = nil, nil, {} end
+    if State.learner.panel.gui then pcall(function() State.learner.panel.gui:Destroy() end); State.learner.panel = {} end
+    if State.ui.window then pcall(function() State.ui.window:Destroy() end); State.ui.window = nil end
+    unloadWindUIArtifacts()
+    saveOptions()
+    log("stopped (%s)", tostring(reason or "manual"))
+    if HUB_ENV.ConstelliaHub and HUB_ENV.ConstelliaHub.state == State then HUB_ENV.ConstelliaHub = nil end
+end
+local function spawnTracked(fn, ...)
+    local args = table.pack(...)
+    local thread = task.spawn(function() fn(table.unpack(args, 1, args.n)) end)
+    State.threads[#State.threads + 1] = thread
+    return thread
+end
+local function setDesc(key, text)
+    local w = State.ui[key]
+    if w and type(w.SetDesc) == "function" then pcall(w.SetDesc, w, tostring(text or "")) end
+end
+local function isAliveChar(c, h)
+    return c and h and c.Parent ~= nil and h.Parent ~= nil and h.Health > 0
+end
+local function currentCharacter()
+    local c = LocalPlayer.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    State.character, State.humanoid = c, h
+    return c, h
+end
+local function characterRequests()
+    local c = currentCharacter()
+    local handler = c and c:FindFirstChild("CharacterHandler")
+    return handler and handler:FindFirstChild("Requests")
+end
+
+--==============================================================
+-- Live state readers (dashboard and parry timing hints)
+--==============================================================
+local function parseToolStats(tool)
+    local info = { display = tool:GetAttribute("DisplayName") or tool.Name, duration = nil, swingSpeed = nil }
+    local ok, rich = pcall(function() return tool:GetAttribute("RichStats") end)
+    if ok and type(rich) == "string" then
+        local d = rich:match("Attack Duration:%s*([%d%.]+)s")
+        local s = rich:match("Swing Speed:%s*([%d%.]+)x")
+        info.duration = tonumber(d); info.swingSpeed = tonumber(s)
+    end
+    return info
+end
+local function weaponInfo(character, player)
+    player = player or Players:GetPlayerFromCharacter(character)
+    local containers = { character, player and player:FindFirstChild("Backpack") }
+    for _, cont in pairs(containers) do
+        if cont then
+            for _, tool in ipairs(cont:GetChildren()) do
+                if tool:IsA("Tool") then
+                    local ok, rich = pcall(function() return tool:GetAttribute("RichStats") end)
+                    if ok and type(rich) == "string" and (rich:find("Damage:") or tool.Name == "Weapon") then
+                        local info = parseToolStats(tool); info.tool = tool; return info
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+local function pronounInfo()
+    local function val(c, name)
+        local o = c and c:FindFirstChild(name); return o and o.Value or nil
+    end
+    local c = currentCharacter()
+    if not c then return {} end
+    return {
+        armor = tonumber(val(c, "Armor")), armorMax = tonumber(val(c, "Armor") and c.Armor.MaxValue),
+        blood = tonumber(val(c, "Blood")), bloodMax = tonumber(val(c, "Blood") and c.Blood.MaxValue),
+        ether = tonumber(val(c, "Ether")), etherMax = tonumber(val(c, "Ether") and c.Ether.MaxValue),
+        breakMeter = tonumber(val(c, "BreakMeter")), breakMax = tonumber(val(c, "BreakMeter") and c.BreakMeter.MaxValue),
+        water = tonumber(val(c, "Water")), waterMax = tonumber(val(c, "Water") and c.Water.MaxValue),
+        reservoir = tonumber(val(c, "Reservoir")), reservoirMax = tonumber(val(c, "Reservoir") and c.Reservoir.MaxValue),
+    }
+end
+local function mantraList()
+    local out, seen = {}, {}
+    local p = LocalPlayer
+    for _, cont in pairs({ p.Character, p:FindFirstChild("Backpack") }) do
+        if cont then
+            for _, tool in ipairs(cont:GetChildren()) do
+                if tool:IsA("Tool") and not seen[tool.Name] and not tool:FindFirstChild("Ritual") and not tool:FindFirstChild("TalentTool") then
+                    if tool.Name:match("^Mantra:") or tool.Name:match("^Utility:") or tool:FindFirstChild("Mantra") or tool:FindFirstChild("Utility") then
+                        seen[tool.Name] = true; out[#out + 1] = tool
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+local function prettyMantra(tool)
+    local name = tool.Name
+    local inner = name:match("{{(.-)}}") or name:match("^Mantra:(.*)$") or name
+    return inner:gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+--==============================================================
+-- Network adaptation for parry timing
+--==============================================================
+local function samplePing()
+    local p = LocalPlayer
+    local rtt = nil
+    pcall(function() rtt = tonumber(p:GetNetworkPing()) end)
+    pcall(function()
+        local ms = tonumber(Stats.Network.ServerStatsItem["Data Ping"]:GetValue())
+        if ms then rtt = math.max(rtt or 0, ms / 1000) end
+    end)
+    rtt = math.clamp(rtt or 0.05, 0.005, 0.6)
+    local n = State.net
+    n.samples = n.samples + 1
+    if n.samples == 1 then n.rtt, n.baseline = rtt, rtt else
+        n.rtt = n.rtt * 0.80 + rtt * 0.20
+        n.baseline = n.baseline * 0.985 + rtt * 0.015
+    end
+    local spread = math.max(0, n.rtt - n.baseline)
+    n.jitter = math.max(n.jitter * 0.90, spread)
+    if rtt > n.baseline * 1.6 + 0.035 then n.spikeUntil = os.clock() + 0.8 end
+end
+local function parryLead(totalLeadBase)
+    local n = State.net
+    -- RTT is round trip; guard must reach the server early enough to be inside
+    -- the parry window rather than only starting after the hit arrives.
+    local up = math.clamp(n.rtt * 0.5, 0.008, 0.14)
+    local jitter = math.clamp(n.jitter, 0, 0.10)
+    local lagBonus = os.clock() < n.spikeUntil and math.clamp(n.rtt * 0.35, 0.02, 0.12) or 0
+    return math.clamp(totalLeadBase + up + jitter * 0.8 + lagBonus, 0.06, 0.36)
+end
+
+--==============================================================
+-- Combat workers / KeyBinds input injection
+--==============================================================
+local kbOK, KeyBinds = pcall(require, RS:WaitForChild("KeyBinds", 8))
+if kbOK and type(KeyBinds) == "table" then State.keyBinds = KeyBinds else State.keyBinds = nil end
+
+local function forceTap(action, hold)
+    local kb = State.keyBinds
+    if not kb or not State.running then return false end
+    local ok = pcall(kb.ForceActionDown, action)
+    if not ok then return false end
+    task.delay(hold, function()
+        if State.keyBinds then pcall(State.keyBinds.ForceActionUp, action) end
+    end)
+    return true
+end
+
+local function autoSwingTick()
+    while State.running do
+        task.wait(0.035)
+        if CONFIG.AutoSwing and isAliveChar(currentCharacter()) and not UIS:GetFocusedTextBox() then
+            if State.parry.forcingBlock then
+                -- Do not swing through a parry tap.
+            elseif os.clock() - State.lastSwingAt >= math.max(0.2, tonumber(CONFIG.SwingInterval) or 0.45) then
+                State.lastSwingAt = os.clock()
+                if forceTap("LightAttack", 0.055) then State.stats.swings = State.stats.swings + 1 end
+            end
+        end
+    end
+end
+
+local function autoMantraTick()
+    while State.running do
+        task.wait(0.05)
+        if CONFIG.AutoMantra and isAliveChar(currentCharacter()) and not UIS:GetFocusedTextBox() and not State.parry.forcingBlock then
+            if os.clock() - State.lastMantraAt >= math.max(0.4, tonumber(CONFIG.MantraInterval) or 1.25) then
+                local list = mantraList()
+                if #list > 0 then
+                    State.mantraCursor = ((State.mantraCursor or 0) % #list) + 1
+                    local tool = list[State.mantraCursor]
+                    local req = characterRequests()
+                    if req and req:FindFirstChild("MantraUse") then
+                        State.lastMantraAt = os.clock()
+                        local ok = pcall(function() req.MantraUse:FireServer(tool.Name) end)
+                        if ok then
+                            State.stats.mantras = State.stats.mantras + 1
+                            State.lastMantraName = prettyMantra(tool)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function stopTrainingBotMovement()
+    local c, h = currentCharacter()
+    local root = c and c:FindFirstChild("HumanoidRootPart")
+    if h and root then
+        pcall(function() h:Move(Vector3.zero, false); h:MoveTo(root.Position) end)
+    end
+    State.trainingBot.active = false; State.trainingBot.targetName = nil; State.trainingBot.distance = nil
+    State.trainingBot.lastProgressPos = nil; State.trainingBot.lastProgressAt = 0; State.trainingBot.moveDirection = nil
+    State.trainingBot.path = nil; State.trainingBot.pathIndex = 1; State.trainingBot.pathTarget = nil; State.trainingBot.pathAt = 0
+end
+
+local function ensureTrainingWeaponOut(c, h)
+    local tb = State.trainingBot
+    local held = c and c:FindFirstChild("Weapon")
+    if held and held:IsA("Tool") then
+        if tb.weaponOut ~= true then tb.weaponOut = true; tb.equippedWeapon = held.Name end
+        return true
+    end
+    tb.weaponOut = false
+    local now = os.clock()
+    if now - (tb.lastWeaponAttempt or 0) < 0.8 then return false end
+    tb.lastWeaponAttempt = now
+    local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+    local weaponTool = bp and bp:FindFirstChild("Weapon")
+    if weaponTool and weaponTool:IsA("Tool") then
+        local ok = pcall(function() h:EquipTool(weaponTool) end)
+        tb.lastWeaponAttemptOk = ok
+    end
+    return false
+end
+
+local function learnerTrainingBotTick()
+    local pathService = game:GetService("PathfindingService")
+    while State.running do
+        task.wait(0.18)
+        local activeNow = CONFIG.LearnerTrainingBot == true and CONFIG.LearnerParry == true
+        if not activeNow then
+            if State.trainingBot.active then stopTrainingBotMovement() end
+        else
+            local c, h = currentCharacter()
+            local root = c and c:FindFirstChild("HumanoidRootPart")
+            if isAliveChar(c, h) and root and root:IsA("BasePart") then
+                local tb = State.trainingBot
+                tb.active = true
+                ensureTrainingWeaponOut(c, h)
+                if State.parry.forcingBlock then
+                    tb.moveDirection = Vector3.zero
+                    pcall(function() h:Move(Vector3.zero, false) end)
+                else
+                    local bestName, bestRoot, bestDist, bestUserId = nil, nil, math.huge, nil
+                    local fallbackName, fallbackRoot, fallbackDist, fallbackUserId = nil, nil, math.huge, nil
+                    local selectNow = os.clock()
+                    for _, pl in ipairs(Players:GetPlayers()) do
+                        if pl ~= LocalPlayer then
+                            local oc = pl.Character
+                            if oc and oc:IsDescendantOf(workspace) then
+                                local oh = oc:FindFirstChildOfClass("Humanoid")
+                                local oroot = oc:FindFirstChild("HumanoidRootPart")
+                                if oh and oroot and oh.Health > 0 and oroot:IsA("BasePart") then
+                                    local d = (oroot.Position - root.Position).Magnitude
+                                    if d < fallbackDist then fallbackName, fallbackRoot, fallbackDist, fallbackUserId = pl.DisplayName, oroot, d, pl.UserId end
+                                    if (tb.deprioritizeUntil[pl.UserId] or 0) <= selectNow and d < bestDist then bestName, bestRoot, bestDist, bestUserId = pl.DisplayName, oroot, d, pl.UserId end
+                                end
+                            end
+                        end
+                    end
+                    if not bestName and fallbackName then
+                        tb.deprioritizeUntil = {}
+                        bestName, bestRoot, bestDist, bestUserId = fallbackName, fallbackRoot, fallbackDist, fallbackUserId
+                    end
+                    if bestUserId ~= tb.targetUserId then
+                        tb.path = nil; tb.pathIndex = 1; tb.pathBusy = false
+                        tb.pathGeneration = (tb.pathGeneration or 0) + 1
+                        tb.lastAttemptCount = State.learner.counters.attempts
+                        tb.lastAttemptAt = os.clock()
+                    end
+                    tb.targetName = bestName; tb.targetUserId = bestUserId
+                    tb.distance = bestRoot and bestDist or nil
+                    if bestRoot then
+                        local desired = math.clamp(tonumber(CONFIG.TrainingBotStandDistance) or 6, 3, 30)
+                        local now = os.clock()
+                        if State.learner.counters.attempts ~= tb.lastAttemptCount then
+                            tb.lastAttemptCount = State.learner.counters.attempts
+                            tb.lastAttemptAt = now
+                        end
+                        local idleTarget = bestDist <= desired + 1 and now - (tb.lastAttemptAt or now) > 8
+                        if idleTarget then
+                            -- Target is not producing any parry attempts (AFK or peaceful).
+                            -- Rotate to the next-nearest viable player for a while.
+                            tb.deprioritizeUntil[bestUserId] = now + 15
+                            -- Keep the old name/id until the very next 0.18s tick
+                            -- selects its replacement (no "no target" flicker).
+                            tb.path = nil; tb.pathBusy = false; tb.pathGeneration = (tb.pathGeneration or 0) + 1
+                            tb.moveDirection = Vector3.zero
+                            pcall(function() h:Move(Vector3.zero, false) end)
+                            State.learner.lastMessage = "Training bot: target produced no parry attempts for 8s — rotating to next nearest player."
+                        elseif bestDist > desired + 0.5 then
+                            -- PathfindingService for real navigation around walls/props.
+                            -- A new path is requested at most once per second or when
+                            -- the moving target drifts >4 studs from the old goal.
+                            local staleTarget = not tb.pathTarget or (tb.pathTarget - bestRoot.Position).Magnitude > 4
+                            if not tb.pathBusy and (now - (tb.pathAt or 0) > 1.0 or staleTarget) then
+                                tb.pathBusy = true
+                                local gen = tb.pathGeneration or 0
+                                local start, goal = root.Position, bestRoot.Position
+                                task.spawn(function()
+                                    local okPath, waypoints = pcall(function()
+                                        local path = pathService:CreatePath({ AgentRadius = 2.4, AgentHeight = 5.5, AgentCanJump = true, AgentCanClimb = true, WaypointSpacing = 4 })
+                                        path:ComputeAsync(start, goal)
+                                        if path.Status == Enum.PathStatus.Success then return path:GetWaypoints() end
+                                        return nil
+                                    end)
+                                    if (tb.pathGeneration or 0) == gen then
+                                        tb.path = okPath and waypoints or nil
+                                        tb.pathIndex = 1; tb.pathAt = os.clock(); tb.pathTarget = goal; tb.pathBusy = false
+                                    end
+                                end)
+                            end
+                            local dir, usedPath
+                            if type(tb.path) == "table" and #tb.path > 0 then
+                                local idx = math.clamp(tb.pathIndex or 1, 1, #tb.path)
+                                while idx < #tb.path do
+                                    local pd = (tb.path[idx].Position - root.Position) * Vector3.new(1, 0, 1)
+                                    if pd.Magnitude < 2.5 then idx = idx + 1 else break end
+                                end
+                                tb.pathIndex = idx
+                                local wp = tb.path[idx]
+                                if wp then
+                                    if wp.Action == Enum.PathWaypointAction.Jump and tb.lastJumpWaypoint ~= idx then
+                                        tb.lastJumpWaypoint = idx
+                                        pcall(function() h.Jump = true end)
+                                    end
+                                    local dx, dz = wp.Position.X - root.Position.X, wp.Position.Z - root.Position.Z
+                                    local mag = math.sqrt(dx * dx + dz * dz)
+                                    if mag > 0.05 then dir = Vector3.new(dx, 0, dz) / mag; usedPath = true end
+                                end
+                            end
+                            if not dir then
+                                local dx, dz = bestRoot.Position.X - root.Position.X, bestRoot.Position.Z - root.Position.Z
+                                local mag = math.sqrt(dx * dx + dz * dz)
+                                dir = mag > 0.01 and Vector3.new(dx, 0, dz) / mag or Vector3.zero
+                            end
+                            tb.moveDirection = dir
+                            -- Jump over a low obstacle directly ahead (ignore our own body).
+                            if dir.Magnitude > 0.1 then
+                                local rp = RaycastParams.new(); rp.FilterType = Enum.RaycastFilterType.Exclude; rp.FilterDescendantsInstances = { c }
+                                local hit = workspace:Raycast(root.Position + Vector3.new(0, 1.6, 0), dir * 4.5, rp)
+                                if hit and now - (tb.lastObstacleJump or 0) > 0.65 then
+                                    tb.lastObstacleJump = now
+                                    pcall(function() h.Jump = true end)
+                                end
+                            end
+                            -- Stuck recovery: even if pathfinding returns a partial path,
+                            -- jump, discard it, and recompute from the new position.
+                            if not tb.lastProgressPos or (root.Position - tb.lastProgressPos).Magnitude > 0.8 then
+                                tb.lastProgressPos = root.Position; tb.lastProgressAt = now
+                            elseif now - tb.lastProgressAt > 0.65 then
+                                pcall(function() h.Jump = true end)
+                                tb.lastProgressAt = now; tb.path = nil; tb.pathAt = 0; tb.pathBusy = false
+                                tb.pathGeneration = (tb.pathGeneration or 0) + 1
+                            end
+                        else
+                            -- Stay nearby and face them; if they move > desired+0.5 follow again.
+                            tb.moveDirection = Vector3.zero
+                            tb.path = nil; tb.pathBusy = false; tb.pathGeneration = (tb.pathGeneration or 0) + 1
+                            h:Move(Vector3.zero, false)
+                            tb.lastProgressPos = root.Position; tb.lastProgressAt = now
+                        end
+                    else
+                        tb.moveDirection = Vector3.zero; tb.path = nil; tb.pathBusy = false
+                        tb.pathGeneration = (tb.pathGeneration or 0) + 1
+                        h:Move(Vector3.zero, false)
+                    end
+                end
+            else
+                tb.active = false
+            end
+        end
+    end
+end
+
+local function applyTrainingBotMovement()
+    local tb = State.trainingBot
+    if not CONFIG.LearnerTrainingBot or not CONFIG.LearnerParry or not tb.active or State.parry.forcingBlock then return end
+    local dir = tb.moveDirection
+    if dir == nil then return end
+    local c = LocalPlayer.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    if h and h.Health > 0 then
+        -- false = world-space direction. Run every RenderStepped/Heartbeat so
+        -- it wins over the game's input controller which continuously sets
+        -- Humanoid.MoveDirection from WASD (zero while we hold no real keys).
+        pcall(function() h:Move(dir, false) end)
+    end
+end
+
+--==============================================================
+-- Adaptive auto parry
+--==============================================================
+local function profileFor(enemy, weapon)
+    local player = Players:GetPlayerFromCharacter(enemy)
+    local key = tostring(player and player.UserId or enemy.Name) .. "|" .. tostring(weapon and weapon.display or "unknown")
+    local p = State.parry.profiles[key]
+    if not p then
+        local estimate = 0.50
+        if weapon and weapon.swingSpeed and weapon.swingSpeed > 0.1 then
+            -- SwingTiming.Get: Startup + Freeze(0.2) + ToHit, divided by swing speed.
+            estimate = math.clamp(0.50 / weapon.swingSpeed, 0.22, 0.95)
+        end
+        p = { key = key, name = player and player.DisplayName or enemy.Name, weapon = weapon and weapon.display or "unknown", delay = estimate, gap = 0.24, lead = DEFAULTS.ParryLead, samples = 0, successes = 0, hits = 0, unresolved = 0, locked = (weapon == nil) }
+        State.parry.profiles[key] = p
+    elseif weapon and (p.weapon == "unknown" or p.locked) then
+        p.weapon = weapon.display; p.locked = false
+        if weapon.swingSpeed and weapon.swingSpeed > 0.1 then p.delay = math.clamp(0.50 / weapon.swingSpeed, 0.22, 0.95) end
+    end
+    return p
+end
+local function updateProfile(profile, observedDelay, success)
+    profile.samples = profile.samples + 1
+    local alpha = profile.samples <= 2 and 0.70 or 0.38
+    profile.delay = math.clamp(profile.delay * (1 - alpha) + observedDelay * alpha, 0.12, 1.3)
+    if success then profile.successes = profile.successes + 1 else profile.hits = profile.hits + 1 end
+end
+local function parryDistanceTo(enemy)
+    local c = currentCharacter()
+    local myRoot = c and c:FindFirstChild("HumanoidRootPart")
+    local enemyRoot = enemy and enemy:FindFirstChild("HumanoidRootPart")
+    if not myRoot or not enemyRoot then return nil end
+    local d = enemyRoot.Position - myRoot.Position
+    return Vector3.new(d.X, 0, d.Z).Magnitude
+end
+local function pendingEntries()
+    local out = {}
+    for k, v in pairs(State.parry.pending) do out[#out + 1] = v end
+    return out
+end
+local function cancelParry(enemy, why)
+    local any = false
+    for k, v in pairs(State.parry.pending) do
+        if v.enemy == enemy then State.parry.pending[k] = nil; any = true end
+    end
+    if any then State.parry.lastOutcome = string.format("Feint detected — cancelled %s. No block wasted on the fake swing.", tostring(why or "SwingAlert ClearAlert")) end
+    return any
+end
+local function nextFollowup(intent, profile, now)
+    if intent.stage > math.clamp(math.floor(tonumber(CONFIG.MultiHitFollowups) or 4), 0, 8) then
+        State.parry.pending[intent.id] = nil
+        return
+    end
+    local lead = parryLead(profile.lead)
+    intent.guardAt = math.max(now + math.max(0.015, profile.gap - lead), (intent.holdUntil or now) + 0.014)
+    intent.holdFor = math.clamp(lead + 0.085, 0.09, 0.36)
+    intent.expiresAt = now + profile.gap + 0.38
+end
+local function onParryOutcome(success, source)
+    local now = os.clock()
+    local best
+    for _, intent in pairs(State.parry.pending) do
+        if intent.lastGuardAt and now - intent.lastGuardAt < 0.9 then
+            if not best or intent.lastGuardAt > best.lastGuardAt then best = intent end
+        end
+    end
+    if not best then return end
+    local obs = now - best.alertAt
+    local profile = State.parry.profiles[best.profileKey]
+    if not profile then return end
+    if success then State.stats.parries = State.stats.parries + 1 else State.stats.hitsTaken = State.stats.hitsTaken + 1 end
+    if not best.firstImpactAt then
+        best.firstImpactAt = now
+        updateProfile(profile, obs, success)
+        State.parry.lastOutcome = string.format("%s %s — impact arrived %.0f ms after alert; learned delay %.0f ms, %d parry sample(s).",
+            success and "PARRY!" or "Hit landed — timing updated.", profile.name, obs * 1000, profile.delay * 1000, profile.samples)
+        State.parry.lastProfileKey = profile.key
+    else
+        local gap = now - best.firstImpactAt
+        if gap > 0.06 and gap < 0.75 then
+            profile.gap = profile.gap * 0.65 + gap * 0.35
+        end
+        State.parry.lastOutcome = string.format("%s %s — %s follow-up hit #%d at %.0f ms gap; learned multi-hit gap %.0f ms.",
+            success and "PARRY!" or "Follow-up hit landed.", profile.name, success and "parried" or "took", best.stage, gap * 1000, profile.gap * 1000)
+    end
+    log("%s", State.parry.lastOutcome)
+    best.stage = best.stage + 1
+    nextFollowup(best, profile, now)
+end
+
+--==============================================================
+-- Animation-keyed auto parry learner (parry / dodge only)
+--==============================================================
+local function learnerLabel(p)
+    if p.parries >= 2 and (p.confidence or 0) >= 0.75 then return "PARRY CONFIRMED" end
+    if p.parries >= 1 then return "PARRY — learning" end
+    if p.lastOutcome == "block" then return "EARLY — adjusting" end
+    if p.lastOutcome == "hit" then return "LATE — adjusting" end
+    return "LEARNING"
+end
+local function saveLearnerProfiles()
+    local list = {}
+    for id, p in pairs(State.learner.profiles) do
+        list[#list + 1] = { id = id, weapon = p.weapon, delay = p.delay, gap = p.gap, parryOffset = p.parryOffset, timingMs = p.timingMs, learnStepMs = p.learnStepMs, lastDir = p.lastDir, failStreak = p.failStreak or 0, attempts = p.attempts, parries = p.parries, dodges = p.dodges, blocks = p.blocks, hits = p.hits, consecutiveHits = p.consecutiveHits, preferDodge = p.preferDodge, confidence = p.confidence, label = p.label, lastOutcome = p.lastOutcome, parryConfirmed = p.parryConfirmed, dodgeConfirmed = p.dodgeConfirmed, extraHits = p.extraHits or 0 }
+    end
+    local ok, encoded = pcall(HttpService.JSONEncode, HttpService, list)
+    if ok and type(encoded) == "string" then
+        CONFIG.LearnerProfiles = encoded
+        -- Separate profile file is a second recovery copy in addition to the
+        -- main/backup options files.
+        pcall(writefile, LEARNER_FILE, encoded)
+        saveOptions()
+    end
+end
+local function loadLearnerProfiles()
+    local candidates = {}
+    if type(CONFIG.LearnerProfiles) == "string" and CONFIG.LearnerProfiles ~= "" then candidates[#candidates + 1] = CONFIG.LearnerProfiles end
+    local okF, rawFile = pcall(readfile, LEARNER_FILE); if okF and type(rawFile) == "string" then candidates[#candidates + 1] = rawFile end
+    local okB, rawBackup = pcall(readfile, OPTIONS_BACKUP_FILE)
+    if okB and type(rawBackup) == "string" then
+        local okDec, saved = pcall(HttpService.JSONDecode, HttpService, rawBackup)
+        if okDec and type(saved) == "table" and type(saved.LearnerProfiles) == "string" then candidates[#candidates + 1] = saved.LearnerProfiles end
+    end
+    local list = nil
+    for _, raw in ipairs(candidates) do
+        local ok, parsed = pcall(HttpService.JSONDecode, HttpService, raw)
+        if ok and type(parsed) == "table" and (not list or #parsed > #list) then list = parsed end
+    end
+    if type(list) ~= "table" or #list == 0 then return false end
+    State.learner.profiles, State.learner.counters = {}, { attempts = 0, parries = 0, dodges = 0, blocks = 0, hits = 0 }
+    pcall(function()
+        for _, r in ipairs(list) do
+            if type(r) == "table" and type(r.id) == "string" then
+                State.learner.profiles[r.id] = {
+                    id = r.id, weapon = tostring(r.weapon or "?"), delay = tonumber(r.delay) or 0.5, gap = tonumber(r.gap) or 0.24, parryOffset = tonumber(r.parryOffset) or 0,
+                    attempts = tonumber(r.attempts) or 0, parries = tonumber(r.parries) or 0, dodges = tonumber(r.dodges) or 0, blocks = tonumber(r.blocks) or 0, hits = tonumber(r.hits) or 0,
+                    consecutiveHits = tonumber(r.consecutiveHits) or 0, preferDodge = false, confidence = tonumber(r.confidence) or 0, lastOutcome = tostring(r.lastOutcome or "new"),
+                    parryConfirmed = r.parryConfirmed == true, dodgeConfirmed = false, extraHits = tonumber(r.extraHits) or 0,
+                    timingMs = tonumber(r.timingMs) or ((tonumber(r.delay) or 0.5) + (tonumber(r.parryOffset) or 0)) * 1000,
+                    learnStepMs = tonumber(r.learnStepMs) or 200, lastDir = type(r.lastDir) == "string" and r.lastDir or nil, failStreak = tonumber(r.failStreak) or 0, lastSeen = 0,
+                }
+                local pp = State.learner.profiles[r.id]; pp.label = learnerLabel(pp)
+                State.learner.counters.attempts = State.learner.counters.attempts + pp.attempts
+                State.learner.counters.parries = State.learner.counters.parries + pp.parries
+                State.learner.counters.dodges = State.learner.counters.dodges + pp.dodges
+                State.learner.counters.blocks = State.learner.counters.blocks + pp.blocks
+                State.learner.counters.hits = State.learner.counters.hits + pp.hits
+            end
+        end
+    end)
+    local okCanon, canonical = pcall(HttpService.JSONEncode, HttpService, list)
+    if okCanon and type(canonical) == "string" then
+        CONFIG.LearnerProfiles = canonical
+        pcall(writefile, LEARNER_FILE, canonical)
+        saveOptions()
+    end
+    return true
+end
+local function learnerProfile(id, weapon)
+    local p = State.learner.profiles[id]
+    if not p then
+        local estimate = 0.50
+        if weapon and weapon.swingSpeed and weapon.swingSpeed > 0.1 then estimate = math.clamp(0.50 / weapon.swingSpeed, 0.22, 0.95) end
+        p = { id = id, weapon = weapon and weapon.display or "unknown", delay = estimate, gap = 0.24, parryOffset = 0, timingMs = estimate * 1000, learnStepMs = 200, lastDir = nil, failStreak = 0, attempts = 0, parries = 0, dodges = 0, blocks = 0, hits = 0, consecutiveHits = 0, preferDodge = false, confidence = 0, lastOutcome = "new", label = "LEARNING", lastSeen = os.clock(), parryConfirmed = false, dodgeConfirmed = false }
+        State.learner.profiles[id] = p
+        State.learner.lastMessage = "New animation discovered: " .. id .. " — testing first parry."
+    end
+    if weapon then p.weapon = weapon.display or p.weapon end
+    return p
+end
+local function captureAnimationId(enemy, weapon)
+    local h = enemy:FindFirstChildOfClass("Humanoid")
+    local animator = h and h:FindFirstChildOfClass("Animator")
+    local best, bestTime = nil, math.huge
+    if animator then
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            local pri, an, tm, ln = track.Priority, track.Animation, track.TimePosition or 0, track.Length or 0
+            if an and string.find(tostring(pri), "Action") and ln >= 0.15 and ln <= 3 and track.IsPlaying then
+                if tm < bestTime then best, bestTime = an.AnimationId, tm end
+            end
+        end
+    end
+    if type(best) == "string" then
+        local numeric = best:match("(%d+)$")
+        if numeric then return numeric, best, bestTime end
+        return best, best, bestTime
+    end
+    return "weapon:" .. tostring(weapon and weapon.display or "unknown"), "no animation track", 0
+end
+local learnerAttemptSerial = 0
+local function learnerStartAttempt(enemy, profile, animationId, now, followup, observedOffset, overrideTimingMs, forceParry)
+    if builderIsIgnored(animationId) then return nil end
+    observedOffset = tonumber(observedOffset) or 0
+    -- Dodge is a cooldown fallback only. Parry is always the preferred learned
+    -- defense; dodge is used only while our last parry attempt is still on the
+    -- game's parry cooldown (e.g. a confirmed follow-up hit in one animation).
+    local onParryCooldown = parryCooldownActive()
+    local action = onParryCooldown and "dodge" or "parry"
+    if forceParry then action = "parry" end
+    local leadBase = math.clamp(tonumber(CONFIG.ParryLead) or 0.14, 0.06, 0.28)
+    local lead = parryLead(leadBase)
+    local trialTimingMs
+    if followup and followup > 0 then trialTimingMs = (profile.gap or 0.24) * 1000
+    else trialTimingMs = tonumber(profile.timingMs) or ((tonumber(profile.delay) or 0.5) + (tonumber(profile.parryOffset) or 0)) * 1000 end
+    if tonumber(overrideTimingMs) then trialTimingMs = tonumber(overrideTimingMs) end
+    local delay = trialTimingMs / 1000
+    local guardAt = now + delay - lead - observedOffset
+    if guardAt < now + 0.008 then guardAt = now + 0.008 end
+    learnerAttemptSerial = learnerAttemptSerial + 1
+    local id = "L" .. learnerAttemptSerial
+    local holdTime = forceParry and 0.16 or (action == "parry" and math.clamp((now + delay + 0.24 - observedOffset) - guardAt, 0.10, 0.48) or 0.09)
+    local intent = { id = id, enemy = enemy, profileId = animationId, action = action, alertAt = now - observedOffset, guardAt = guardAt, deadline = now + delay + 0.34 - observedOffset, holdFor = holdTime, followup = followup or 0, trialTimingMs = trialTimingMs, manual = forceParry == true }
+    if followup and followup > 0 then intent.prevImpactAt = now end
+    State.learner.active[id] = intent
+    profile.attempts = profile.attempts + 1
+    State.learner.counters.attempts = State.learner.counters.attempts + 1
+    State.learner.lastMessage = string.format("%s %s #%d — %s at id %s (trial timing %.1f ms, ping lead %.0f ms, next press in %.0f ms)", followup and "Follow-up" or "Seen", profile.weapon, profile.attempts, action == "dodge" and "DODGE (parry cooldown)" or "PARRY", animationId, trialTimingMs, lead * 1000, math.max(0, guardAt - now) * 1000)
+    return intent
+end
+local function learnerScheduleBuilderMarkers(enemy, profile, animationId, now, observedOffset)
+    if builderIsIgnored(animationId) then return true end
+    local marks = State.builder.markers[animationId]
+    if type(marks) ~= "table" or #marks == 0 then return false end
+    local scheduled = 0
+    for i, marker in ipairs(marks) do
+        if marker >= observedOffset - 0.03 then
+            local intent = learnerStartAttempt(enemy, profile, animationId, now, 0, observedOffset, marker * 1000, true)
+            intent.manual = true; intent.markerIndex = i
+            scheduled = scheduled + 1
+        end
+    end
+    if scheduled > 0 then
+        State.learner.lastMessage = string.format("AP Builder executed %d manual parry marker(s) for animation %s.", scheduled, animationId)
+        return true
+    end
+    return false
+end
+
+local learnerRecordOutcome -- forward declaration for follow-up scheduling
+local function learnerResolve(intent, outcome)
+    if not intent or not State.learner.active[intent.id] then return end
+    State.learner.active[intent.id] = nil
+    local p = State.learner.profiles[intent.profileId]; if not p then return end
+    local c = State.learner.counters
+    local now = os.clock()
+    p.lastOutcome = outcome
+    local observed = now - intent.alertAt
+    local cdActiveNow, cdSourceNow = parryCooldownActive()
+    State.learner.lastCooldownSnapshot = { outcome = outcome, active = cdActiveNow, source = cdSourceNow, at = now }
+    -- Release the forced Block override the instant a parry succeeds, or
+    -- when the hit has already landed. Task.delay still owns a later release,
+    -- but without this the guard would visibly remain held after a parry.
+    if (outcome == "parry" or outcome == "hit") and State.keyBinds then
+        pcall(State.keyBinds.ForceActionUp, "Block")
+        State.parry.forcingBlock = false
+        for _, other in pairs(State.learner.active) do
+            if other ~= intent and other.action == "parry" and other.startedAt and now < other.deadline then State.parry.forcingBlock = true end
+        end
+    end
+    if outcome == "parry" then
+        p.parrySuccessResetAt = nil
+        State.learner.parrySuccessResetAt = now
+        c.parries = c.parries + 1; p.parries = p.parries + 1; p.consecutiveHits = 0; p.preferDodge = false
+        p.confidence = math.clamp((p.confidence or 0) + 0.50, 0, 1)
+        if (intent.followup or 0) == 0 then
+            local oldStep = tonumber(p.learnStepMs) or 200
+            local confidenceRadius = math.max(6.25, 200 * (1 - p.confidence))
+            p.learnStepMs = math.max(6.25, math.min(oldStep * 0.5, confidenceRadius))
+            p.lastDir = nil
+            p.delay = p.timingMs / 1000; p.parryOffset = 0
+            State.learner.lastMessage = string.format("PARRY at %.1f ms for %s. Confidence %.0f%% — %s. Search radius shrunk %.2f → %.2f ms as confidence increased.", intent.trialTimingMs or (p.timingMs or 0), intent.profileId, p.confidence * 100, p.parries >= 2 and "confirming PARRY" or "need another parry to confirm", oldStep, p.learnStepMs)
+        else
+            State.learner.lastMessage = string.format("Follow-up PARRY at %.1f ms for %s. Confidence %.0f%%.", intent.trialTimingMs or 0, intent.profileId, p.confidence * 100)
+        end
+        p.failStreak = 0
+    elseif outcome == "dodge" then
+        c.dodges = c.dodges + 1; p.dodges = p.dodges + 1; p.consecutiveHits = 0
+        State.learner.lastMessage = string.format("Dodge succeeded for %s while parry was on cooldown. Dodge is only the cooldown fallback — parry remains the preferred learned defense.", intent.profileId)
+    elseif outcome == "block" then
+        State.learner.parrySuccessResetAt = nil
+        c.blocks = c.blocks + 1; p.blocks = p.blocks + 1; p.consecutiveHits = 0
+        p.confidence = math.max(0, (p.confidence or 0) - 0.12)
+        if intent.action == "parry" and (intent.followup or 0) == 0 then
+            local before = tonumber(p.timingMs) or 500
+            local step = tonumber(p.learnStepMs) or 200
+            local oldDir = p.lastDir
+            local reason
+            if oldDir == "late" then step = math.max(6.25, step * 0.5); reason = "direction reversed → search radius halved"
+            elseif oldDir == "early" then step = math.min(600, step * 1.5); reason = "consecutive same-direction failures → search radius expanded ×1.5"
+            else reason = "new direction after a success → confidence-sized radius kept" end
+            p.failStreak = (p.failStreak or 0) + 1
+            p.learnStepMs = step
+            p.timingMs = math.clamp(before + step, 150, 1300)
+            p.lastDir = "early"; p.delay = p.timingMs / 1000; p.parryOffset = 0
+            State.learner.lastMessage = string.format("EARLY at %.1f ms — blocked instead of parried. Next adjustment +%.2f ms → try %.1f ms. %s. Failure streak %d, previous direction: %s.", before, step, p.timingMs, reason, p.failStreak, tostring(oldDir or "new"))
+        end
+    elseif outcome == "hit" then
+        State.learner.parrySuccessResetAt = nil
+        c.hits = c.hits + 1; p.hits = p.hits + 1; p.consecutiveHits = p.consecutiveHits + 1
+        if intent.action == "dodge" then
+            State.learner.lastMessage = string.format("Fallback dodge was hit by %s. Parry remains the learned defense and its timing is unchanged; dodge confidence is not learned.", intent.profileId)
+        else
+            p.confidence = math.max(0, (p.confidence or 0) - 0.18)
+            if (intent.followup or 0) == 0 then
+                local before = tonumber(p.timingMs) or 500
+                local step = tonumber(p.learnStepMs) or 200
+                local oldDir = p.lastDir
+                local reason
+                if oldDir == "early" then step = math.max(6.25, step * 0.5); reason = "direction reversed → search radius halved"
+                elseif oldDir == "late" then step = math.min(600, step * 1.5); reason = "consecutive same-direction failures → search radius expanded ×1.5"
+                else reason = "new direction after a success → confidence-sized radius kept" end
+                p.failStreak = (p.failStreak or 0) + 1
+                p.learnStepMs = step
+                p.timingMs = math.clamp(before - step, 150, 1300)
+                p.lastDir = "late"; p.delay = p.timingMs / 1000; p.parryOffset = 0
+                State.learner.lastMessage = string.format("LATE at %.1f ms — you got hit. Next adjustment −%.2f ms → try %.1f ms. %s. Failure streak %d, previous direction: %s.", before, step, p.timingMs, reason, p.failStreak, tostring(oldDir or "new"))
+            else
+                State.learner.lastMessage = string.format("A scheduled follow-up parry was late for %s. Main timing is unchanged; the follow-up gap will be reused.", intent.profileId)
+            end
+        end
+    end
+    p.preferDodge = false; p.dodgeConfirmed = false
+    p.label = learnerLabel(p); p.lastSeen = now; p.parryConfirmed = p.parries >= 2 and p.confidence >= 0.75
+    saveLearnerProfiles()
+    -- Never hold or tap Block again automatically after an outcome. A successful
+    -- parry is the end of this attempt. We only observe quietly in case another
+    -- hit of the same animation lands later; defending it requires a fresh
+    -- attack signal / new attempt.
+    if outcome == "parry" or outcome == "dodge" then
+        State.learner.watch = { enemy = intent.enemy, profileId = intent.profileId, at = now, lastAt = now, expiresAt = now + 0.95 }
+        saveLearnerProfiles()
+    end
+end
+learnerRecordOutcome = learnerResolve
+local function attackerAimingAtMe(enemy)
+    local me = currentCharacter()
+    local myRoot = me and me:FindFirstChild("HumanoidRootPart")
+    local theirRoot = enemy and enemy:FindFirstChild("HumanoidRootPart")
+    if not myRoot or not theirRoot then return false end
+    local dx, dz = myRoot.Position.X - theirRoot.Position.X, myRoot.Position.Z - theirRoot.Position.Z
+    local mag = math.sqrt(dx * dx + dz * dz)
+    if mag < 0.01 then return true end
+    local look = theirRoot.CFrame.LookVector
+    local flat = math.sqrt(look.X * look.X + look.Z * look.Z)
+    if flat < 0.05 then return true end
+    local facing = (look.X * dx + look.Z * dz) / (flat * mag)
+    -- Only treat the animation as aimed at us when the attacker is actually
+    -- oriented toward our character (within ~65 degrees). Outcomes still come
+    -- exclusively from our own ParryHighlight / Health / posture feedback.
+    return facing >= 0.42
+end
+local function learnerOnSwing(payload, now)
+    local enemy = payload.enemy
+    if not enemy or enemy == LocalPlayer.Character then return end
+    if payload.ClearAlert then
+        for id, intent in pairs(State.learner.active) do if intent.enemy == enemy and (intent.followup or 0) == 0 then State.learner.active[id] = nil end end
+        State.learner.lastMessage = "Feint detected for " .. tostring(enemy.Name) .. " — learner cancelled its queued attempt."
+        return
+    end
+    if not isAliveChar(currentCharacter()) then return end
+    local dist = parryDistanceTo(enemy); local rng = math.clamp(tonumber(CONFIG.ParryRange) or 18, 5, 100)
+    if dist and dist > rng then State.learner.lastMessage = string.format("Ignored SwingAlert %.1f studs away (outside %.0f-stud range).", dist, rng); return end
+    local weapon = weaponInfo(enemy, Players:GetPlayerFromCharacter(enemy))
+    local animationId, raw = captureAnimationId(enemy, weapon)
+    if builderIsIgnored(animationId) then
+        local igPlayer = Players:GetPlayerFromCharacter(enemy)
+        if igPlayer then State.learner.animCandidates[tostring(igPlayer.UserId)] = nil end
+        State.learner.lastMessage = string.format("Ignored animation %s — AP skipped (manual ignore list).", tostring(animationId))
+        return
+    end
+    if not attackerAimingAtMe(enemy) then
+        local offPlayer = Players:GetPlayerFromCharacter(enemy)
+        if offPlayer then State.learner.animCandidates[tostring(offPlayer.UserId)] = nil end
+        State.learner.lastMessage = string.format("Ignored %s — attacker is not facing/aiming at me (learner only trains on attacks aimed at me).", tostring(animationId))
+        return
+    end
+    local p = learnerProfile(animationId, weapon)
+    p.lastSeen = now
+    local swPlayer = Players:GetPlayerFromCharacter(enemy)
+    if swPlayer then State.learner.animCandidates[tostring(swPlayer.UserId)] = nil end
+    if State.learner.watch and State.learner.watch.enemy == enemy then State.learner.watch = nil end
+    if learnerScheduleBuilderMarkers(enemy, p, animationId, now, 0) then return end
+    -- replace a previous unresolved attempt by the same attacker
+    for id, intent in pairs(State.learner.active) do if intent.enemy == enemy then State.learner.active[id] = nil end end
+    learnerStartAttempt(enemy, p, animationId, now, 0)
+    State.learner.lastMessage = State.learner.lastMessage .. " (saved from Animator track " .. tostring(raw) .. ")"
+end
+local function learnerOnParryHighlight(now)
+    local best
+    for _, intent in pairs(State.learner.active) do if intent.action == "parry" and intent.startedAt and (not best or intent.startedAt > best.startedAt) then best = intent end end
+    if best then learnerResolve(best, "parry") else State.learner.lastMessage = "ParryHighlight received with no active learner intent." end
+end
+local function learnerOnDamage(now)
+    local best
+    for _, intent in pairs(State.learner.active) do
+        -- Damage can arrive before our scheduled press (proves it was late);
+        -- do not require startedAt.
+        if not best or intent.alertAt > best.alertAt then best = intent end
+    end
+    if best then
+        learnerResolve(best, "hit")
+    else
+        local w = State.learner.watch
+        if w and now <= (w.expiresAt or 0) then
+            local p = State.learner.profiles[w.profileId]
+            local gap = now - (w.lastAt or now)
+            if p and gap > 0.05 and gap < 0.8 then
+                p.extraHits = (tonumber(p.extraHits) or 0) + 1
+                p.gap = p.gap * 0.5 + gap * 0.5
+                p.hits = p.hits + 1; p.consecutiveHits = p.consecutiveHits + 1
+                p.lastOutcome = "followup-hit"; p.lastSeen = now
+                State.learner.counters.hits = State.learner.counters.hits + 1
+                State.learner.lastMessage = string.format("Observed an extra hit %.0f ms after the prior impact for %s — this animation now has %d known follow-up hit(s). No guard was held during observation; next time follow-up parry will be scheduled.", gap * 1000, p.id, p.extraHits)
+                w.lastAt = now; w.expiresAt = now + 0.80
+                saveLearnerProfiles()
+            end
+        end
+    end
+end
+
+-- Mantra / ability watcher. SwingAlert is an authoritative attack signal;
+-- the broad Animator watcher is filtered so only probable new attacks start AP.
+local function learnerAnimationWatcher(now)
+    local c = currentCharacter()
+    local myRoot = c and c:FindFirstChild("HumanoidRootPart")
+    if not myRoot or not isAliveChar(c, c:FindFirstChildOfClass("Humanoid")) then return end
+    local rng = math.clamp(tonumber(CONFIG.ParryRange) or 18, 5, 100)
+
+    -- Confirm a newly seen track after ~65ms. This gives DodgeHighlight a chance
+    -- to arrive and lets us reject dash movement before any Block/Dodge is sent.
+    for uid, cand in pairs(State.learner.animCandidates) do
+        if now - cand.seenAt >= 0.065 then
+            State.learner.animCandidates[uid] = nil
+            if (State.learner.ignoreAnimationUntil[uid] or -1) >= cand.seenAt - 0.02 then
+                State.learner.lastFilteredAnimation = { enemy = cand.name, reason = "dodge/dash highlight", at = now }
+            else
+                local enemy = cand.enemy
+                local h = enemy and enemy:FindFirstChildOfClass("Humanoid")
+                local candRoot = enemy and enemy:FindFirstChild("HumanoidRootPart")
+                local candSliding = candRoot and candRoot:FindFirstChild("Sliding") ~= nil
+                if builderIsIgnored(cand.profileId) then
+                    State.learner.lastFilteredAnimation = { enemy = cand.name, reason = "ignored animation " .. tostring(cand.profileId), at = now }
+                elseif candSliding then
+                    State.learner.lastFilteredAnimation = { enemy = cand.name, reason = "Sliding state on HumanoidRootPart", at = now }
+                elseif isAliveChar(enemy, h) and enemy:IsDescendantOf(workspace) then
+                    local duplicate = false
+                    for _, intent in pairs(State.learner.active) do
+                        if intent.enemy == enemy and now - intent.alertAt < 0.45 then duplicate = true end
+                    end
+                    if not duplicate then
+                        local p = learnerProfile(cand.profileId, cand.weapon); p.lastSeen = now
+                        if State.learner.watch and State.learner.watch.enemy == enemy then State.learner.watch = nil end
+                        local offset = (tonumber(cand.animTime) or 0) + (now - cand.seenAt)
+                        if not learnerScheduleBuilderMarkers(enemy, p, cand.profileId, now, offset) then
+                            learnerStartAttempt(enemy, p, cand.profileId, now, 0, offset)
+                            State.learner.lastMessage = string.format("Action animation watcher detected %s (%s, animation time %.2fs) — %s", cand.profileId, tostring(cand.weapon and cand.weapon.display or "?"), offset, State.learner.lastMessage)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local wasReady = State.learner.animWatchReady == true
+    local seen = {}
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local enemy = player.Character
+            local h = enemy and enemy:FindFirstChildOfClass("Humanoid")
+            local root = enemy and enemy:FindFirstChild("HumanoidRootPart")
+            local animator = h and h:FindFirstChildOfClass("Animator")
+            if h and root and root:IsA("BasePart") and h.Health > 0 and enemy:IsDescendantOf(workspace) and animator then
+                local uid = tostring(player.UserId)
+                local prevMotion = State.learner.animMotion[uid]
+                local moveSpeed = 0
+                if prevMotion and now > prevMotion.at then
+                    local dx, dy, dz = root.Position.X - prevMotion.pos.X, root.Position.Y - prevMotion.pos.Y, root.Position.Z - prevMotion.pos.Z
+                    moveSpeed = math.sqrt(dx * dx + dy * dy + dz * dz) / (now - prevMotion.at)
+                end
+                State.learner.animMotion[uid] = { pos = root.Position, at = now }
+                local velocitySpeed = 0
+                pcall(function() local v = root.AssemblyLinearVelocity; velocitySpeed = math.sqrt(v.X * v.X + v.Z * v.Z) end)
+                local slidingNow = root:FindFirstChild("Sliding") ~= nil
+                local states = State.learner.animWatch[uid] or {}
+                State.learner.animWatch[uid] = states
+                seen[uid] = {}
+                local fresh = false
+                local startedId = nil
+                local observedHere = {}
+                for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                    local an = track.Animation
+                    local tm, ln = track.TimePosition or 0, track.Length or 0
+                    -- Idle/emote loops are normally Loop=true (and usually Idle priority).
+                    if an and track.IsPlaying and track.Looped ~= true and string.find(tostring(track.Priority), "Action") and ln >= 0.15 and ln <= 3 then
+                        local key = tostring(track)
+                        seen[uid][key] = true
+                        local prev = states[key]
+                        local started
+                        if prev then started = tm < prev.lastTime - 0.15 and tm <= 0.22
+                        elseif wasReady then started = tm <= math.max(0.20, math.min(ln * 0.75, 0.8)) end
+                        if started then fresh = true; startedId = an.AnimationId:match("(%d+)$") or an.AnimationId end
+                        observedHere[#observedHere + 1] = { id = an.AnimationId:match("(%d+)$") or an.AnimationId, length = ln, time = tm }
+                        states[key] = { lastTime = tm }
+                    end
+                end
+                do
+                    local odx, odz = root.Position.X - myRoot.Position.X, root.Position.Z - myRoot.Position.Z
+                    if math.sqrt(odx * odx + odz * odz) <= rng and #observedHere > 0 then
+                        local ow = weaponInfo(enemy, player)
+                        for _, obs in ipairs(observedHere) do
+                            local old = State.builder.observed[obs.id]
+                            if not old or math.abs((tonumber(old.length) or 0) - (tonumber(obs.length) or 0)) > 0.01 or tostring(old.weapon or "") ~= tostring(ow and ow.display or "?") then
+                                State.builder.catalogDirty = true
+                            end
+                            State.builder.observed[obs.id] = { length = obs.length, lastSeen = now, weapon = ow and ow.display or "?", enemy = player.Name }
+                        end
+                        if startedId then State.builder.lastObservedId = startedId end
+                    end
+                end
+                if fresh then
+                    local dx, dz = root.Position.X - myRoot.Position.X, root.Position.Z - myRoot.Position.Z
+                    local flatDistance = math.sqrt(dx * dx + dz * dz)
+                    State.learner.watcherSightings = (State.learner.watcherSightings or 0) + 1
+                    State.learner.lastWatcherSighting = { enemy = player.Name, at = now, distance = flatDistance, inRange = flatDistance <= rng }
+                    if flatDistance <= rng then
+                        local isDash = slidingNow or moveSpeed > 70 or velocitySpeed > 70
+                        local isDodging = (State.learner.ignoreAnimationUntil[uid] or -1) >= now - 0.05
+                        if isDash or isDodging then
+                            State.learner.lastFilteredAnimation = { enemy = player.Name, reason = slidingNow and "Sliding state on HumanoidRootPart" or (isDash and string.format("dash speed move=%.0f velocity=%.0f", moveSpeed, velocitySpeed) or "dodge highlight"), at = now }
+                            State.learner.animCandidates[uid] = nil
+                        else
+                            local weapon = weaponInfo(enemy, player)
+                            local animationId, raw, animTime = captureAnimationId(enemy, weapon)
+                            local duplicate = false
+                            for _, intent in pairs(State.learner.active) do
+                                if intent.enemy == enemy and now - intent.alertAt < 0.45 then duplicate = true end
+                            end
+                            if not duplicate and not builderIsIgnored(animationId) and attackerAimingAtMe(enemy) then
+                                State.learner.animCandidates[uid] = { enemy = enemy, name = player.Name, profileId = animationId, weapon = weapon, seenAt = now, animTime = animTime }
+                            elseif builderIsIgnored(animationId) then
+                                State.learner.lastFilteredAnimation = { enemy = player.Name, reason = "ignored animation " .. tostring(animationId), at = now }
+                            elseif not duplicate then
+                                State.learner.lastFilteredAnimation = { enemy = player.Name, reason = "not facing me — animation not aimed at me", at = now }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for uid, states in pairs(State.learner.animWatch) do
+        local nowSeen = seen[uid]
+        if not nowSeen then State.learner.animWatch[uid] = nil
+        else for key in pairs(states) do if not nowSeen[key] then states[key] = nil end end end
+    end
+    State.learner.animWatchReady = true
+end
+local function handleClientEffect(name, payload)
+    if type(payload) ~= "table" then return end
+    local now = os.clock()
+    if CONFIG.LearnerParry then
+        if name == "SwingAlert" then learnerOnSwing(payload, now)
+        elseif name == "ParryHighlight" and payload.enemy == LocalPlayer.Character then learnerOnParryHighlight(now)
+        elseif name == "DodgeHighlight" then
+            if payload.enemy == LocalPlayer.Character then
+                State.learner.lastDodgeSignalAt = now
+            elseif payload.enemy and payload.enemy:IsA("Model") then
+                local dodgePlayer = Players:GetPlayerFromCharacter(payload.enemy)
+                if dodgePlayer then
+                    local uid = tostring(dodgePlayer.UserId)
+                    State.learner.ignoreAnimationUntil[uid] = now + 0.80
+                    State.learner.animCandidates[uid] = nil
+                    State.learner.lastFilteredAnimation = { enemy = dodgePlayer.Name, reason = "DodgeHighlight/dash", at = now }
+                end
+            end
+        end
+        return
+    end
+    if not CONFIG.AutoParry and name ~= "ParryHighlight" then
+        -- Still track incoming alerts in a small raw buffer while disabled so
+        -- the first enabled swing already has a profile hint from this server.
+        if name == "SwingAlert" and type(payload) == "table" and payload.enemy and not payload.ClearAlert then
+            local enemy = payload.enemy
+            if enemy ~= LocalPlayer.Character and enemy:IsDescendantOf(workspace) then
+                local pr = profileFor(enemy, weaponInfo(enemy, Players:GetPlayerFromCharacter(enemy)))
+                pr.seenAlerts = (pr.seenAlerts or 0) + 1
+            end
+        end
+        return
+    end
+    if name == "SwingAlert" then
+        local enemy = payload.enemy
+        if not enemy or enemy == LocalPlayer.Character then return end
+        if payload.ClearAlert then
+            State.stats.feints = State.stats.feints + 1
+            cancelParry(enemy, "feint") ; State.parry.lastOutcome = "Feint read via SwingAlert ClearAlert — cancelled queued tap." ; return
+        end
+        if not CONFIG.AutoParry then return end
+        if not isAliveChar(currentCharacter()) then return end
+        local alertDistance = parryDistanceTo(enemy)
+        local parryRange = math.clamp(tonumber(CONFIG.ParryRange) or 18, 5, 100)
+        if alertDistance and alertDistance > parryRange then
+            State.stats.outOfRange = State.stats.outOfRange + 1
+            State.parry.lastOutcome = string.format("Ignored %s's swing at %.1f studs — outside the %.0f-stud auto parry range.", tostring(enemy.Name), alertDistance, parryRange)
+            return
+        end
+        State.stats.parryAlerts = State.stats.parryAlerts + 1
+        local profile = profileFor(enemy, weaponInfo(enemy, Players:GetPlayerFromCharacter(enemy)))
+        local lead = parryLead(profile.lead)
+        local id = tostring(enemy) .. ":" .. tostring(math.floor(now * 100000))
+        local alertAge = 0
+        local guardAt = now + profile.delay - lead
+        if guardAt <= now + 0.006 then
+            State.stats.lateAlerts = State.stats.lateAlerts + 1
+            guardAt = now + 0.006
+        end
+        local intent = { id = id, enemy = enemy, profileKey = profile.key, alertAt = now, stage = 1, guardAt = guardAt, holdFor = math.clamp(lead + 0.085, 0.09, 0.36), expiresAt = now + profile.delay + 0.45, weapon = profile.weapon }
+        -- One live prediction per attacker. Multiple actual hits are driven by
+        -- nextFollowup() after each parry/damage outcome, not by feint alerts.
+        for k, old in pairs(State.parry.pending) do if old.enemy == enemy then State.parry.pending[k] = nil end end
+        State.parry.pending[id] = intent
+        State.parry.lastOutcome = string.format("%s swings %s at %.1f studs — queued %s block in %.0f ms (learned impact %.0f ms, ping %.0f ms, lead %.0f ms, range %.0f).",
+            profile.name, profile.weapon, alertDistance or -1, profile.locked and "fallback" or "learned", math.max(0, guardAt - now) * 1000, profile.delay * 1000, State.net.rtt * 1000, lead * 1000, parryRange)
+    elseif name == "ParryHighlight" then
+        if payload.enemy == LocalPlayer.Character then onParryOutcome(true, name) end
+    end
+end
+
+local function hookCharacter()
+    State.conns[#State.conns + 1] = LocalPlayer.CharacterAdded:Connect(function(c)
+        local h = c:WaitForChild("Humanoid", 8)
+        State.character, State.humanoid = c, h
+        if State.healthConn then pcall(function() State.healthConn:Disconnect() end); State.healthConn = nil end
+        if h then
+            State.healthConn = h.HealthChanged:Connect(function(health)
+                if health < (h.MaxHealth and math.huge) and State.lastHealth and health < State.lastHealth - 0.01 then
+                    if CONFIG.LearnerParry then learnerOnDamage(os.clock()) elseif CONFIG.AutoParry then onParryOutcome(false, "HealthChanged") end
+                end
+                State.lastHealth = health
+            end)
+        end
+        State.parry.pending = {}
+        releaseOverrides()
+    end)
+    local c, h = currentCharacter()
+    if h then State.lastHealth = h.Health end
+end
+
+local function parrySchedulerTick()
+    local lastPingSample = 0
+    while State.running do
+        task.wait(0.012)
+        if os.clock() - lastPingSample >= 0.10 then lastPingSample = os.clock(); samplePing() end
+        local now = os.clock()
+        if CONFIG.AutoParry then
+            local expired = {}
+            for id, intent in pairs(State.parry.pending) do
+                if now > intent.expiresAt then expired[#expired + 1] = id
+                elseif intent.guardAt and now >= intent.guardAt then
+                    if isAliveChar(currentCharacter()) and not UIS:GetFocusedTextBox() then
+                        intent.lastGuardAt = now
+                        intent.guardAt = nil
+                        intent.holdUntil = now + intent.holdFor
+                        -- Our own ForceAction override must end by a known timer even
+                        -- if the scheduler yields; this is also the cancellation path.
+                        State.parry.forcingBlock = true
+                        forceTap("Block", intent.holdFor)
+                        task.delay(intent.holdFor + 0.005, function()
+                            local stillHeld = false
+                            for _, v in pairs(State.parry.pending) do if v.holdUntil and os.clock() < v.holdUntil then stillHeld = true end end
+                            if not stillHeld then State.parry.forcingBlock = false end
+                        end)
+                    end
+                end
+            end
+            for _, id in ipairs(expired) do
+                local intent = State.parry.pending[id]
+                if intent and not intent.firstImpactAt then
+                    local p = State.parry.profiles[intent.profileKey]
+                    if p then p.unresolved = (p.unresolved or 0) + 1 end
+                    State.stats.blockedNoEvent = State.stats.blockedNoEvent + 1
+                    State.parry.lastOutcome = "Guard window ended with no damage/parry event (miss, i-frame, or already guarded). Profile kept; no timing punishment."
+                end
+                State.parry.pending[id] = nil
+            end
+            local held = false
+            for _, v in pairs(State.parry.pending) do if v.holdUntil and now < v.holdUntil then held = true end end
+            State.parry.forcingBlock = held
+        else
+            if next(State.parry.pending) ~= nil then State.parry.pending = {} end
+        end
+    end
+end
+
+local function learnerTick()
+    local lastAnimationWatch = 0
+    while State.running do
+        task.wait(0.012)
+        State.learner.tickClock = os.clock()
+        local okTick, tickErr = pcall(function()
+        if CONFIG.LearnerParry then
+            local now = os.clock()
+            if now - lastAnimationWatch >= 0.035 then
+                lastAnimationWatch = now
+                local okWatch, watchErr = pcall(learnerAnimationWatcher, now)
+                if not okWatch then
+                    State.learner.lastMessage = "Animation watcher error: " .. tostring(watchErr)
+                    log("animation watcher error: %s", tostring(watchErr))
+                end
+            end
+            for id, intent in pairs(State.learner.active) do
+                if not intent.startedAt and now >= intent.guardAt then
+                    local cc, ch = currentCharacter()
+                    if isAliveChar(cc, ch) and not UIS:GetFocusedTextBox() then
+                        intent.startedAt = now
+                        -- Regular block is only credited when the game actually
+                        -- applies posture/armor pressure. If all three stay flat
+                        -- through deadline this was a miss/too-late attack, NOT
+                        -- an "early" sample.
+                        pcall(function()
+                            intent.preBreak = cc.BreakMeter and tonumber(cc.BreakMeter.Value) or nil
+                            intent.preArmor = cc.Armor and tonumber(cc.Armor.Value) or nil
+                            intent.preStamina = cc.Humanoid and nil
+                        end)
+                        if intent.action == "parry" and not State.effectReplicator then State.learner.parryCooldownUntil = now + 1.5 end
+                        forceTap(intent.action == "dodge" and "Dodge" or "Block", intent.holdFor)
+                    else
+                        State.learner.active[id] = nil
+                    end
+                end
+                if intent.startedAt and now >= intent.deadline and State.learner.active[id] then
+                    if intent.action == "dodge" then
+                        if (State.learner.lastDodgeSignalAt or -999) >= intent.startedAt - 0.05 and State.learner.lastDodgeSignalAt <= now then
+                            learnerResolve(intent, "dodge")
+                        else
+                            State.learner.active[id] = nil
+                            State.learner.lastMessage = "Dodge attempt got no DodgeHighlight — ignored as unresolved (cooldown or input rejected)."
+                        end
+                    else
+                        local cc = currentCharacter()
+                        local postBreak = cc and cc.BreakMeter and tonumber(cc.BreakMeter.Value) or nil
+                        local postArmor = cc and cc.Armor and tonumber(cc.Armor.Value) or nil
+                        local blockPressure = (intent.preBreak and postBreak and postBreak > intent.preBreak + 0.01) or (intent.preArmor and postArmor and postArmor < intent.preArmor - 0.01)
+                        State.learner.lastBlockDelta = { breakBefore = intent.preBreak, breakAfter = postBreak, armorBefore = intent.preArmor, armorAfter = postArmor, blocked = blockPressure == true, profile = intent.profileId }
+                        if blockPressure then
+                            -- Real regular block (posture/armor pressure occurred):
+                            -- this is the reliable "pressed too early" sample.
+                            learnerResolve(intent, "block")
+                        else
+                            State.learner.active[id] = nil
+                            State.learner.lastMessage = string.format("No parry, damage, Armor loss or BreakMeter gain for %s — treated as missed/unconfirmed. Timing and confidence left unchanged.", intent.profileId)
+                        end
+                    end
+                end
+            end
+            local held = false
+            for _, intent in pairs(State.learner.active) do if intent.action == "parry" and intent.startedAt and now < intent.deadline and now < intent.startedAt + intent.holdFor + 0.02 then held = true end end
+            State.parry.forcingBlock = held
+        else
+            if next(State.learner.active) ~= nil then State.learner.active = {} end
+            State.learner.animWatchReady = false
+            State.learner.animCandidates = {}
+        end
+        end)
+        if not okTick then
+            State.learner.lastTickError = tostring(tickErr)
+            State.learner.lastMessage = "Learner tick error: " .. tostring(tickErr)
+            log("learner tick error: %s", tostring(tickErr))
+            task.wait(0.2)
+        end
+    end
+end
+
+--==============================================================
+-- Box-only player ESP (name + HP, no tracers/fill/items)
+--==============================================================
+local function espCleanup()
+    if State.esp.gui then pcall(function() State.esp.gui:Destroy() end) end
+    State.esp.gui = nil; State.esp.boxes = {}; State.esp.count = 0
+end
+local function ensureEspGui()
+    if State.esp.gui and State.esp.gui.Parent then return State.esp.gui end
+    local gui = Instance.new("ScreenGui"); gui.Name = "ConstelliaBoxESP"; gui.IgnoreGuiInset = true; gui.ResetOnSpawn = false; gui.DisplayOrder = 1000000; gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    State.esp.gui = gui; State.esp.boxes = {}
+    return gui
+end
+local function espBoxFor(player)
+    local entry = State.esp.boxes[player]
+    if entry then return entry end
+    local gui = ensureEspGui()
+    local frame = Instance.new("Frame"); frame.Name = "Box_" .. tostring(player.UserId); frame.BackgroundTransparency = 1; frame.BorderSizePixel = 0; frame.Visible = false; frame.ZIndex = 1000; frame.Parent = gui
+    local stroke = Instance.new("UIStroke"); stroke.Thickness = 1.6; stroke.Color = Color3.fromRGB(235, 70, 70); stroke.Parent = frame
+    local label = Instance.new("TextLabel"); label.Name = "NameHP"; label.ZIndex = 1001; label.BackgroundTransparency = 1; label.AnchorPoint = Vector2.new(0.5, 1); label.Position = UDim2.new(0.5, 0, 0, 0); label.Size = UDim2.fromOffset(190, 36); label.Font = Enum.Font.GothamBold; label.TextSize = 13; label.TextColor3 = Color3.fromRGB(245, 245, 245); label.TextStrokeTransparency = 0.15; label.TextStrokeColor3 = Color3.fromRGB(0, 0, 0); label.TextWrapped = false; label.TextXAlignment = Enum.TextXAlignment.Center; label.Parent = frame
+    -- Slim vertical HP bar immediately to the right of the outline box.
+    local barBack = Instance.new("Frame"); barBack.Name = "HealthBarBack"; barBack.ZIndex = 1000; barBack.AnchorPoint = Vector2.new(0, 1); barBack.Position = UDim2.new(1, 3, 1, 0); barBack.Size = UDim2.fromOffset(6, 24); barBack.BackgroundColor3 = Color3.fromRGB(18, 22, 18); barBack.BackgroundTransparency = 0.12; barBack.BorderSizePixel = 0; barBack.Parent = frame
+    local barCorner = Instance.new("UICorner"); barCorner.CornerRadius = UDim.new(0, 2); barCorner.Parent = barBack
+    local barFill = Instance.new("Frame"); barFill.Name = "HealthBarGreen"; barFill.ZIndex = 1001; barFill.AnchorPoint = Vector2.new(0, 1); barFill.Position = UDim2.new(0, 0, 1, 0); barFill.Size = UDim2.fromScale(1, 1); barFill.BackgroundColor3 = Color3.fromRGB(34, 220, 95); barFill.BackgroundTransparency = 0; barFill.BorderSizePixel = 0; barFill.Parent = barBack
+    local fillCorner = Instance.new("UICorner"); fillCorner.CornerRadius = UDim.new(0, 2); fillCorner.Parent = barFill
+    entry = { frame = frame, stroke = stroke, label = label, healthBack = barBack, healthFill = barFill }; State.esp.boxes[player] = entry
+    return entry
+end
+local function updateESP()
+    if not CONFIG.ESP then
+        if State.esp.gui then State.esp.gui.Enabled = false end
+        State.esp.count = 0; State.esp.offscreen = 0
+        return
+    end
+    ensureEspGui().Enabled = true
+    local cam = workspace.CurrentCamera
+    local lp = LocalPlayer
+    local seen, offscreenDrawn = {}, 0
+    if cam then
+        local vx, vy = cam.ViewportSize.X, cam.ViewportSize.Y
+        local centerX, centerY = vx * 0.5, vy * 0.5
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= lp then
+                local c = player.Character
+                local h = c and c:FindFirstChildOfClass("Humanoid")
+                local root = c and c:FindFirstChild("HumanoidRootPart")
+                if h and root and h.Health > 0 and root:IsA("BasePart") and c:IsDescendantOf(workspace) and root:IsDescendantOf(workspace) then
+                    local center = cam:WorldToViewportPoint(root.Position)
+                    -- Always upright axis-aligned rectangle. Orientation never
+                    -- changes with camera pitch/roll. On-screen box size follows
+                    -- perspective distance: 84x132 at ~20 studs, shrinking as
+                    -- the player gets farther away instead of growing relative
+                    -- to the character model.
+                    local cameraDistance = (root.Position - cam.CFrame.Position).Magnitude
+                    local perspectiveScale = math.clamp(20 / math.max(cameraDistance, 1), 0.28, 1.35)
+                    local boxW, boxH = 84 * perspectiveScale, 132 * perspectiveScale
+                    local fx = center.X - boxW * 0.5
+                    local fy = center.Y - boxH * 0.5
+                    local onscreen = center.Z > 0.05 and fx >= 0 and fx + boxW <= vx and fy >= 34 and fy + boxH <= vy
+                    if not onscreen then
+                        -- Off-screen, behind-camera, or edge-clipped players still
+                        -- get a compact box pinned to the screen edge. Direction is
+                        -- taken from camera-object space so behind-camera targets
+                        -- do not collapse into the middle of the viewport.
+                        local rel = cam.CFrame:PointToObjectSpace(root.Position)
+                        local dx, dy = rel.X, -rel.Y
+                        if math.abs(dx) < 1e-4 and math.abs(dy) < 1e-4 then dy = 1; dx = 0.01 end
+                        boxW, boxH = 84, 132
+                        local halfLabelW = 98
+                        local minCy = boxH * 0.5 + 36
+                        local maxCy = vy - boxH * 0.5 - 6
+                        local minCx, maxCx = halfLabelW, vx - halfLabelW
+                        if maxCx < minCx then minCx, maxCx = boxW * 0.5, vx - boxW * 0.5 end
+                        local tx = dx > 0 and ((maxCx - centerX) / dx) or (dx < 0 and ((minCx - centerX) / dx) or math.huge)
+                        local ty = dy > 0 and ((maxCy - centerY) / dy) or (dy < 0 and ((minCy - centerY) / dy) or math.huge)
+                        local t = math.min(tx, ty)
+                        if t == math.huge or t < 0 then t = 1 end
+                        local ex = math.clamp(centerX + dx * t, minCx, math.max(minCx, maxCx))
+                        local ey = math.clamp(centerY + dy * t, minCy, math.max(minCy, maxCy))
+                        fx = ex - boxW * 0.5; fy = ey - boxH * 0.5
+                        offscreenDrawn = offscreenDrawn + 1
+                    end
+                    local entry = espBoxFor(player)
+                    local frac = math.clamp(h.Health / math.max(h.MaxHealth, 1), 0, 1)
+                    local boxColor = State.colors.ESPBoxColor
+                    local textColor = State.colors.ESPTextColor
+                    local hpColor = State.colors.ESPHealthColor
+                    entry.frame.Visible = true
+                    entry.frame.Position = UDim2.fromOffset(math.floor(fx), math.floor(fy))
+                    entry.frame.Size = UDim2.fromOffset(math.floor(boxW), math.floor(boxH))
+                    entry.stroke.Color = boxColor
+                    entry.label.TextColor3 = textColor
+                    entry.label.Text = string.format("%.0f studs away\n%s  %d/%d", cameraDistance, player.DisplayName, math.floor(h.Health + 0.5), math.floor(h.MaxHealth + 0.5))
+                    entry.healthBack.Size = UDim2.fromOffset(math.clamp(math.floor(boxW * 0.075 + 0.5), 4, 7), math.max(18, math.floor(boxH)))
+                    entry.healthFill.Size = UDim2.new(1, 0, frac, 0)
+                    entry.healthFill.BackgroundColor3 = hpColor
+                    entry.healthFill.BackgroundTransparency = frac > 0 and 0 or 1
+                    seen[player.UserId] = true
+                end
+            end
+        end
+    end
+    for player, entry in pairs(State.esp.boxes) do if not seen[player.UserId] then entry.frame.Visible = false end end
+    local count = 0; for _ in pairs(seen) do count = count + 1 end
+    State.esp.count = count
+    State.esp.offscreen = offscreenDrawn
+end
+
+--==============================================================
+-- Auto parry distance visualizer (world-space neon ring)
+--==============================================================
+local RING_SEGMENTS = 64
+local function destroyParryRangeVisualizer()
+    local v = State.parryRangeVisual
+    if v.folder then pcall(function() v.folder:Destroy() end) end
+    v.folder, v.parts, v.radius = nil, {}, 0
+end
+local function updateParryRangeVisualizer()
+    local show = CONFIG.ParryRangeVisualizer == true
+    local c = currentCharacter()
+    local root = c and c:FindFirstChild("HumanoidRootPart")
+    if not show or not root or not root:IsA("BasePart") or not c:IsDescendantOf(workspace) then
+        if State.parryRangeVisual.folder then destroyParryRangeVisualizer() end
+        return
+    end
+    local radius = math.clamp(tonumber(CONFIG.ParryRange) or 18, 5, 100)
+    local v = State.parryRangeVisual
+    if not v.folder or not v.folder.Parent or v.radius ~= radius then
+        destroyParryRangeVisualizer()
+        local folder = Instance.new("Folder"); folder.Name = "ConstelliaParryRangeVisualizer"; folder.Parent = workspace
+        v.folder = folder; v.radius = radius
+        for i = 1, RING_SEGMENTS do
+            local part = Instance.new("Part")
+            part.Name = "ParryRangeRing"; part.Anchored = true; part.CanCollide = false; part.CanTouch = false; part.CanQuery = false
+            part.Massless = true; part.CastShadow = false; part.Material = Enum.Material.Neon; part.Color = State.colors.ParryRingColor; part.Transparency = 0.12
+            part.Size = Vector3.new(0.15, 0.10, 1); part.Locked = true; part.Parent = folder
+            v.parts[i] = part
+        end
+    end
+    local origin = root.Position
+    local ringColor = State.colors.ParryRingColor
+    local segLen = 2 * math.pi * radius / RING_SEGMENTS * 1.18
+    for i, part in ipairs(v.parts) do
+        local angle = (i - 1) / RING_SEGMENTS * math.pi * 2
+        local offset = Vector3.new(math.cos(angle) * radius, 0.14, math.sin(angle) * radius)
+        local tangent = Vector3.new(-math.sin(angle), 0, math.cos(angle))
+        part.Size = Vector3.new(0.15, 0.10, segLen)
+        part.CFrame = CFrame.lookAt(origin + offset, origin + offset + tangent, Vector3.new(0, 1, 0))
+        if part.Color ~= ringColor then part.Color = ringColor end
+    end
+end
+
+--==============================================================
+-- Side-of-screen hotkey HUD and configurable keyboard binds
+--==============================================================
+local HOTKEY_ROWS = {
+    { keyConf = "HotkeyAutoSwing", toggle = "AutoSwing", label = "Auto Swing" },
+    { keyConf = "HotkeyAutoParry", toggle = "AutoParry", label = "Auto Parry" },
+    { keyConf = "HotkeyAutoMantra", toggle = "AutoMantra", label = "Auto Mantra" },
+    { keyConf = "HotkeyESP", toggle = "ESP", label = "Box ESP" },
+    { keyConf = "HotkeyPanic", toggle = nil, label = "PANIC STOP" },
+}
+local function normalizeHotkey(value)
+    local n = tostring(value or ""):upper():gsub("%s+", ""):gsub("^ENUM%.KEYCODE%.", ""):gsub("^KEYCODE%.", "")
+    if n == "" then return nil end
+    local ok, code = pcall(function() return Enum.KeyCode[n] end)
+    if ok and code then return code.Name end
+    return nil
+end
+local function ensureHotkeyHUD()
+    if State.hud.gui and State.hud.gui.Parent then return State.hud.gui end
+    local gui = Instance.new("ScreenGui"); gui.Name = "ConstelliaHotkeyHUD"; gui.IgnoreGuiInset = true; gui.ResetOnSpawn = false; gui.DisplayOrder = 90000; gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    local frame = Instance.new("Frame"); frame.Name = "HotkeyPanel"; frame.AnchorPoint = Vector2.new(1, 0); frame.Position = UDim2.new(1, -14, 0, 150); frame.Size = UDim2.fromOffset(236, 174); frame.BackgroundColor3 = Color3.fromRGB(12, 16, 25); frame.BackgroundTransparency = 0.16; frame.BorderSizePixel = 0; frame.Parent = gui
+    local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, 10); corner.Parent = frame
+    local stroke = Instance.new("UIStroke"); stroke.Thickness = 1.2; stroke.Color = Color3.fromRGB(90, 105, 130); stroke.Transparency = 0.25; stroke.Parent = frame
+    local title = Instance.new("TextLabel"); title.Name = "Title"; title.BackgroundTransparency = 1; title.Position = UDim2.fromOffset(12, 7); title.Size = UDim2.new(1, -24, 0, 22); title.Font = Enum.Font.GothamBlack; title.TextSize = 13; title.TextColor3 = Color3.fromRGB(255, 174, 72); title.TextXAlignment = Enum.TextXAlignment.Left; title.Text = "JAH HUB  •  CONSTELLIA HOTKEYS"; title.Parent = frame
+    local rows = {}
+    for i, row in ipairs(HOTKEY_ROWS) do
+        local label
+        if row.toggle then
+            label = Instance.new("TextLabel"); label.BackgroundTransparency = 1
+        else
+            -- The panic row is also a real clickable button, not just text.
+            label = Instance.new("TextButton"); label.AutoButtonColor = true; label.BackgroundColor3 = Color3.fromRGB(110, 25, 32); label.BackgroundTransparency = 0.42
+            local panicCorner = Instance.new("UICorner"); panicCorner.CornerRadius = UDim.new(0, 5); panicCorner.Parent = label
+            label.MouseButton1Click:Connect(function() if type(State.panicCallback) == "function" then pcall(State.panicCallback) end end)
+        end
+        label.Name = "Row_" .. tostring(row.toggle or "Panic"); label.Position = UDim2.fromOffset(12, 32 + (i - 1) * 25); label.Size = UDim2.new(1, -24, 0, 23); label.Font = Enum.Font.GothamBold; label.TextSize = 14; label.TextXAlignment = Enum.TextXAlignment.Left; label.TextColor3 = Color3.fromRGB(203, 213, 225); label.Text = ""; label.Parent = frame
+        rows[i] = label
+    end
+    State.hud.gui, State.hud.frame, State.hud.rows = gui, frame, rows
+    return gui
+end
+local function refreshHotkeyHUD(force)
+    if not CONFIG.HotkeyHUD then if State.hud.gui then State.hud.gui.Enabled = false end return end
+    local gui = ensureHotkeyHUD(); gui.Enabled = true
+    local now = os.clock()
+    if not force and now - (State.hud.lastUpdate or 0) < 0.08 then return end
+    State.hud.lastUpdate = now
+    for i, row in ipairs(HOTKEY_ROWS) do
+        local lbl = State.hud.rows[i]
+        if lbl then
+            local keyName = tostring(CONFIG[row.keyConf] or DEFAULTS[row.keyConf])
+            if row.toggle then
+                local on = CONFIG[row.toggle] == true
+                lbl.Text = string.format("%-7s %s   [%s]", keyName, row.label, on and "ON" or "OFF")
+                lbl.TextColor3 = on and Color3.fromRGB(74, 222, 128) or Color3.fromRGB(203, 213, 225)
+            else
+                lbl.Text = string.format("%-7s %s", keyName, row.label)
+                lbl.TextColor3 = Color3.fromRGB(255, 128, 112)
+            end
+        end
+    end
+end
+local function destroyHotkeyHUD()
+    if State.hud.gui then pcall(function() State.hud.gui:Destroy() end) end
+    State.hud.gui, State.hud.frame, State.hud.rows = nil, nil, {}
+end
+
+--==============================================================
+-- Draggable live AP Learner tab
+--==============================================================
+local function ensureLearnerPanel()
+    local panel = State.learner.panel
+    if panel.gui and panel.gui.Parent then return panel end
+    local gui = Instance.new("ScreenGui"); gui.Name = "ConstelliaLearnerPanel"; gui.IgnoreGuiInset = true; gui.ResetOnSpawn = false; gui.DisplayOrder = 95000; gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    local frame = Instance.new("Frame"); frame.Name = "APLearnerTab"; frame.Position = UDim2.fromOffset(26, 170); frame.Size = UDim2.fromOffset(590, 292); frame.BackgroundColor3 = Color3.fromRGB(10, 15, 24); frame.BackgroundTransparency = 0.10; frame.BorderSizePixel = 0; frame.Parent = gui
+    local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, 10); corner.Parent = frame
+    local stroke = Instance.new("UIStroke"); stroke.Thickness = 1.2; stroke.Color = Color3.fromRGB(110, 90, 180); stroke.Parent = frame
+    local bar = Instance.new("TextButton"); bar.Name = "DragBar"; bar.BackgroundColor3 = Color3.fromRGB(35, 27, 66); bar.BackgroundTransparency = 0.05; bar.BorderSizePixel = 0; bar.AutoButtonColor = false; bar.Text = "AP LEARNER  •  drag this bar to move"; bar.Font = Enum.Font.GothamBlack; bar.TextSize = 14; bar.TextColor3 = Color3.fromRGB(255, 190, 95); bar.TextXAlignment = Enum.TextXAlignment.Left; bar.Position = UDim2.fromOffset(0, 0); bar.Size = UDim2.new(1, 0, 0, 32); bar.Parent = frame
+    local barPad = Instance.new("UIPadding"); barPad.PaddingLeft = UDim.new(0, 12); barPad.Parent = bar
+    local body = Instance.new("TextLabel"); body.Name = "LearningLog"; body.BackgroundTransparency = 1; body.Position = UDim2.fromOffset(12, 38); body.Size = UDim2.new(1, -24, 1, -46); body.Font = Enum.Font.Code; body.TextSize = 12; body.TextColor3 = Color3.fromRGB(220, 230, 245); body.TextXAlignment = Enum.TextXAlignment.Left; body.TextYAlignment = Enum.TextYAlignment.Top; body.TextWrapped = true; body.Text = "Waiting for animations…"; body.Parent = frame
+    panel.gui, panel.frame, panel.bar, panel.body = gui, frame, bar, body
+    local dragging, startMouse, startPos = false, nil, nil
+    local c1 = bar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging, startMouse, startPos = true, input.Position, frame.Position end
+    end)
+    local c2 = UIS.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement and panel.frame == frame then
+            local delta = input.Position - startMouse
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    local c3 = UIS.InputEnded:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end end)
+    panel.conns = { c1, c2, c3 }
+    return panel
+end
+local function destroyLearnerPanel()
+    local panel = State.learner.panel
+    if panel.conns then for _, c in ipairs(panel.conns) do pcall(function() c:Disconnect() end) end end
+    if panel.gui then pcall(function() panel.gui:Destroy() end) end
+    State.learner.panel = {}
+end
+local function learnerPanelText()
+    local list = {}
+    for _, p in pairs(State.learner.profiles) do list[#list + 1] = p end
+    table.sort(list, function(a, b)
+        local ac, bc = (a.parryConfirmed or a.dodgeConfirmed) and 1 or 0, (b.parryConfirmed or b.dodgeConfirmed) and 1 or 0
+        if ac ~= bc then return ac > bc end
+        if (a.lastSeen or 0) ~= (b.lastSeen or 0) then return (a.lastSeen or 0) > (b.lastSeen or 0) end
+        return a.id < b.id
+    end)
+    local rows = {}
+    for i = 1, math.min(#list, 7) do
+        local p = list[i]
+        local badge = p.parryConfirmed and "★PARRY CONFIRMED" or (p.dodgeConfirmed and "★DODGE CONFIRMED" or p.label)
+        rows[#rows + 1] = string.format("%s  %-18s %3.0f%% t%4.0fms ±%4.1f P%d D%d B%d H%d +%dE", p.id, badge, (p.confidence or 0) * 100, tonumber(p.timingMs) or ((p.delay or 0) + (p.parryOffset or 0)) * 1000, tonumber(p.learnStepMs) or 200, p.parries, p.dodges, p.blocks, p.hits, tonumber(p.extraHits) or 0)
+    end
+    if #list == 0 then rows[1] = "No animation IDs observed yet. An ID is saved from the attacker's active Action Animator track when a SwingAlert enters the circle." end
+    if #list > 7 then rows[#rows + 1] = string.format("… +%d more saved animation profiles", #list - 7) end
+    return table.concat(rows, "\n") .. "\n\n" .. tostring(State.learner.lastMessage or "")
+end
+local function refreshLearnerPanel()
+    -- The floating AP Learner tab is independent of which AP engine is active.
+    -- It stays visible through legacy/learner toggles, panic and reload; only
+    -- the explicit LearnerPanel toggle hides/deletes it.
+    local show = CONFIG.LearnerPanel == true
+    if not show then if State.learner.panel.gui then State.learner.panel.gui.Enabled = false end return end
+    local panel = ensureLearnerPanel(); panel.gui.Enabled = true
+    local c = State.learner.counters
+    local botSuffix = ""
+    if CONFIG.LearnerTrainingBot and CONFIG.LearnerParry then
+        botSuffix = "  |  BOT → " .. tostring(State.trainingBot.targetName or "searching for a player")
+        if State.trainingBot.distance then botSuffix = botSuffix .. string.format(" %.0f st", State.trainingBot.distance) end
+    end
+    panel.bar.Text = string.format("AP LEARNER  •  drag to move    PARRY %d  DODGE %d  EARLY(block) %d  LATE(hit) %d  |  %d saved IDs", c.parries, c.dodges, c.blocks, c.hits, (function() local n = 0; for _ in pairs(State.learner.profiles) do n = n + 1 end; return n end)()) .. botSuffix
+    panel.body.Text = learnerPanelText()
+end
+
+--==============================================================
+-- AP Builder — author manual parry timestamps on the same animation IDs
+--==============================================================
+local function builderSelectedId()
+    return State.builder.selectedId or State.builder.lastObservedId
+end
+local function builderLength(id)
+    local livePreview = State.builder.preview
+    if livePreview and livePreview.id == id and livePreview.track then
+        local okLen, trackLen = pcall(function() return livePreview.track.Length end)
+        if okLen and tonumber(trackLen) and trackLen > 0 then return tonumber(trackLen) end
+    end
+    local obs = State.builder.observed[id]
+    if obs and tonumber(obs.length) then return tonumber(obs.length) end
+    local marks = State.builder.markers[id]
+    if marks and #marks > 0 then return math.max(3, marks[#marks] + 0.1) end
+    local p = State.learner.profiles[id]
+    if p and tonumber(p.delay) then return math.clamp(p.delay + 0.6, 1.5, 3) end
+    return 3
+end
+local function builderDropdownData()
+    local rows, map = {}, {}
+    local observed = {}
+    for id, info in pairs(State.builder.observed) do if not builderIsIgnored(id) then observed[#observed + 1] = { id = id, info = info } end end
+    table.sort(observed, function(a, b) return (a.info.lastSeen or 0) > (b.info.lastSeen or 0) end)
+    local added = {}
+    for _, row in ipairs(observed) do
+        local info = row.info
+        local label = string.format("● NEARBY  %s  •  %.2fs  •  %s  •  markers %d", row.id, tonumber(info.length) or 0, tostring(info.weapon or "?"), #(State.builder.markers[row.id] or {}))
+        rows[#rows + 1] = label; map[label] = row.id; added[row.id] = true
+    end
+    local saved = {}
+    for id, p in pairs(State.learner.profiles) do if not added[id] and not builderIsIgnored(id) then saved[#saved + 1] = { id = id, p = p } end end
+    table.sort(saved, function(a, b) return (a.p.attempts or 0) > (b.p.attempts or 0) end)
+    for _, row in ipairs(saved) do
+        local label = string.format("saved  %s  •  %s  •  %s  •  markers %d", row.id, tostring(row.p.weapon or "?"), tostring(row.p.label or "unconfirmed"), #(State.builder.markers[row.id] or {}))
+        rows[#rows + 1] = label; map[label] = row.id
+    end
+    return rows, map
+end
+local function builderMarkedIds()
+    local ids = {}
+    local present = {}
+    for id, list in pairs(State.builder.markers) do if type(list) == "table" and #list > 0 then present[id] = true end end
+    for id in pairs(State.builder.ignored) do present[id] = true end
+    for id in pairs(State.builder.knownPick) do present[id] = true end
+    for id in pairs(present) do ids[#ids + 1] = id end
+    table.sort(ids, function(a, b)
+        local pa, pb = State.learner.profiles[a], State.learner.profiles[b]
+        local aa, ab = pa and pa.attempts or 0, pb and pb.attempts or 0
+        if aa ~= ab then return aa > ab end
+        return a < b
+    end)
+    return ids
+end
+local updateBuilderUI
+local function builderStopPreview()
+    State.builder.previewToken = (State.builder.previewToken or 0) + 1
+    local pv = State.builder.preview
+    if pv then
+        if pv.track then pcall(pv.track.Stop, pv.track, 0.05) end
+        if pv.anim then pcall(pv.anim.Destroy, pv.anim) end
+    end
+    State.builder.preview = nil
+end
+local function builderPreview(id, atTime, playThrough)
+    if not id or not tostring(id):match("^%d+$") then return false end
+    local c, h = currentCharacter()
+    local animator = h and h:FindFirstChildOfClass("Animator")
+    if not animator then return false end
+    local pv = State.builder.preview
+    if not pv or pv.id ~= id or pv.character ~= c or not pv.track then
+        builderStopPreview()
+        local anim = Instance.new("Animation")
+        anim.AnimationId = "rbxassetid://" .. tostring(id)
+        local okLoad, track = pcall(function() return animator:LoadAnimation(anim) end)
+        if not okLoad or not track then anim:Destroy(); return false end
+        track.Looped = false
+        pcall(function() track.Priority = Enum.AnimationPriority.Action4 end)
+        pv = { id = id, character = c, anim = anim, track = track }
+        State.builder.preview = pv
+        State.builder.previewToken = (State.builder.previewToken or 0) + 1
+    end
+    local token = State.builder.previewToken or 0
+    if playThrough then
+        pcall(function() pv.track:Play(0, 1, 1); pv.track:AdjustSpeed(1); pv.track.TimePosition = math.clamp(atTime or 0, 0, builderLength(id)) end)
+        task.spawn(function()
+            while State.running and token == State.builder.previewToken and State.builder.preview == pv do
+                task.wait(0.05)
+                State.builder.time = math.clamp(pv.track.TimePosition, 0, builderLength(id))
+                updateBuilderUI()
+                if not pv.track.IsPlaying then break end
+            end
+        end)
+    else
+        -- Seek even after the intro playback has ended: a stopped AnimationTrack
+        -- will not update the pose just by assigning TimePosition. Play it,
+        -- seek, then freeze its speed at zero so the slider scrubs the pose.
+        local okScrub, scrubErr = pcall(function()
+            pv.track:Play(0, 1, 1)
+            pv.track.TimePosition = math.clamp(atTime or 0, 0, builderLength(id))
+            pv.track:AdjustSpeed(0)
+        end)
+        State.builder.lastPreviewError = okScrub and nil or tostring(scrubErr)
+    end
+    return true
+end
+function updateBuilderUI()
+    local id = builderSelectedId()
+    local marks = id and State.builder.markers[id] or nil
+    local p = id and State.learner.profiles[id] or nil
+    local obs = id and State.builder.observed[id] or nil
+    local parts = {}
+    if id then
+        parts[#parts + 1] = "Selected animation: " .. tostring(id) .. (builderIsIgnored(id) and "   ⛔ IGNORED — AP does nothing with this animation" or "")
+        parts[#parts + 1] = string.format("Length: %.3fs  •  Weapon: %s  •  Shared learner profile: %s", builderLength(id), tostring(obs and obs.weapon or (p and p.weapon) or "?"), p and (p.label .. string.format(" (conf %.0f%%)", (p.confidence or 0) * 100)) or "not yet saved")
+        local markerTexts = {}
+        if marks then for i, t in ipairs(marks) do markerTexts[#markerTexts + 1] = string.format("%s%.3fs%s", State.builder.selectedMarker == i and "▶ " or "", t, State.builder.selectedMarker == i and " ◀" or "") end end
+        parts[#parts + 1] = "Playhead: " .. string.format("%.3fs", State.builder.time or 0) .. " / " .. string.format("%.3fs", builderLength(id))
+        parts[#parts + 1] = "PARRY MARKERS (" .. (marks and #marks or 0) .. "): " .. (#markerTexts > 0 and table.concat(markerTexts, "   ") or "none — scrub the timeline slider and press Add marker")
+        parts[#parts + 1] = "Selected marker: " .. (State.builder.selectedMarker and marks and marks[State.builder.selectedMarker] and ("#" .. State.builder.selectedMarker .. " at " .. string.format("%.3fs", marks[State.builder.selectedMarker])) or "none")
+    else
+        parts[#parts + 1] = "No animation selected. Wait for an Action animation near you, then press 'Use latest nearby animation' or type its numeric ID."
+    end
+    setDesc("builderSelected", table.concat(parts, "\n"))
+    local list = {}
+    for oid, info in pairs(State.builder.observed) do if not builderIsIgnored(oid) then list[#list + 1] = { id = oid, length = info.length, weapon = info.weapon, lastSeen = info.lastSeen, enemy = info.enemy, marks = State.builder.markers[oid], prof = State.learner.profiles[oid] } end end
+    table.sort(list, function(a, b) return (a.lastSeen or 0) > (b.lastSeen or 0) end)
+    local rows = {}
+    for i = 1, math.min(#list, 8) do local r = list[i]; rows[#rows + 1] = string.format("%s  %.3fs  %s  %s  markers:%d  %s", r.id, tonumber(r.length) or 0, tostring(r.weapon), tostring(r.enemy), r.marks and #r.marks or 0, r.prof and r.prof.label or "new") end
+    if #rows == 0 then rows[1] = "No nearby Action animations captured yet. Keep Animation Learner ON and stay near other players." end
+    setDesc("builderNearby", table.concat(rows, "\n"))
+    if State.ui.builderStatus then setDesc("builderStatus", "HOTKEYS while this AP Builder tab is selected: double-tap Z = ADD PARRY MARKER at playhead • X = IGNORE the selected animation. Markers save automatically; multiple parry points per animation are supported.") end
+    local confirmedIds = builderMarkedIds()
+    do
+        local valid = false
+        for _, pid in ipairs(confirmedIds) do if pid == State.builder.editPickId then valid = true; break end end
+        if not valid then
+            local selMarked = State.builder.selectedId and (State.builder.markers[State.builder.selectedId] or State.builder.ignored[State.builder.selectedId])
+            if selMarked then State.builder.editPickId = State.builder.selectedId else State.builder.editPickId = confirmedIds[1] end
+        end
+    end
+    local confirmedRows = {}
+    for i, cid in ipairs(confirmedIds) do
+        local p = State.learner.profiles[cid]
+        local prefix = State.builder.editPickId == cid and "▶ " or ""
+        local wp = tostring(p and p.weapon or "?")
+        if builderIsIgnored(cid) then
+            confirmedRows[#confirmedRows + 1] = prefix .. cid .. " — " .. wp .. " — ⛔ IGNORED (AP skips; selectable here to preview/edit)"
+        elseif State.builder.markers[cid] and #State.builder.markers[cid] > 0 then
+            local partsT = {}
+            for _, t in ipairs(State.builder.markers[cid] or {}) do partsT[#partsT + 1] = string.format("%.3fs", t) end
+            confirmedRows[#confirmedRows + 1] = string.format("%s%s — %s — ✓ CONFIRMED manual PARRY at %s — %s", prefix, cid, wp, table.concat(partsT, ", "), tostring(p and p.label or "unconfirmed"))
+        else
+            confirmedRows[#confirmedRows + 1] = prefix .. cid .. " — " .. wp .. " — ✓ UNIGNORED (AP active again; no manual markers yet)"
+        end
+    end
+    setDesc("builderConfirmedList", #confirmedRows > 0 and table.concat(confirmedRows, "\n") or "No confirmed or ignored animations yet. Mark or ignore one in AP Builder.")
+    local ignoredIds = {}
+    for iid in pairs(State.builder.ignored) do ignoredIds[#ignoredIds + 1] = iid end
+    table.sort(ignoredIds)
+    if not State.builder.ignoredPickId or not State.builder.ignored[State.builder.ignoredPickId] then State.builder.ignoredPickId = ignoredIds[1] end
+    local ignoredRows = {}
+    for _, iid in ipairs(ignoredIds) do
+        local ip = State.learner.profiles[iid]
+        ignoredRows[#ignoredRows + 1] = (State.builder.ignoredPickId == iid and "▶ " or "") .. iid .. " — " .. tostring(ip and ip.weapon or "?") .. " — IGNORED (AP/Learner skip; hidden from animation lists)"
+    end
+    setDesc("builderIgnoredList", #ignoredRows > 0 and table.concat(ignoredRows, "\n") or "No ignored animations.")
+    if State.ui.confirmedPickDesc then State.ui.confirmedPickDesc:SetDesc(State.builder.editPickId and ("Ready to edit: " .. tostring(State.builder.editPickId) .. " — press EDIT SELECTED IN AP BUILDER.") or "No marked animation selected.") end
+    if State.builder.catalogDirty and os.clock() - (State.builder.lastCatalogSave or 0) > 1 then
+        local okCat, encodedCat = pcall(HttpService.JSONEncode, HttpService, State.builder.observed)
+        if okCat then CONFIG.APBuilderAnimations = encodedCat; State.builder.catalogDirty = false; State.builder.lastCatalogSave = os.clock(); saveOptions() end
+    end
+end
+local function builderSetPlayhead(n)
+    local id = builderSelectedId()
+    local t = math.clamp(tonumber(n) or 0, 0, id and builderLength(id) or 3)
+    State.builder.time = t
+    builderPreview(id, t, false)
+    updateBuilderUI()
+end
+local function builderSelect(id)
+    id = tostring(id or ""):gsub("%s", "")
+    id = id:match("(%d+)$") or id
+    if id == "" then return end
+    State.builder.selectedId = id; State.builder.time = 0; State.builder.selectedMarker = nil
+    if CONFIG.APBuilderSelected ~= id then CONFIG.APBuilderSelected = id; saveOptions() end
+    local obs = State.builder.observed[id]
+    if not State.learner.profiles[id] and (obs or State.builder.markers[id]) then learnerProfile(id, { display = obs and obs.weapon or "?" }) end
+    builderPreview(id, 0, true)
+    if State.ui.builderScrub then pcall(State.ui.builderScrub.SetMax, State.ui.builderScrub, math.max(0.01, math.floor(builderLength(id) * 100 + 0.5) / 100)) end
+    updateBuilderUI()
+end
+local function builderAddMarker()
+    local id = builderSelectedId(); if not id then return end
+    if builderIsIgnored(id) then State.learner.lastMessage = "Animation " .. tostring(id) .. " is ignored — unignore it before adding parry markers."; return end
+    local t = math.clamp(tonumber(State.builder.time) or 0, 0, builderLength(id))
+    local marks = State.builder.markers[id] or {}; State.builder.markers[id] = marks
+    marks[#marks + 1] = t; table.sort(marks)
+    for i, v in ipairs(marks) do if math.abs(v - t) < 1e-6 then State.builder.selectedMarker = i; break end end
+    State.builder.editPickId = id
+    saveBuilderMarkers(); updateBuilderUI()
+end
+local function builderMoveSelected()
+    local id = builderSelectedId(); local marks = id and State.builder.markers[id]; local idx = State.builder.selectedMarker
+    if not marks or not idx or not marks[idx] then return end
+    local t = math.clamp(tonumber(State.builder.time) or 0, 0, builderLength(id))
+    marks[idx] = t; table.sort(marks)
+    for i, v in ipairs(marks) do if math.abs(v - t) < 1e-6 then idx = i; break end end
+    State.builder.selectedMarker = idx; saveBuilderMarkers(); updateBuilderUI()
+end
+local function builderRemoveSelected()
+    local id = builderSelectedId(); local marks = id and State.builder.markers[id]; local idx = State.builder.selectedMarker
+    if not marks or not idx or not marks[idx] then return end
+    table.remove(marks, idx)
+    if #marks == 0 then State.builder.markers[id] = nil; State.builder.selectedMarker = nil else State.builder.selectedMarker = math.min(idx, #marks) end
+    saveBuilderMarkers(); updateBuilderUI()
+end
+local function builderStepMarker(delta)
+    local id = builderSelectedId(); local marks = id and State.builder.markers[id]
+    if not marks or #marks == 0 then State.builder.selectedMarker = nil; updateBuilderUI(); return end
+    local idx = (tonumber(State.builder.selectedMarker) or 1) + delta
+    if idx < 1 then idx = #marks elseif idx > #marks then idx = 1 end
+    State.builder.selectedMarker = idx; State.builder.time = marks[idx]; updateBuilderUI()
+end
+local function builderSetIgnored(id, ignored)
+    if not id then return end
+    if ignored then State.builder.ignored[id] = true else State.builder.ignored[id] = nil end
+    State.builder.knownPick[id] = true
+    if ignored then
+        State.builder.ignoredPickId = id
+        State.builder.editPickId = id
+    elseif State.builder.ignoredPickId == id then State.builder.ignoredPickId = nil end
+    saveBuilderIgnored()
+    if ignored then
+        for key, intent in pairs(State.learner.active) do if intent.profileId == id then State.learner.active[key] = nil end end
+        if State.learner.watch and State.learner.watch.profileId == id then State.learner.watch = nil end
+        for uid, cand in pairs(State.learner.animCandidates) do if cand.profileId == id then State.learner.animCandidates[uid] = nil end end
+        State.learner.lastMessage = "Ignored animation " .. tostring(id) .. " — AP will not parry, dodge, schedule markers or learn from it."
+    else
+        State.learner.lastMessage = "Unignored animation " .. tostring(id) .. " — AP may handle it again."
+    end
+    updateBuilderUI()
+end
+local function onBuilderHotkeyInput(input, gameProcessed)
+    if not State.running then return end
+    local tab = State.ui.builderTab
+    if not tab or tab.Selected ~= true then State.builder.lastZAt = nil; return end
+    if UIS:GetFocusedTextBox() then return end
+    if input.KeyCode == Enum.KeyCode.Z then
+        local now = os.clock()
+        if State.builder.lastZAt and now - State.builder.lastZAt <= 0.38 then
+            State.builder.lastZAt = nil
+            builderAddMarker()
+        else
+            State.builder.lastZAt = now
+        end
+    elseif input.KeyCode == Enum.KeyCode.X then
+        local id = builderSelectedId()
+        if id then builderSetIgnored(id, true) end
+    end
+end
+
+--==============================================================
+-- Adjustable opacity for WindUI + our floating hub panels
+--==============================================================
+local function applyUIAppearance()
+    local t = math.clamp((tonumber(CONFIG.UiTransparency) or 0) / 100, 0, 0.95)
+    local roots, rootSeen = {}, {}
+    local f = State.ui and State.ui.LearnerTrainingBotToggle and State.ui.LearnerTrainingBotToggle.ElementFrame
+    if f then
+        local o = f
+        while o and not o:IsA("ScreenGui") do o = o.Parent end
+        if o then roots[#roots + 1] = o end
+    end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    for _, name in ipairs({ "ConstelliaHotkeyHUD", "ConstelliaLearnerPanel" }) do
+        local g = pg and pg:FindFirstChild(name)
+        if g then roots[#roots + 1] = g end
+    end
+    for _, root in ipairs(roots) do
+        if not rootSeen[root] then
+            rootSeen[root] = true
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("GuiObject") then
+                    local okB, b = pcall(function() return d.BackgroundTransparency end)
+                    if okB and type(b) == "number" then
+                        local orig = d:GetAttribute("JahOrigBG"); if type(orig) ~= "number" then orig = b; d:SetAttribute("JahOrigBG", orig) end
+                        pcall(function() d.BackgroundTransparency = math.clamp(orig + (1 - orig) * t, 0, 1) end)
+                    end
+                    if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+                        local okI, im = pcall(function() return d.ImageTransparency end)
+                        if okI and type(im) == "number" then
+                            local orig = d:GetAttribute("JahOrigImage"); if type(orig) ~= "number" then orig = im; d:SetAttribute("JahOrigImage", orig) end
+                            pcall(function() d.ImageTransparency = math.clamp(orig + (1 - orig) * t, 0, 1) end)
+                        end
+                    end
+                    if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox") then
+                        local origT = d:GetAttribute("JahOrigText"); if type(origT) ~= "number" then origT = d.TextTransparency; d:SetAttribute("JahOrigText", origT) end
+                        pcall(function() d.TextTransparency = math.clamp(origT + (1 - origT) * t, 0, 1) end)
+                    end
+                elseif d:IsA("UIStroke") then
+                    local origS = d:GetAttribute("JahOrigStroke"); if type(origS) ~= "number" then origS = d.Transparency; d:SetAttribute("JahOrigStroke", origS) end
+                    pcall(function() d.Transparency = math.clamp(origS + (1 - origS) * t, 0, 1) end)
+                end
+            end
+        end
+    end
+end
+
+--==============================================================
+-- UI and config controls
+--==============================================================
+local function syncApToggleVisuals()
+    if State.uiSyncing then return end
+    State.uiSyncing = true
+    local wl = State.ui.LearnerParryToggle
+    if wl and type(wl.Set) == "function" then pcall(wl.Set, wl, CONFIG.LearnerParry == true) end
+    local wa = State.ui.AutoParryToggle
+    if wa and type(wa.Set) == "function" then pcall(wa.Set, wa, CONFIG.AutoParry == true) end
+    local wb = State.ui.LearnerTrainingBotToggle
+    if wb and type(wb.Set) == "function" then pcall(wb.Set, wb, CONFIG.LearnerTrainingBot == true) end
+    State.uiSyncing = false
+end
+local function optionChanged(key, value)
+    -- Programmatic visual sync (/WindUI Toggle:Set) also invokes Callback.
+    -- Ignore those echo callbacks to avoid a toggle feedback loop.
+    if State.uiSyncing then return end
+    CONFIG[key] = value
+    if key == "AutoSwing" then State.lastSwingAt = 0
+    elseif key == "AutoMantra" then State.lastMantraAt = 0
+    elseif key == "AutoParry" then
+        if value and CONFIG.LearnerParry then
+            -- Hard mutual exclusion: while Animation Parry Learner is ON the
+            -- legacy AutoParry cannot be enabled. Do not switch learner off.
+            CONFIG.AutoParry = false
+            State.parry.lastOutcome = "Legacy Auto Parry cannot be ON while Animation Parry Learner is ON. Turn Animation Parry Learner OFF first."
+            task.defer(syncApToggleVisuals)
+        else
+            CONFIG.LegacyRestoreLearner = false
+            State.parry.lastOutcome = value and "Legacy Auto Parry ON." or "Legacy Auto Parry OFF."
+            if not value then State.parry.pending = {}; releaseOverrides() end
+        end
+    elseif key == "LearnerParry" then
+        if value then CONFIG.LegacyRestoreLearner = false end
+        if value and CONFIG.AutoParry then
+            CONFIG.AutoParry = false; State.parry.pending = {}
+        end
+        if not CONFIG.AutoParry then CONFIG.LegacyRestoreLearner = false end
+        State.learner.lastMessage = value and "Animation learner ON — press F9 to stop everything." or "Animation learner OFF."
+        if not value then State.learner.active = {}; State.learner.watch = nil; releaseOverrides(); CONFIG.LearnerTrainingBot = false; stopTrainingBotMovement() end
+    elseif key == "LearnerPanel" and not value then
+        if State.learner.panel.gui then State.learner.panel.gui.Enabled = false end
+    elseif key == "LearnerTrainingBot" then
+        if value then
+            State.trainingBot.lastProgressPos = nil; State.trainingBot.lastProgressAt = 0
+            if not CONFIG.LearnerParry then optionChanged("LearnerParry", true) end
+        else
+            stopTrainingBotMovement()
+        end
+    elseif key == "ESP" then if not value then espCleanup() else ensureEspGui().Enabled = true end end
+    refreshCustomColors()
+    saveOptions()
+    refreshHotkeyHUD(true)
+    refreshLearnerPanel()
+    if key == "AutoParry" or key == "LearnerParry" then task.defer(syncApToggleVisuals) end
+end
+local function setToggle(key, value)
+    optionChanged(key, value)
+    local widget = State.ui[key .. "Toggle"]
+    if widget and type(widget.Set) == "function" and State.uiSyncing ~= true then
+        State.uiSyncing = true
+        pcall(widget.Set, widget, value)
+        State.uiSyncing = false
+    end
+end
+local function toggleKey(key) setToggle(key, not CONFIG[key]) end
+
+local panicStop
+local function makeWindUI()
+    local okUI, WindUI = pcall(function()
+        local fn = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))
+        if not fn then error("WindUI source failed to compile") end
+        return fn()
+    end)
+    if not okUI or type(WindUI) ~= "table" then log("WindUI load failed: %s", tostring(WindUI)); return nil end
+    State.windUI = WindUI
+    local Window = WindUI:CreateWindow({
+        Title = "Constellia Hub", Folder = "ConstelliaHub", Icon = "solar:swords-bold", IconSize = 22,
+        Size = UDim2.fromOffset(960, 680), MinSize = Vector2.new(760, 480), MaxSize = Vector2.new(1600, 1000), Resizable = true, SideBarWidth = 190, NewElements = true, HideSearchBar = false,
+        OpenButton = { Title = "Constellia Hub", CornerRadius = UDim.new(1, 0), StrokeThickness = 2, Enabled = true, Draggable = true, OnlyMobile = false, Scale = 0.5, Color = ColorSequence.new(Color3.fromHex("#d97706"), Color3.fromHex("#7c3aed")) },
+        Topbar = { Height = 44, ButtonsType = "Mac" },
+    })
+    State.ui.window = Window
+    -- Follow the hub-wide UI size written by Jah Hub's launcher.
+    local sharedScale = nil
+    pcall(function() if isfile("JahHub_options.json") then local saved = HttpService:JSONDecode(readfile("JahHub_options.json")); sharedScale = tonumber(saved.uiScale) end end)
+    if sharedScale and type(Window.SetUIScale) == "function" then pcall(Window.SetUIScale, Window, math.clamp(sharedScale, 0.7, 1.5)) end
+    ENV.ConstelliaHubUI = Window
+
+    local Dash = Window:Tab({ Title = "Dashboard", Icon = "solar:home-2-bold", Border = true })
+    Dash:Section({ Title = "Live state — " .. MODE .. " place", Opened = true })
+    State.ui.dashboard = Dash:Paragraph({ Title = "Fall of Constellia", Desc = "Loading live character data…" })
+    State.ui.dashboardHelp = Dash:Paragraph({ Title = "Hotkeys", Desc = "F6 = Auto Swing   •   F7 = Auto Parry   •   F8 = Auto Mantra   •   F9 = Panic stop all   •   F10 = toggle box ESP" })
+    Dash:Paragraph({ Title = "Safety", Desc = "All automation starts OFF. Auto parry only reacts to the game's replicated SwingAlert, parry highlight and own health-loss events. It does not write to the game's data or alter server validation." })
+
+    local Combat = Window:Tab({ Title = "Combat", Icon = "solar:shield-keyhole-bold", Border = true })
+    Combat:Section({ Title = "Toggle with buttons or hotkeys", Opened = true })
+    State.ui.AutoSwingToggle = Combat:Toggle({ Title = "Auto Swing (LightAttack pulses)", Desc = "Bound to your configurable Auto Swing key (default F6). Uses the game's own KeyBinds action signal so InputClient performs its normal click checks and animations. Skips while a parry tap is active. Adjustable interval.", Value = CONFIG.AutoSwing, Callback = function(v) optionChanged("AutoSwing", v == true) end })
+    State.ui.AutoParryToggle = Combat:Toggle({ Title = "Legacy reactive Auto Parry + multi-hit reader", Desc = "Older timing engine. Bound to configurable Auto Parry key (default F7). It holds/schedules Block and is NOT the new parry/dodge-only animation learner. HARD MUTUAL EXCLUSION: while Animation Parry Learner is ON this toggle cannot turn on (it snaps back OFF). Turn Animation Parry Learner OFF first. Kept as fallback; server remains authoritative.", Value = CONFIG.AutoParry, Callback = function(v) optionChanged("AutoParry", v == true) end })
+    State.ui.ParryRangeVisualizerToggle = Combat:Toggle({ Title = "Auto parry distance visualizer — optional neon ring", Desc = "Independent visual option. While ON, a 64-segment neon ring marks the configured auto parry radius around your character and follows you every frame through movement and respawn. It stays active independently of Auto Parry. Swings outside this radius are ignored by Auto Parry.", Value = CONFIG.ParryRangeVisualizer == true, Callback = function(v) optionChanged("ParryRangeVisualizer", v == true) end })
+    State.ui.AutoMantraToggle = Combat:Toggle({ Title = "Auto Mantra rotation", Desc = "Bound to your configurable Auto Mantra key (default F8). Cycles owned Mantra/Utility tools and calls the same MantraUse remote as the backpack's Use action at the configured interval. Stops during parry guard taps.", Value = CONFIG.AutoMantra, Callback = function(v) optionChanged("AutoMantra", v == true) end })
+    State.ui.parryStatus = Combat:Paragraph({ Title = "Auto parry status", Desc = State.parry.lastOutcome })
+    State.ui.combatStatus = Combat:Paragraph({ Title = "Combat counters", Desc = "No actions sent yet." })
+    State.ui.profileStatus = Combat:Paragraph({ Title = "Learned timing profiles", Desc = "No samples yet." })
+
+    local Learner = Window:Tab({ Title = "AP Learner", Icon = "solar:magic-stick-3-bold", Border = true })
+    Learner:Section({ Title = "Animation-ID learning — parry or dodge only", Opened = true })
+    State.ui.LearnerParryToggle = Learner:Toggle({ Title = "ANIMATION PARRY LEARNER — save animation ID, learn parry timing", Desc = "Alternative to the legacy reactive Auto Parry. Every SwingAlert inside the parry circle captures the attacker's currently-playing Action animation track ID. A separate animation watcher also detects fresh Action-priority tracks from mantras/abilities that do not emit SwingAlert. Parry is always the learned defense: ParryHighlight records PARRY and builds confidence (2 successful parries confirms it). Regular block records EARLY and shifts later; damage records LATE and shifts earlier. Dodge is NOT learned and never becomes a preferred profile: it is used only while our last parry attempt is on the game parry cooldown, e.g. a known follow-up hit in a multi-hit animation. Profiles persist in LearnerProfiles. Turning this on turns automatic legacy Auto Parry off.", Value = CONFIG.LearnerParry == true, Callback = function(v) optionChanged("LearnerParry", v == true) end })
+    State.ui.LearnerPanelToggle = Learner:Toggle({ Title = "Show movable AP Learner tab", Desc = "Shows the live floating learning panel. Drag its purple header bar anywhere on screen. Lists each saved animation ID, PARRY/DODGE confirmation, confidence %, learned delay, offset, and Parry/Dodge/Early-block/Hit counts.", Value = CONFIG.LearnerPanel == true, Callback = function(v) optionChanged("LearnerPanel", v == true) end })
+    State.ui.LearnerTrainingBotToggle = Learner:Toggle({ Title = "AP TRAINING BOT — walk to the nearest player and stay around them", Desc = "While Animation Learner is ON, the bot selects the nearest other living player character in Workspace, walks toward them with Humanoid:MoveTo, and stops when within the configured stand distance. If they move away it follows again. It also checks whether the Weapon tool is held and calls Humanoid:EquipTool(Weapon) when it is only in the Backpack. It does not attack or invite anyone; it only positions you near players so the learner can collect incoming parry/dodge samples. Pauses movement during an active guard, jumps once after being stuck, and stops immediately when turned OFF or F9. Starts OFF.", Value = CONFIG.LearnerTrainingBot == true, Callback = function(v) optionChanged("LearnerTrainingBot", v == true) end })
+    Learner:Slider({ Title = "Training bot — how close to stay (studs)", Desc = "The bot walks toward the nearest living player until within this distance, then stops and hangs around. If they move farther than this +0.5 studs it follows. Default 6 studs.", Step = 1, Value = { Min = 3, Max = 30, Default = math.clamp(math.floor(tonumber(CONFIG.TrainingBotStandDistance) or 6), 3, 30) }, Callback = function(v)
+        if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
+        local n = tonumber(v); if n then CONFIG.TrainingBotStandDistance = math.clamp(math.floor(n), 3, 30); saveOptions() end
+    end })
+    State.ui.trainingBotStatus = Learner:Paragraph({ Title = "Training bot position", Desc = "OFF" })
+    State.ui.learnerStatus = Learner:Paragraph({ Title = "Learning process", Desc = State.learner.lastMessage })
+    State.ui.learnerProfiles = Learner:Paragraph({ Title = "Saved animation profiles", Desc = "No animation IDs seen yet." })
+    Learner:Button({ Title = "Reset all learned animation profiles", Justify = "Center", Callback = function()
+        State.learner.profiles = {}; State.learner.counters = { attempts = 0, parries = 0, dodges = 0, blocks = 0, hits = 0 }; State.learner.active = {}; State.learner.lastMessage = "Learned animation profiles cleared."
+        saveLearnerProfiles()
+    end })
+    Learner:Paragraph({ Title = "How outcomes are read", Desc = "PARRY CONFIRMED = at least 2 ParryHighlight outcomes for this animation ID with confidence ≥75%. EARLY = held parry produced a regular block and no ParryHighlight; LATE = your HealthChanged lost HP. Coarse-to-fine timing search: start at estimated ms with a 200ms step. Early block increases timing by the step; a hit decreases it. Step halves on a direction reversal, grows 1.25x on repeated same-direction misses, and halves again after a successful parry. Minimum step 6.25ms, timing clamped 150–1300ms. Example: 500 early → +200 → 700 late → −100 → 600 early → +50 → 650 late → −25 → 625 early → +12.5 → 637.5ms. Parry cooldown is treated as unavailable for 1.5s after each parry attempt; only then does the learner send Dodge, and only during a known multi-hit follow-up/next incoming hit. Dodge outcomes are counted but never change parry confidence, timing offset, or preferred defense. A forced Block override is released immediately on ParryHighlight and no follow-up guard is scheduled for an unproven multi-hit animation. The first unseen extra hit is only observed quietly; once observed, that animation profile remembers how many extra hits to guard next time. Feint ClearAlert cancels. Server remains authoritative." })
+
+    local Builder = Window:Tab({ Title = "AP Builder", Icon = "solar:settings-bold", Border = true })
+    State.ui.builderTab = Builder
+    Builder:Section({ Title = "Animation list — select one", Opened = true })
+    local bLabels, bMap = builderDropdownData()
+    if #bLabels == 0 then bLabels = { "Waiting for nearby animations — stay near a player using abilities..." }; bMap = {} end
+    local bDefault = bLabels[1]
+    for lab, id in pairs(bMap) do if id == State.builder.selectedId then bDefault = lab; break end end
+    local function dropdownValue(v)
+        if type(v) == "table" then return v.Value or v.Title or v.Text or v[1] or "" end
+        return tostring(v or "")
+    end
+    State.ui.builderDropdown = Builder:Dropdown({ Title = "Animations (auto-populated from nearby + shared Learner profiles)", Desc = "● NEARBY rows were seen close to you recently. saved rows are the SAME animation IDs the Learner and Bot use. Click to select — no need to press a latest button or type an ID.", Values = bLabels, Value = bDefault, AllowNone = true, Width = 530, MenuWidth = 700, Callback = function(v) local id = bMap[dropdownValue(v)]; if id then builderSelect(id) end end })
+    Builder:Section({ Title = "Timeline — scrub animation and place parry markers", Opened = true })
+    State.ui.builderSelected = Builder:Paragraph({ Title = "Selected animation / manual parry points", Desc = "Pick an animation above. It immediately previews ON YOUR OWN PLAYER." })
+    Builder:Button({ Title = "⛔ IGNORE SELECTED ANIMATION — AP does nothing for it", Color = Color3.fromHex("#b45309"), Justify = "Center", Callback = function() builderSetIgnored(builderSelectedId(), true) end })
+    Builder:Button({ Title = "✓ STOP IGNORING SELECTED ANIMATION", Color = Color3.fromHex("#0d9488"), Justify = "Center", Callback = function() builderSetIgnored(builderSelectedId(), false) end })
+    State.ui.builderScrub = Builder:Slider({ Title = "SCRUB animation time — start 0.00s → end", Desc = "Drag to scrub. Your character pose follows the playhead. Attack animations captured are ≤3s.", Step = 0.01, Value = { Min = 0, Max = 3, Default = 0 }, Callback = function(v)
+        if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
+        local n = tonumber(v); if n then builderSetPlayhead(n) end
+    end })
+    Builder:Input({ Title = "Exact time (seconds) — optional", Desc = "Press Enter to jump the playhead and pose there.", Placeholder = "0.325", Value = "", Callback = function(v) local n = tonumber(v); if n then builderSetPlayhead(n) end end })
+    Builder:Button({ Title = "＋ ADD PARRY MARKER at playhead", Color = Color3.fromHex("#16a34a"), Justify = "Center", Callback = function() builderAddMarker() end })
+    Builder:Button({ Title = "↔ MOVE SELECTED MARKER to playhead", Color = Color3.fromHex("#7c3aed"), Justify = "Center", Callback = function() builderMoveSelected() end })
+    Builder:Button({ Title = "◀ PREVIOUS marker", Justify = "Center", Callback = function() builderStepMarker(-1) end })
+    Builder:Button({ Title = "NEXT marker ▶", Justify = "Center", Callback = function() builderStepMarker(1) end })
+    Builder:Button({ Title = "REMOVE selected marker", Color = Color3.fromHex("#b91c1c"), Justify = "Center", Callback = function() builderRemoveSelected() end })
+    Builder:Button({ Title = "CLEAR all markers for this animation", Color = Color3.fromHex("#b91c1c"), Justify = "Center", Callback = function()
+        local id = builderSelectedId(); if id then State.builder.markers[id] = nil; State.builder.selectedMarker = nil; saveBuilderMarkers(); updateBuilderUI() end
+    end })
+    State.ui.builderStatus = Builder:Paragraph({ Title = "How markers work", Desc = "Multiple PARRY markers allowed per animation. Selecting a marker loads its time into the playhead; scrub/enter a new time then press MOVE SELECTED MARKER. Marker times are seconds from animation start and save automatically." })
+    if State.builder.selectedId then
+        task.defer(function()
+            if not State.ui.builderScrub then return end
+            builderPreview(State.builder.selectedId, State.builder.time or 0, false)
+            pcall(State.ui.builderScrub.SetMax, State.ui.builderScrub, math.max(0.01, math.floor(builderLength(State.builder.selectedId) * 100 + 0.5) / 100))
+        end)
+    end
+
+    local Confirmed = Window:Tab({ Title = "Builder Confirmed", Icon = "solar:settings-bold", Border = true })
+    State.ui.confirmedTab = Confirmed
+    Confirmed:Section({ Title = "Confirm / ignore picker — choose an animation to preview and edit", Opened = true })
+    State.ui.builderConfirmedList = Confirmed:Paragraph({ Title = "Confirmed ✓ and Ignored ⛔ animations (persist across reloads)", Desc = "No confirmed or ignored animations yet." })
+    Confirmed:Section({ Title = "Ignored animations — AP does nothing with these", Opened = true })
+    State.ui.builderIgnoredList = Confirmed:Paragraph({ Title = "Ignored list (persists)", Desc = "No ignored animations." })
+    local function ignoredStep(delta)
+        local ids = {}
+        for iid in pairs(State.builder.ignored) do ids[#ids + 1] = iid end
+        table.sort(ids)
+        if #ids == 0 then State.builder.ignoredPickId = nil; updateBuilderUI(); return end
+        local idx = 1
+        for i, iid in ipairs(ids) do if iid == State.builder.ignoredPickId then idx = i end end
+        State.builder.ignoredPickId = ids[((idx - 1 + delta) % #ids) + 1]
+        updateBuilderUI()
+    end
+    Confirmed:Button({ Title = "◀ PREVIOUS ignored animation", Justify = "Center", Callback = function() ignoredStep(-1) end })
+    Confirmed:Button({ Title = "NEXT ignored animation ▶", Justify = "Center", Callback = function() ignoredStep(1) end })
+    Confirmed:Button({ Title = "⛔ IGNORE the selected edit target", Color = Color3.fromHex("#b45309"), Justify = "Center", Callback = function() builderSetIgnored(State.builder.editPickId or builderSelectedId(), true) end })
+    Confirmed:Button({ Title = "✓ UNIGNORE highlighted or picked ignored animation", Color = Color3.fromHex("#0d9488"), Justify = "Center", Callback = function()
+        local target = State.builder.editPickId
+        if not target or not State.builder.ignored[target] then target = State.builder.ignoredPickId or State.builder.selectedId end
+        builderSetIgnored(target, false)
+    end })
+    Confirmed:Paragraph({ Title = "Pick a confirmed or ignored animation", Desc = "Use Previous/Next below to highlight either a confirmed or ignored animation in the list above. You can PLAY the highlighted one on your own character, or EDIT it in AP Builder. Editing an ignored animation still does not make AP act on it until you stop ignoring it." })
+    local function confirmedStep(delta)
+        local ids = builderMarkedIds()
+        if #ids == 0 then State.builder.editPickId = nil; updateBuilderUI(); return end
+        local idx = 1
+        for i, id in ipairs(ids) do if id == State.builder.editPickId then idx = i end end
+        idx = ((idx - 1 + delta) % #ids) + 1
+        State.builder.editPickId = ids[idx]
+        if State.builder.ignored[State.builder.editPickId] then State.builder.ignoredPickId = State.builder.editPickId end
+        updateBuilderUI()
+    end
+    Confirmed:Button({ Title = "◀ PREVIOUS confirmed / ignored animation", Justify = "Center", Callback = function() confirmedStep(-1) end })
+    Confirmed:Button({ Title = "NEXT confirmed / ignored animation ▶", Justify = "Center", Callback = function() confirmedStep(1) end })
+    State.ui.confirmedPickDesc = Confirmed:Paragraph({ Title = "Play / edit target", Desc = "No confirmed or ignored animation selected." })
+    Confirmed:Button({ Title = "▶ PLAY highlighted confirmed / ignored animation on MY character", Color = Color3.fromHex("#2563eb"), Justify = "Center", Callback = function()
+        local id = State.builder.editPickId
+        if id then builderPreview(id, 0, true) end
+    end })
+    Confirmed:Button({ Title = "✎ EDIT SELECTED IN AP BUILDER →", Color = Color3.fromHex("#16a34a"), Justify = "Center", Callback = function()
+        local id = State.builder.editPickId
+        if not id then return end
+        builderSelect(id)
+        local first = State.builder.markers[id] and State.builder.markers[id][1]
+        if first then
+            State.builder.selectedMarker = 1
+            builderSetPlayhead(first)
+            if State.ui.builderScrub then pcall(State.ui.builderScrub.Set, State.ui.builderScrub, first) end
+        end
+        if State.ui.builderTab and State.ui.builderTab.Select then State.ui.builderTab:Select() end
+        updateBuilderUI()
+    end })
+    Confirmed:Button({ Title = "Open AP Builder without changing selection →", Justify = "Center", Callback = function() if State.ui.builderTab and State.ui.builderTab.Select then State.ui.builderTab:Select() end end })
+
+    local Esp = Window:Tab({ Title = "ESP", Icon = "solar:eye-bold", Border = true })
+    Esp:Section({ Title = "Players only — box outline + name + HP", Opened = true })
+    State.ui.ESPToggle = Esp:Toggle({ Title = "Player box ESP — all Workspace players, through walls, offscreen included", Desc = "Scan every living player character in Workspace regardless of visibility or occlusion. On-screen players get an outline box; offscreen/behind-camera players get a compact outline box pinned to the correct screen edge. Shows only outline, display name and current/max HP. No fill, tracer, arrow, item or NPC ESP. Setting persists across respawn/rejoin when enabled.", Value = CONFIG.ESP, Callback = function(v) optionChanged("ESP", v == true) end })
+    State.ui.espStatus = Esp:Paragraph({ Title = "ESP boxes", Desc = "ESP is off." })
+
+    local Settings = Window:Tab({ Title = "Settings", Icon = "solar:settings-bold", Border = true })
+    Settings:Section({ Title = "Appearance", Opened = true })
+    State.ui.uiTransparencySlider = Settings:Slider({ Title = "UI transparency — 0 solid … 90 almost invisible", Desc = "Fades backgrounds, icons, strokes and text of the WindUI window plus Hub Hotkeys/AP floating panels. Saves automatically. ESP boxes, crosshair and parry ring stay crisp. Move slider back to 0 to restore original solidity.", Step = 1, Value = { Min = 0, Max = 90, Default = math.clamp(math.floor(tonumber(CONFIG.UiTransparency) or 0), 0, 90) }, Callback = function(v)
+        if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
+        local n = tonumber(v)
+        if n then CONFIG.UiTransparency = math.clamp(math.floor(n), 0, 90); applyUIAppearance(); saveOptions() end
+    end })
+    Settings:Button({ Title = "Reset UI transparency to 0 (solid)", Justify = "Center", Callback = function()
+        if State.ui.uiTransparencySlider and State.ui.uiTransparencySlider.Set then pcall(State.ui.uiTransparencySlider.Set, State.ui.uiTransparencySlider, 0) else CONFIG.UiTransparency = 0; applyUIAppearance(); saveOptions() end
+    end })
+    Settings:Section({ Title = "Timing", Opened = true })
+    Settings:Slider({ Title = "Auto Swing interval (seconds)", Desc = "Delay between LightAttack pulses.", Step = 0.05, Value = { Min = 0.25, Max = 1.0, Default = math.clamp(tonumber(CONFIG.SwingInterval) or 0.45, 0.25, 1.0) }, Callback = function(v)
+        if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
+        local n = tonumber(v); if n then CONFIG.SwingInterval = math.clamp(n, 0.25, 1.0); saveOptions() end
+    end })
+    Settings:Slider({ Title = "Auto Mantra interval (seconds)", Desc = "Delay between mantra casts; rotates through owned Mantra/Utility tools.", Step = 0.05, Value = { Min = 0.5, Max = 3.0, Default = math.clamp(tonumber(CONFIG.MantraInterval) or 1.25, 0.5, 3.0) }, Callback = function(v)
+        if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
+        local n = tonumber(v); if n then CONFIG.MantraInterval = math.clamp(n, 0.5, 3.0); saveOptions() end
+    end })
+    Settings:Slider({ Title = "Auto Parry early lead (seconds)", Desc = "Base early guard offset before the predicted impact. Ping/jitter margins are added automatically. Default 0.14s.", Step = 0.01, Value = { Min = 0.06, Max = 0.28, Default = math.clamp(tonumber(CONFIG.ParryLead) or 0.14, 0.06, 0.28) }, Callback = function(v)
+        if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
+        local n = tonumber(v); if n then CONFIG.ParryLead = math.clamp(n, 0.06, 0.28) end
+    end })
+    Settings:Slider({ Title = "Auto Parry distance / range (studs)", Desc = "Horizontal distance from your HumanoidRootPart to the attacker. SwingAlerts from outside this radius are ignored. The neon ring shows this exact radius. Default 18 studs; maximum 100.", Step = 1, Value = { Min = 5, Max = 100, Default = math.clamp(math.floor(tonumber(CONFIG.ParryRange) or 18), 5, 100) }, Callback = function(v)
+        if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
+        local n = tonumber(v); if n then CONFIG.ParryRange = math.clamp(math.floor(n), 5, 100); saveOptions() end
+    end })
+    Settings:Slider({ Title = "Maximum multi-hit follow-up taps", Desc = "After a parry or damage event, keep defending a chained animation at the learned follow-up gap for this many extra hits. Set 0 to disable multi-hit anticipation.", Step = 1, Value = { Min = 0, Max = 8, Default = math.clamp(math.floor(tonumber(CONFIG.MultiHitFollowups) or 4), 0, 8) }, Callback = function(v)
+        if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
+        local n = tonumber(v); if n then CONFIG.MultiHitFollowups = math.clamp(math.floor(n), 0, 8) end
+    end })
+    Settings:Button({ Title = "Reset learned parry timings", Justify = "Center", Callback = function() State.parry.profiles = {}; State.parry.pending = {}; State.parry.lastOutcome = "Learned timing profiles cleared." end })
+    Settings:Section({ Title = "Customize ESP + parry ring colors", Opened = true })
+    Settings:Paragraph({ Title = "Hex color inputs", Desc = "Enter a 6-digit hex color, with or without # (example #22dc5f or ff8800). Colors apply immediately, save to ConstelliaHub_options.json and survive respawn/rejoin. ESP outline, ESP name/HP text, the green HP bar, and the parry range ring each have their own color." })
+    for _, spec in ipairs({
+        { conf = "ESPBoxColor", label = "ESP outline box color" },
+        { conf = "ESPTextColor", label = "ESP name + HP text color" },
+        { conf = "ESPHealthColor", label = "ESP health bar color (default green)" },
+        { conf = "ParryRingColor", label = "Auto parry distance ring color" },
+    }) do
+        Settings:Input({ Title = spec.label .. " — hex", Desc = "Current: " .. tostring(CONFIG[spec.conf]) .. ". Type #RRGGBB and press Enter.", Placeholder = "#RRGGBB", Value = tostring(CONFIG[spec.conf]), Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            local normalized = normalizeHexColor(v)
+            if normalized then
+                CONFIG[spec.conf] = normalized
+                refreshCustomColors(); saveOptions()
+                State.colorNotice = spec.label .. " set to " .. normalized .. "."
+            else
+                State.colorNotice = "Invalid color '" .. tostring(v) .. "' — kept " .. tostring(CONFIG[spec.conf]) .. ". Use 6 hex digits like #22dc5f."
+            end
+            setDesc("colorStatus", State.colorNotice)
+        end })
+    end
+    State.ui.colorStatus = Settings:Paragraph({ Title = "Color status", Desc = "Defaults: #ef4444 ESP box, #f5f5f5 ESP text, #22dc5f health bar, #ffaa37 parry ring." })
+    Settings:Section({ Title = "Configurable hotkeys and side HUD", Opened = true })
+    Settings:Toggle({ Title = "Show hotkey panel on the right side of the screen", Desc = "A compact persistent HUD that follows you in every respawn and lists your current keys plus ON/OFF status. Its text updates immediately when you rebind a key or toggle a feature.", Value = CONFIG.HotkeyHUD == true, Callback = function(v) optionChanged("HotkeyHUD", v == true) end })
+    Settings:Paragraph({ Title = "How to change a hotkey", Desc = "Click a key input below, type any Roblox keyboard KeyCode name (for example F6, R, Q, T, RightAlt, LeftControl), then press Enter or click away. Invalid names are rejected and keep the previous key. Duplicate keys are allowed but the first matching action wins." })
+    State.ui.hotkeyInputs = {}
+    for _, spec in ipairs({
+        { conf = "HotkeyAutoSwing", label = "Auto Swing key" },
+        { conf = "HotkeyAutoParry", label = "Auto Parry key" },
+        { conf = "HotkeyAutoMantra", label = "Auto Mantra key" },
+        { conf = "HotkeyESP", label = "Box ESP key" },
+        { conf = "HotkeyPanic", label = "Panic stop key" },
+    }) do
+        State.ui.hotkeyInputs[spec.conf] = Settings:Input({ Title = spec.label, Desc = "Current: " .. tostring(CONFIG[spec.conf]) .. " — type a keyboard KeyCode name and press Enter.", Placeholder = tostring(CONFIG[spec.conf]), Value = tostring(CONFIG[spec.conf]), Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            local normalized = normalizeHotkey(v)
+            if normalized then
+                CONFIG[spec.conf] = normalized
+                saveOptions(); State.hotkeyNotice = spec.label .. " changed to " .. normalized .. "."; refreshHotkeyHUD(true)
+            else
+                State.hotkeyNotice = "Invalid hotkey '" .. tostring(v) .. "' — keep " .. tostring(CONFIG[spec.conf]) .. ". Use a keyboard KeyCode name such as F6, R, Q or RightAlt."
+            end
+            setDesc("hotkeyStatus", State.hotkeyNotice)
+        end })
+    end
+    Settings:Button({ Title = "Reset hotkeys to F6 / F7 / F8 / F10 / F9 defaults", Justify = "Center", Callback = function()
+        for _, conf in ipairs({ "HotkeyAutoSwing", "HotkeyAutoParry", "HotkeyAutoMantra", "HotkeyESP", "HotkeyPanic" }) do CONFIG[conf] = DEFAULTS[conf] end
+        saveOptions(); State.hotkeyNotice = "Hotkeys reset to defaults: F6 Auto Swing, F7 Auto Parry, F8 Auto Mantra, F10 Box ESP, F9 Panic."; refreshHotkeyHUD(true); setDesc("hotkeyStatus", State.hotkeyNotice)
+    end })
+    State.ui.hotkeyStatus = Settings:Paragraph({ Title = "Hotkey status", Desc = "Hotkeys and side HUD settings are saved automatically. Changes apply immediately without executing the script again." })
+    Settings:Button({ Title = "PANIC STOP — turn off all automation + ESP + visualizer", Color = Color3.fromHex("#dc2626"), Justify = "Center", Callback = function() panicStop() end })
+    return Window
+end
+
+panicStop = function()
+    for k in pairs({ AutoSwing = true, AutoParry = true, LearnerParry = true, LearnerTrainingBot = true, AutoMantra = true, ESP = true, ParryRangeVisualizer = true }) do CONFIG[k] = false end
+    CONFIG.LegacyRestoreLearner = false
+    State.parry.pending = {}; State.learner.active = {}; State.learner.watch = nil; State.parry.lastOutcome = "PANIC STOP — all automation off."; releaseOverrides(); stopTrainingBotMovement(); espCleanup(); destroyParryRangeVisualizer(); saveOptions()
+    for _, key in ipairs({ "AutoSwing", "AutoParry", "LearnerParry", "LearnerTrainingBot", "AutoMantra", "ESP", "ParryRangeVisualizer" }) do
+        local w = State.ui[key .. "Toggle"]; if w and type(w.Set) == "function" then pcall(w.Set, w, false) end
+    end
+    refreshHotkeyHUD(true)
+    log("PANIC STOP")
+end
+State.panicCallback = panicStop
+local panicStopRef = function() panicStop() end
+
+local function formattedProfileRows()
+    local rows = {}
+    for _, p in pairs(State.parry.profiles) do
+        rows[#rows + 1] = string.format("%s / %s — impact %.0f ms, gap %.0f ms, %d sample(s), %d parry, %d hit", p.name, p.weapon, p.delay * 1000, p.gap * 1000, p.samples, p.successes, p.hits)
+    end
+    table.sort(rows)
+    if #rows == 0 then return "No samples yet. The first estimate comes from enemy weapon SwingSpeed, then each observed ParryHighlight or damage event updates that attacker/weapon profile. Jitter widens the lead automatically." end
+    if #rows > 10 then rows = table.move(rows, #rows - 9, #rows, 1) end
+    return table.concat(rows, "\n")
+end
+local function refreshUI()
+    local s = State.stats
+    local c, h = currentCharacter()
+    local dash = {}
+    dash[#dash + 1] = string.format("Place: %s (%s)  •  GameId %s", MODE, tostring(game.PlaceId), tostring(game.GameId))
+    dash[#dash + 1] = string.format("Game: %s  •  Area: %s", "Fall of Constellia", tostring(LocalPlayer:GetAttribute("CurrentArea") or "?"))
+    local first, last = LocalPlayer:GetAttribute("FirstName"), LocalPlayer:GetAttribute("LastName")
+    dash[#dash + 1] = string.format("Character: %s  •  Race: %s", tostring(first and (tostring(first) .. " " .. tostring(last or "")) or LocalPlayer.DisplayName), tostring((LocalPlayer:GetAttribute("CoreCosmeticsSig") or "?"):match("^([^|]+)") or "?"))
+    if isAliveChar(c, h) then
+        local v = pronounInfo()
+        dash[#dash + 1] = string.format("Health: %d / %d (%.0f%%)  •  Armor: %s / %s  •  Break meter: %s / %s", math.floor(h.Health + 0.5), math.floor(h.MaxHealth + 0.5), h.Health / math.max(h.MaxHealth, 1) * 100, tostring(v.armor or "?"), tostring(v.armorMax or "?"), tostring(v.breakMeter or "?"), tostring(v.breakMax or "?"))
+        dash[#dash + 1] = string.format("Blood: %s/%s  •  Ether: %s/%s  •  Water: %s/%s", tostring(v.blood or "?"), tostring(v.bloodMax or "?"), tostring(v.ether or "?"), tostring(v.etherMax or "?"), tostring(v.water or "?"), tostring(v.waterMax or "?"))
+        local w = weaponInfo(c, LocalPlayer)
+        dash[#dash + 1] = string.format("Weapon: %s  •  Combat target: %s  •  Nearby on-screen ESP boxes: %d", w and (tostring(w.display) .. (w.swingSpeed and ("  •  swing " .. tostring(w.swingSpeed) .. "x") or "")) or "none detected", tostring(c:GetAttribute("HasCombatTarget") == true), State.esp.count)
+    else
+        dash[#dash + 1] = "Character: waiting for alive character / respawn."
+    end
+    local mantras = mantraList(); local names = {}
+    for i, tool in ipairs(mantras) do if i <= 4 then names[#names + 1] = prettyMantra(tool) end end
+    dash[#dash + 1] = "Mantras: " .. (#names > 0 and table.concat(names, ", ") or "none detected")
+    dash[#dash + 1] = string.format("Auto Swing: %s  •  Legacy Auto Parry: %s  •  Animation Learner: %s  •  Auto Mantra: %s  •  Box ESP: %s", tostring(CONFIG.AutoSwing), tostring(CONFIG.AutoParry), tostring(CONFIG.LearnerParry), tostring(CONFIG.AutoMantra), tostring(CONFIG.ESP))
+    dash[#dash + 1] = string.format("Parry circle: %.0f studs  •  ring %s  •  learner saved IDs: %d", tonumber(CONFIG.ParryRange) or 18, CONFIG.ParryRangeVisualizer and "ON" or "OFF", (function() local n = 0; for _ in pairs(State.learner.profiles) do n = n + 1 end; return n end)())
+    if MODE == "SETUP" then dash[#dash + 1] = "Setup place: dashboard is read-only. Combat hotkeys need an in-game character." end
+    setDesc("dashboard", table.concat(dash, "\n"))
+    setDesc("parryStatus", State.parry.lastOutcome .. string.format("\nNetwork: RTT %.0f ms  •  baseline %.0f ms  •  jitter %.0f ms%s", State.net.rtt * 1000, State.net.baseline * 1000, State.net.jitter * 1000, os.clock() < State.net.spikeUntil and "  •  LAG SPIKE — guard widened" or ""))
+    setDesc("combatStatus", string.format("Swing pulses: %d  •  Mantra casts: %d  •  Last mantra: %s\nParry alerts in range: %d  •  Ignored outside range: %d  •  Feints cancelled: %d  •  Parries: %d  •  Damage events: %d  •  Late alerts: %d  •  Unresolved windows: %d", s.swings, s.mantras, State.lastMantraName ~= "" and State.lastMantraName or "none", s.parryAlerts, s.outOfRange or 0, s.feints, s.parries, s.hitsTaken, s.lateAlerts, s.blockedNoEvent))
+    setDesc("profileStatus", formattedProfileRows())
+    setDesc("espStatus", CONFIG.ESP and string.format("ESP ON — %d player box(es) drawn, %d pinned to a screen edge from outside the viewport/behind camera. Scans every living player character in Workspace regardless of occlusion. Boxes contain only an outline, display name, and current/max HP. No fill/tracer/item/NPC/chest ESP.", State.esp.count, State.esp.offscreen) or "ESP is off.")
+    setDesc("learnerStatus", State.learner.lastMessage)
+    local lpRows = {}; for _, p in pairs(State.learner.profiles) do lpRows[#lpRows + 1] = string.format("%s %s conf %.0f%% timing %.1fms step ±%.2fms P%d D%d B%d H%d", p.id, p.label, (p.confidence or 0) * 100, tonumber(p.timingMs) or ((p.delay or 0) + (p.parryOffset or 0)) * 1000, tonumber(p.learnStepMs) or 200, p.parries, p.dodges, p.blocks, p.hits) end; table.sort(lpRows)
+    setDesc("learnerProfiles", #lpRows > 0 and table.concat(lpRows, "\n") or "No animation IDs seen yet.")
+    local tb = State.trainingBot
+    setDesc("trainingBotStatus", (CONFIG.LearnerTrainingBot and CONFIG.LearnerParry) and (tb.targetName and string.format("WALKING AFTER %s — %.1f studs away; stand distance %.0f. %s", tb.targetName, tonumber(tb.distance) or -1, tonumber(CONFIG.TrainingBotStandDistance) or 6, tb.distance and tb.distance <= (tonumber(CONFIG.TrainingBotStandDistance) or 6) + 0.5 and "Within range: standing around them." or "Moving to them.") or "No other living player character found in Workspace — waiting.") or "OFF (turn on AP TRAINING BOT in the AP Learner tab; requires Animation Learner ON).")
+    updateBuilderUI()
+    refreshLearnerPanel()
+    setDesc("dashboardHelp", string.format("%s = Auto Swing   •   %s = Auto Parry   •   %s = Auto Mantra   •   %s = Panic stop   •   %s = Box ESP   •   HUD on right side", CONFIG.HotkeyAutoSwing, CONFIG.HotkeyAutoParry, CONFIG.HotkeyAutoMantra, CONFIG.HotkeyPanic, CONFIG.HotkeyESP))
+    if State.hotkeyNotice then setDesc("hotkeyStatus", State.hotkeyNotice) end
+end
+
+local function onHotkeyPressed(keyName)
+    if keyName == CONFIG.HotkeyAutoSwing then toggleKey("AutoSwing")
+    elseif keyName == CONFIG.HotkeyAutoParry then toggleKey("AutoParry")
+    elseif keyName == CONFIG.HotkeyAutoMantra then toggleKey("AutoMantra")
+    elseif keyName == CONFIG.HotkeyPanic then panicStop()
+    elseif keyName == CONFIG.HotkeyESP then toggleKey("ESP") end
+    refreshHotkeyHUD(true)
+end
+local function bindHotkeys()
+    State.conns[#State.conns + 1] = UIS.InputBegan:Connect(function(input, processed)
+        if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+        if UIS:GetFocusedTextBox() then return end
+        onHotkeyPressed(input.KeyCode.Name)
+    end)
+end
+
+--==============================================================
+-- Topmost crosshair overlay (never takes mouse input)
+--==============================================================
+local function ensureCrosshairGui()
+    if State.crosshairGui then return end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not pg then return end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "ConstelliaTopCrosshair"; gui.IgnoreGuiInset = true; gui.ResetOnSpawn = false
+    gui.DisplayOrder = 2147483647; gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; gui.Enabled = true
+    local function bar(parent, name, w, h, ox, oy, color)
+        local f = Instance.new("Frame"); f.Name = name; f.AnchorPoint = Vector2.new(0.5, 0.5)
+        f.Size = UDim2.fromOffset(w, h); f.Position = UDim2.new(0.5, ox, 0.5, oy)
+        f.BackgroundColor3 = color; f.BorderSizePixel = 0; f.Active = false; f.Parent = parent; return f
+    end
+    local root = Instance.new("Frame"); root.Name = "Reticle"; root.BackgroundTransparency = 1; root.Active = false
+    root.AnchorPoint = Vector2.new(0.5, 0.5); root.Size = UDim2.fromOffset(26, 26); root.Parent = gui
+    local black = Color3.new(0, 0, 0); local white = Color3.fromHex("#f8fafc")
+    bar(root, "TopShade", 4, 13, 0, -10, black); bar(root, "BottomShade", 4, 13, 0, 10, black)
+    bar(root, "LeftShade", 13, 4, -10, 0, black); bar(root, "RightShade", 13, 4, 10, 0, black)
+    bar(root, "Top", 2, 10, 0, -10, white); bar(root, "Bottom", 2, 10, 0, 10, white)
+    bar(root, "Left", 10, 2, -10, 0, white); bar(root, "Right", 10, 2, 10, 0, white)
+    bar(root, "CenterDot", 3, 3, 0, 0, white)
+    gui.Parent = pg; State.crosshairGui = gui
+end
+local function updateCrosshairPosition()
+    local gui = State.crosshairGui
+    if not gui or not gui.Parent then return end
+    local root = gui:FindFirstChild("Reticle"); if not root then return end
+    local p = UIS:GetMouseLocation()
+    root.Position = UDim2.fromOffset(p.X, p.Y)
+end
+
+--==============================================================
+-- Boot
+--==============================================================
+unloadWindUIArtifacts()
+loadLearnerProfiles()
+loadBuilderMarkers()
+hookCharacter()
+bindHotkeys()
+State.conns[#State.conns + 1] = UIS.InputBegan:Connect(onBuilderHotkeyInput)
+State.effectConn = (RS.Requests:FindFirstChild("ClientEffect")).OnClientEvent:Connect(handleClientEffect)
+State.conns[#State.conns + 1] = State.effectConn
+spawnTracked(parrySchedulerTick)
+spawnTracked(learnerTick)
+spawnTracked(autoSwingTick)
+spawnTracked(autoMantraTick)
+spawnTracked(learnerTrainingBotTick)
+ensureCrosshairGui()
+State.conns[#State.conns + 1] = RunService.RenderStepped:Connect(function() updateESP(); updateParryRangeVisualizer(); refreshHotkeyHUD(false); applyTrainingBotMovement(); updateCrosshairPosition() end)
+State.conns[#State.conns + 1] = RunService.Heartbeat:Connect(function() applyTrainingBotMovement() end)
+spawnTracked(makeWindUI)
+spawnTracked(function() task.wait(1.2); if State.running then applyUIAppearance() end end)
+spawnTracked(function()
+    task.wait(0.15)
+    while State.running do
+        local ok, err = pcall(refreshUI)
+        if not ok then log("ui refresh error: %s", tostring(err)) end
+        task.wait(0.5)
+    end
+end)
+spawnTracked(function()
+    while State.running do
+        pcall(function()
+            local c = State.learner.counters; local tb = State.trainingBot
+            local payload = {
+                clock = os.clock(), time = os.time(), running = State.running, mode = MODE,
+                learner = CONFIG.LearnerParry == true, legacy = CONFIG.AutoParry == true, bot = CONFIG.LearnerTrainingBot == true,
+                panelVisible = State.learner.panel.gui ~= nil and State.learner.panel.gui.Enabled == true,
+                tickAge = os.clock() - (State.learner.tickClock or 0), tickClock = State.learner.tickClock,
+                counters = { attempts = c.attempts, parries = c.parries, dodges = c.dodges, blocks = c.blocks, hits = c.hits },
+                profiles = (function() local n = 0 for _ in pairs(State.learner.profiles) do n = n + 1 end return n end)(),
+                active = (function() local n = 0 for _ in pairs(State.learner.active) do n = n + 1 end return n end)(),
+                candidates = (function() local n = 0 for _ in pairs(State.learner.animCandidates) do n = n + 1 end return n end)(),
+                watching = (function() local n = 0 for _ in pairs(State.learner.animWatch) do n = n + 1 end return n end)(),
+                watcherSightings = State.learner.watcherSightings or 0, lastMessage = tostring(State.learner.lastMessage):sub(1, 500),
+                lastFiltered = State.learner.lastFilteredAnimation and (State.learner.lastFilteredAnimation.reason .. ":" .. tostring(State.learner.lastFilteredAnimation.enemy)) or nil,
+                botActive = tb.active == true, botTarget = tb.targetName, botDistance = tb.distance,
+                botPathCount = tb.path and #tb.path or 0, botPathBusy = tb.pathBusy == true, botPathIndex = tb.pathIndex,
+                weaponOut = tb.weaponOut == true, lastWeaponAttemptOk = tb.lastWeaponAttemptOk,
+                espCount = State.esp.count, espOffscreen = State.esp.offscreen, parryRange = CONFIG.ParryRange,
+                savedLen = #tostring(CONFIG.LearnerProfiles or ""), savedClock = State.lastSaveClock,
+                lastBlockDelta = State.learner.lastBlockDelta,
+                lastTickError = State.learner.lastTickError,
+                builderObserved = (function() local n = 0 for _ in pairs(State.builder.observed) do n = n + 1 end return n end)(),
+                builderMarkerTotal = (function() local n = 0 for _, list in pairs(State.builder.markers) do n = n + #list end return n end)(),
+                builderIgnored = (function() local n = 0 for _ in pairs(State.builder.ignored) do n = n + 1 end return n end)(),
+            }
+            writefile("ConstelliaHub_health.json", HttpService:JSONEncode(payload))
+        end)
+        task.wait(2)
+    end
+end)
+
+HUB_ENV.ConstelliaHub = { mode = MODE, config = CONFIG, state = State, stop = stopHub, save = saveOptions, version = "1.3.0", _debug = { onEffect = handleClientEffect, refreshUI = refreshUI, updateESP = updateESP, press = onHotkeyPressed, refreshColors = refreshCustomColors, refreshHUD = refreshHotkeyHUD, refreshRing = updateParryRangeVisualizer, learnerResolve = learnerResolve, learnerStart = learnerStartAttempt, learnerCapture = captureAnimationId, learnerWatch = learnerAnimationWatcher, builderSelect = builderSelect, builderAdd = builderAddMarker, builderMove = builderMoveSelected, builderRemove = builderRemoveSelected, builderStep = builderStepMarker, builderUpdate = updateBuilderUI, builderSave = saveBuilderMarkers, builderIgnore = builderSetIgnored } }
+log("Fall of Constellia Hub loaded — mode=%s place=%s", MODE, tostring(game.PlaceId))
