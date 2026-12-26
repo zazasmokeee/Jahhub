@@ -46,6 +46,13 @@ local function findVisibleTextLabel(key)
     end
     return nil
 end
+local function findVisibleButtonNamed(key)
+    local want=string.lower(tostring(key))
+    for _,d in ipairs(PlayerGui:GetDescendants()) do
+        if d:IsA("GuiButton") and uiVisible(d) and string.find(string.lower(tostring(d.Name)),want,1,true) then return d end
+    end
+    return nil
+end
 local function clickAt(x,y)
     if type(mousemoveabs)~="function" then return false end
     if not pcall(mousemoveabs,x,y) then return false end
@@ -58,6 +65,31 @@ local function clickControl(d)
     local p=d.AbsolutePosition; local z=d.AbsoluteSize
     return clickAt(p.X+z.X*0.5,p.Y+z.Y*0.5)
 end
+local function pressButton(d)
+    -- Roblox ignores synthetic cursor clicks when its window is not focused.
+    -- GuiButton handlers can be run at the game's own thread identity instead;
+    -- identity 8 (executor) makes those handlers fail require() with
+    -- "Cannot require a non-RobloxScript module from a RobloxScript".
+    if not d then return false end
+    if type(getconnections)=="function" and type(setidentity)=="function" then
+        local ok,cs=pcall(getconnections,d.Activated)
+        if ok and type(cs)=="table" and #cs>0 then
+            local previous=8; if type(getidentity)=="function" then local a,v=pcall(getidentity); if a and type(v)=="number" then previous=v end end
+            local switched=pcall(setidentity,2)
+            local activated=false
+            if switched then
+                -- Activated handlers expect a mouse input record (not the
+                -- button itself). Run every connection: LobbyReady has two
+                -- handlers and stopping after the first would not submit.
+                local mouseInput={UserInputType=Enum.UserInputType.MouseButton1,UserInputState=Enum.UserInputState.Begin,KeyCode=Enum.KeyCode.Unknown,Position=Vector3.new(0,0,0)}
+                for _,c in ipairs(cs) do if type(c.Function)=="function" then local o=pcall(c.Function,mouseInput); if o then activated=true end end end
+                pcall(setidentity,previous)
+            end
+            if activated then S.lastUiAt=os.clock(); return true end
+        end
+    end
+    local ok=clickControl(d); if ok then S.lastUiAt=os.clock() end; return ok
+end
 local function clickNormalized(nx,ny)
     local vp=workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
     if not vp then return false end
@@ -65,7 +97,7 @@ local function clickNormalized(nx,ny)
 end
 local function clickNamedOrFallback(key,nx,ny)
     local b=findVisibleTextButton(key)
-    if b then local ok=clickControl(b); S.lastUiAt=os.clock(); return ok end
+    if b then return pressButton(b) end
     return clickNormalized(nx,ny)
 end
 local function pressIntroContinueSoon()
@@ -74,7 +106,7 @@ local function pressIntroContinueSoon()
         for i=1,36 do
             if not S.running or not C.enabled or not C.autoLobby then return end
             local b=findVisibleTextButton("continue")
-            if b then clickControl(b); note("Lobby: clicked intro Continue"); return end
+            if b then pressButton(b); note("Lobby: clicked intro Continue"); return end
             task.wait(0.45)
         end
         if S.running and C.enabled and C.autoLobby then clickNormalized(0.6413,0.9468); note("Lobby: clicked intro Continue fallback") end
@@ -417,15 +449,20 @@ local function step()
         elseif st.mainMenu==true then
             -- Title screen: PLAY is the right-side button. Clicking it is
             -- required for both an existing saved run and entering the hub.
-            local play=findVisibleTextLabel("play"); local ok=false
-            if play then ok=clickControl(play); S.lastUiAt=os.clock() else ok=clickNormalized(0.9564,0.5675) end
+            local play=findVisibleButtonNamed("play") or findVisibleTextLabel("play"); local ok=false
+            if play then ok=pressButton(play) else ok=clickNormalized(0.9564,0.5675) end
             note("Lobby: click PLAY ("..tostring(ok)..") — save "..tostring(ss.available)..", floor "..tostring(ss.floor or 0))
         else
-            local solo=findVisibleTextLabel("solo") or findVisibleTextButton("solo")
+            -- The lobby's Solo control is an ImageButton named "Solo", not a
+            -- TextButton. Looking only at text controls made auto-start wait
+            -- forever on a real lobby screen.
+            local solo=findVisibleButtonNamed("solo") or findVisibleTextLabel("solo") or findVisibleTextButton("solo")
             local affinity=findVisibleTextLabel("affinity") or findVisibleTextLabel("weapon")
-            if solo then local ok=clickControl(solo); S.lastUiAt=os.clock(); note("Lobby hub: click Solo ("..tostring(ok)..")")
-            elseif affinity then
-                local ok=clickNormalized(0.969,0.776); note("Lobby setup: click Start/checkmark ("..tostring(ok)..")")
+            if solo then local ok=pressButton(solo); note("Lobby hub: click Solo ("..tostring(ok)..")")
+            elseif (findVisibleButtonNamed("lobbyready") or affinity) then
+                local ready=findVisibleButtonNamed("lobbyready"); local ok=false
+                if ready then ok=pressButton(ready) else ok=clickNormalized(0.969,0.776) end
+                note("Lobby setup: click Start/checkmark ("..tostring(ok)..")"..(ready and " [LobbyReady]" or " [fallback]"))
                 if ok then pressIntroContinueSoon() end
             elseif ss.available==true and ss.completed~=true then
                 send("ContinueRun",{saveMode=(ss.mode=="multiplayer" and "multiplayer" or "solo")}); note("Setup: ContinueRun saved campaign (floor "..tostring(ss.floor)..", "..tostring(ss.actName)..")")
