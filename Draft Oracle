@@ -1,1 +1,232 @@
+-- Draft Oracle — read-only WindUI draft analyst for universe 10775527734.
+-- It observes the Draft RemoteEvent that already feeds the game's draft HUD.
+-- It NEVER fires Draft actions; every recommendation is advice for you to click.
+if getgenv().DraftOracle and type(getgenv().DraftOracle.stop) == "function" then pcall(getgenv().DraftOracle.stop) end
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local UIS = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+local DraftGame = RS:WaitForChild("DraftGame")
+local Config = require(DraftGame:WaitForChild("Config"))
+local Characters = require(DraftGame:WaitForChild("Characters"))
+local Draft = DraftGame:WaitForChild("Remotes"):WaitForChild("Draft")
+local CATS = Config.CATEGORIES
+local OPTIONS = "DraftOracle_options.json"
+local DEFAULT_WEIGHTS = { Strength = 1, Speed = 1, Durability = 1, Intelligence = 1, Abilities = 1 }
+local State = { running = true, raw = nil, weights = { table.unpack(DEFAULT_WEIGHTS) }, status = "Waiting for a draft State event…", logs = {}, lastStateAt = 0 }
+for k, v in pairs(DEFAULT_WEIGHTS) do State.weights[k] = v end
+pcall(function()
+    local d = HttpService:JSONDecode(readfile(OPTIONS)); if type(d) ~= "table" then return end
+    if type(d.weights) == "table" then for k in pairs(DEFAULT_WEIGHTS) do local n = tonumber(d.weights[k]); if n then State.weights[k] = math.clamp(n, 0.5, 1.5) end end end
+    if type(d.overlay) == "boolean" then State.overlayOn = d.overlay end
+end)
+if State.overlayOn == nil then State.overlayOn = true end
+local function save()
+    pcall(function() writefile(OPTIONS, HttpService:JSONEncode({ weights = State.weights, overlay = State.overlayOn })) end)
+end
+local function rating(id, cat) local c = Characters.ById[id]; return c and tonumber(c.stats[cat]) or 0 end
+local function fmt(n) return string.format("%.2f", n) end
+local function grade(q) if q >= 9 then return "S" elseif q >= 7.5 then return "A" elseif q >= 6 then return "B" elseif q >= 4.5 then return "C" else return "D" end end
 
+-- Pure analysis. Exported via _debug.analyze for offline/unit inspection.
+local function analyze(state)
+    local r = { phase = state and state.phase or "Waiting", lines = {}, statRows = {}, place = {}, steal = {}, hasState = state ~= nil }
+    if not state then return r end
+    local you = state.you or {}; local slots = you.slots or {}; local opponent = state.opp or {}; local oppSlots = opponent.slots or {}
+    local uid = LocalPlayer.UserId
+    local open = {}; local rawTotal, weightedTotal, weightSum = 0, 0, 0
+    for _, cat in ipairs(CATS) do
+        local w = State.weights[cat] or 1; weightSum = weightSum + w
+        if slots[cat] == nil then open[#open + 1] = cat end
+        local id = slots[cat]
+        if id then rawTotal = rawTotal + rating(id, cat); weightedTotal = weightedTotal + rating(id, cat) * w end
+    end
+    local money = tonumber(you.money) or 0
+    r.phase = state.phase or "?"; r.open = open; r.openCount = #open; r.money = money; r.myTurn = false
+    r.rawTotal = rawTotal; r.weightedTotal = weightedTotal; r.maxRaw = #CATS * 10
+    r.avgBudget = #open > 0 and money / #open or 0
+    local charId = state.char; local ch = charId and Characters.ById[charId]
+    r.charId = charId; r.charName = ch and ch.name or ""
+    if ch then
+        local stats = ch.stats; local ranked = {}
+        for _, cat in ipairs(CATS) do ranked[#ranked + 1] = { cat = cat, value = tonumber(stats[cat]) or 0, weighted = (tonumber(stats[cat]) or 0) * (State.weights[cat] or 1), open = slots[cat] == nil } end
+        table.sort(ranked, function(a, b) if a.open ~= b.open then return a.open end; if a.weighted ~= b.weighted then return a.weighted > b.weighted end; return a.cat < b.cat end)
+        r.ranked = ranked
+        local pool = #open > 0 and open or CATS
+        local effective = {}
+        for _, cat in ipairs(pool) do effective[#effective + 1] = { cat = cat, raw = tonumber(stats[cat]) or 0, weighted = (tonumber(stats[cat]) or 0) * (State.weights[cat] or 1) } end
+        table.sort(effective, function(a, b) if a.weighted == b.weighted then return a.raw > b.raw end; return a.weighted > b.weighted end)
+        local first = effective[1] or { cat = "?", raw = 0, weighted = 0 }; local second = effective[2] or first
+        local sum = 0; for _, v in ipairs(effective) do sum = sum + v.weighted end
+        local meanOpen = #effective > 0 and sum / #effective or 0
+        local meanAll = 0; for _, cat in ipairs(CATS) do meanAll = meanAll + ((tonumber(stats[cat]) or 0) * (State.weights[cat] or 1)) / weightSum end
+        local composite = math.clamp(0.70 * first.weighted + 0.20 * second.weighted + 0.10 * (0.5 * meanOpen + 0.5 * meanAll), 0, 10)
+        r.bestCat = first.cat; r.bestRaw = first.raw; r.secondCat = second.cat; r.composite = composite; r.grade = grade(composite); r.meanAll = meanAll
+        r.budgetPerSlot = #pool > 0 and money / #pool or 0
+        -- Dollar worth anchored to your actual remaining budget and a 5-stat baseline.
+        r.fairValue = math.max(0, math.floor(composite * r.budgetPerSlot / 5 + 0.5))
+        r.reserve = math.max(0, #open - 1) * (tonumber(Config.OPENING_BID) or 1)
+        r.maxSpend = math.max(0, money - r.reserve)
+        for _, e in ipairs(effective) do r.place[#r.place + 1] = string.format("%d. %s — contribution %d%s", #r.place + 1, e.cat, e.raw, e.cat == first.cat and "  ★ BEST" or "") end
+        local kit = nil; local okK, k = pcall(Characters.GetKit, charId); if okK and type(k) == "table" then kit = k end
+        r.kit = {}
+        if kit then for i, mv in ipairs(kit) do if type(mv) == "table" then r.kit[#r.kit + 1] = tostring(mv.name or mv.type or ("Move " .. i)) .. " [" .. tostring(mv.type or "?") .. "/" .. tostring(mv.element or "?") .. "]" end end end
+    end
+    local turn = state.turn; local actor = state.actor; local phase = state.phase
+    local isActor = actor == uid
+    if phase == "Bidding" then r.myTurn = turn == uid and isActor
+        if r.myTurn and ch then
+            local nextBid = (tonumber(state.bid) or 0) + 1
+            r.nextBid = nextBid
+            if nextBid <= r.maxSpend and nextBid <= r.fairValue then r.action = "RAISE"; r.recommendation = string.format("YOUR TURN — RAISE to $%d. Fair value ≈ $%d; surplus +$%d. Keep $%d reserve for remaining %d slot(s).", nextBid, r.fairValue, r.fairValue - nextBid, r.reserve, math.max(0, #open - 1))
+            else r.action = "PASS"; r.recommendation = string.format("YOUR TURN — PASS. Next bid $%d vs fair value $%d; affordable ceiling is $%d after reserve.", nextBid, r.fairValue, r.maxSpend) end
+        else r.recommendation = r.myTurn and "Your turn — waiting for card data." or "Opponent/teammate is deciding. Hold your bid." end
+    elseif phase == "Opening" then r.myTurn = turn == uid and isActor
+        if r.myTurn and ch then
+            local control = tonumber(state.control) or 0
+            if r.fairValue >= (tonumber(Config.OPENING_BID) or 1) and money >= (tonumber(Config.OPENING_BID) or 1) then r.action = control ~= 0 and "TAKE" or "OPEN"; r.recommendation = string.format("YOUR TURN — %s %s at $%d (fair value ≈ $%d).", r.action, r.charName, tonumber(Config.OPENING_BID) or 1, r.fairValue)
+            else r.action = "SKIP"; r.recommendation = "YOUR TURN — SKIP. Value is below opening cost or you cannot fund it." end
+        else r.recommendation = "Opening decision belongs to " .. (isActor and "you" or "the other side") .. "." end
+    elseif phase == "Choosing" then r.myTurn = state.control == uid and isActor
+        if r.myTurn and ch then
+            if #open > 0 and money >= (tonumber(Config.OPENING_BID) or 1) and r.fairValue >= (tonumber(Config.OPENING_BID) or 1) then r.action = "KEEP"; r.recommendation = string.format("YOUR CONTROL — KEEP %s for $%d. It fills your %s slot and your fair-value estimate is $%d.", r.charName, Config.OPENING_BID, r.bestCat, r.fairValue)
+            else r.action = "GIVE"; r.recommendation = "YOUR CONTROL — GIVE to opponent. No useful slot/budget or value below cost." end
+        else r.recommendation = "Control choice is with " .. (isActor and "you" or "the other side") .. "." end
+    elseif phase == "Placing" then r.myTurn = state.winner == uid and isActor
+        if r.myTurn and ch and #r.place > 0 then r.action = "PLACE"; r.recommendation = "YOUR PICK — PLACE " .. r.charName .. " in " .. r.bestCat .. " for +" .. tostring(r.bestRaw) .. " raw " .. r.bestCat .. ".\n" .. table.concat(r.place, "\n")
+        else r.recommendation = state.winner == uid and "Placement pending card data." or "The other side is placing the drafted card." end
+    elseif phase == "Stealing" then
+        r.myTurn = turn == uid and isActor
+        for _, cat in ipairs(CATS) do local oid = oppSlots[cat]; local own = slots[cat]; if oid then local gain = rating(oid, cat) - (own and rating(own, cat) or 0); r.steal[#r.steal + 1] = { cat = cat, gain = gain * (State.weights[cat] or 1), rawGain = gain, id = oid } end end
+        table.sort(r.steal, function(a, b) return a.gain > b.gain end)
+        if r.myTurn and #r.steal > 0 then local s = r.steal[1]; r.action = s.rawGain > 0 and "STEAL" or "NO STEAL"; r.recommendation = string.format("STEAL DECISION — best target: %s's %s in %s. Upgrade delta %+d raw (weighted %.2f). %s", opponent.name or "opponent", Characters.ById[s.id] and Characters.ById[s.id].name or s.id, s.cat, s.rawGain, s.gain, s.rawGain > 0 and "Positive upgrade." or "No positive upgrade; decline if offered."); for i, v in ipairs(r.steal) do r.place[#r.place + 1] = string.format("%d. Steal %s — %s: %+d raw", i, v.cat, tostring(Characters.ById[v.id] and Characters.ById[v.id].name or v.id), v.rawGain) end
+        else r.recommendation = r.myTurn and "No visible opponent slots to compare." or "Opponent is deciding a steal." end
+    elseif phase == "StealOffer" then
+        r.recommendation = "Steal offer phase — compare offered card against your weakest slot before paying; assistant does not send purchase/steal actions."
+    elseif phase == "Complete" then r.recommendation = "DRAFT COMPLETE — final roster breakdown is on the Roster tab."
+    elseif phase == "Starting" or phase == "RandomFill" then r.recommendation = "Preparing draft…"
+    elseif phase == "Reveal" then r.recommendation = state.dealt and "Randomly dealt character — no bid required." or "Card reveal — next decision is opening."
+    elseif phase == "Skipped" then r.recommendation = "Card was skipped. Next card coming."
+    elseif phase == "Placed" then r.recommendation = "Card placed. Next card coming."
+    else r.recommendation = "Phase: " .. tostring(phase) end
+    local secs = nil; if tonumber(state.timerEnd) then secs = math.max(0, tonumber(state.timerEnd) - workspace:GetServerTimeNow()) end
+    r.timeLeft = secs
+    r.header = string.format("Phase: %s   •   Round %s   •   %s\nYour money: $%s   •   Open slots: %d   •   Timer: %s", tostring(phase), tostring(state.round or "?"), r.myTurn and "YOUR DECISION" or "waiting/observing", tostring(money), #open, secs and string.format("%.1fs", secs) or "—")
+    r.rosterLines = {}
+    for _, cat in ipairs(CATS) do local id = slots[cat]; local c = id and Characters.ById[id]; local s = c and c.stats[cat] or nil
+        r.rosterLines[#r.rosterLines + 1] = string.format("%s  %s  %s  (%s)", unit(cat, 11), c and c.name or "— EMPTY —", s and (tostring(s) .. "/10") or "", s and grade(s) or "?") end
+    r.rosterSummary = string.format("Raw roster power: %d / %d (%.0f%%)   •   Weighted: %.2f / %.2f\nFilled: %d/%d   •   Remaining budget per open slot: $%.2f", rawTotal, #CATS * 10, rawTotal / (#CATS * 10) * 100, weightedTotal, weightSum * 10, #CATS - #open, #CATS, money / math.max(1, #open))
+    return r
+end
+function unit(s, n) return string.format("%-" .. tostring(n) .. "s", s) end
+
+local function kitLines(id) local out = {}; if not id or not Characters.ById[id] then return out end; local ok, k = pcall(Characters.GetKit, id); if ok and type(k) == "table" then for i, mv in ipairs(k) do out[#out + 1] = tostring(i) .. ". " .. tostring(mv.name or "?") .. " — " .. tostring(mv.type or "?") .. " / " .. tostring(mv.element or "?") end end; return out end
+local analysis = nil
+local statusLines = { "WindUI unavailable" }
+local function refresh()
+    analysis = analyze(State.raw)
+    local r = analysis
+    if not r.hasState then return end
+    local lines = { r.header, "", r.recommendation or "" }
+    State.overlayText = table.concat(lines, "\n")
+end
+
+-- WindUI front-end (loading the same library as the other personal hubs).
+local okUI, WindUI = pcall(function() local fn = assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))); return fn() end)
+if okUI and type(WindUI) == "table" then
+    State.windUI = WindUI
+    local W = WindUI:CreateWindow({ Title = "Draft Oracle", Folder = "DraftOracle", Icon = "solar:star-bold", IconSize = 22, Size = UDim2.fromOffset(600, 690), MinSize = Vector2.new(470, 520), Resizable = true, SideBarWidth = 155, NewElements = true, HideSearchBar = true, Topbar = { Height = 44, ButtonsType = "Mac" } })
+    State.window = W
+    local live = W:Tab({ Title = "Live Draft", Icon = "solar:bolt-bold", Border = true })
+    live:Section({ Title = "Draft Oracle — live calculated advice", Opened = true })
+    State.pHeader = live:Paragraph({ Title = "Table state", Desc = "Waiting for a draft State event…" })
+    State.pAdvice = live:Paragraph({ Title = "Recommended action", Desc = "Start a draft / wait for next State broadcast. This script only reads state and never clicks or sends actions." })
+    State.pOffer = live:Paragraph({ Title = "Offered card valuation", Desc = "—" })
+    local statsTab = W:Tab({ Title = "Card Lab", Icon = "solar:chart-2-bold", Border = true })
+    statsTab:Section({ Title = "Number-crunch breakdown", Opened = true })
+    State.pStats = statsTab:Paragraph({ Title = "Stats / placement value", Desc = "No card yet." })
+    State.pMoves = statsTab:Paragraph({ Title = "Kit", Desc = "No moves yet." })
+    local roster = W:Tab({ Title = "Roster", Icon = "solar:users-group-rounded-bold", Border = true })
+    roster:Section({ Title = "Your calculated roster", Opened = true })
+    State.pRoster = roster:Paragraph({ Title = "Roster power", Desc = "No roster yet." })
+    State.pOpp = roster:Paragraph({ Title = "Opponent visible slots", Desc = "Hidden during blind draft." })
+    local weights = W:Tab({ Title = "Weights", Icon = "solar:slider-vertical-bold", Border = true })
+    weights:Section({ Title = "Your valuation playstyle", Opened = true })
+    weights:Paragraph({ Title = "How weighting works", Desc = "Weights only affect YOUR recommendations and fair-value estimate; the game's raw stat contribution is still shown separately. Higher weight = you value that category more." })
+    for _, cat in ipairs(CATS) do
+        weights:Slider({ Title = cat .. " weight", Desc = "0.50 low priority · 1.00 neutral · 1.50 high priority", Step = 0.05, Value = { Min = 0.5, Max = 1.5, Default = State.weights[cat] or 1 }, Callback = function(v)
+            local n = tonumber(v); if n then State.weights[cat] = math.clamp(n, 0.5, 1.5); save(); pcall(refresh) end
+        end })
+    end
+    State.policy = weights:Paragraph({ Title = "Read-only guarantee", Desc = "Draft Oracle never calls Draft:FireServer. It listens to the server's existing State updates, computes values and highlights the best click for you." })
+    local hist = W:Tab({ Title = "History", Icon = "solar:history-bold", Border = true })
+    State.pHistory = hist:Paragraph({ Title = "Session log", Desc = "No state events captured yet." })
+else
+    statusLines = { "WindUI failed to load." }
+end
+
+-- Compact always-on-top HUD, independent of WindUI.
+local pg = LocalPlayer:WaitForChild("PlayerGui")
+local hud = Instance.new("ScreenGui"); hud.Name = "DraftOracleHUD"; hud.ResetOnSpawn = false; hud.DisplayOrder = 999999; hud.Parent = pg
+local hf = Instance.new("Frame"); hf.Name = "Card"; hf.Size = UDim2.fromOffset(350, 106); hf.Position = UDim2.new(1, -368, 0, 95); hf.BackgroundColor3 = Color3.fromRGB(10, 16, 26); hf.BackgroundTransparency = 0.06; hf.BorderSizePixel = 0; hf.Parent = hud
+local hc = Instance.new("UICorner"); hc.CornerRadius = UDim.new(0, 9); hc.Parent = hf
+local hs = Instance.new("UIStroke"); hs.Color = Color3.fromRGB(100, 200, 255); hs.Thickness = 1.3; hs.Transparency = 0.2; hs.Parent = hf
+local hl = Instance.new("TextLabel"); hl.BackgroundTransparency = 1; hl.Position = UDim2.fromOffset(12, 7); hl.Size = UDim2.new(1, -24, 1, -14); hl.Font = Enum.Font.GothamBold; hl.TextSize = 15; hl.TextWrapped = true; hl.TextXAlignment = Enum.TextXAlignment.Left; hl.TextYAlignment = Enum.TextYAlignment.Top; hl.TextColor3 = Color3.fromRGB(225, 243, 255); hl.Text = "DRAFT ORACLE — waiting for draft state…"; hl.Parent = hf
+hud.Enabled = State.overlayOn
+local dragging, dragStartPos, dragStartInput = false, nil, nil
+hf.InputBegan:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = true; dragStartPos = hf.Position; dragStartInput = input.Position end end)
+hf.InputEnded:Connect(function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end end)
+local dragConn = UIS.InputChanged:Connect(function(input) if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then local d = input.Position - dragStartInput; hf.Position = UDim2.new(dragStartPos.X.Scale, dragStartPos.X.Offset + d.X, dragStartPos.Y.Scale, dragStartPos.Y.Offset + d.Y) end end)
+local keyConn = UIS.InputBegan:Connect(function(input, gp) if gp then return end; if input.KeyCode == Enum.KeyCode.F8 then State.overlayOn = not State.overlayOn; hud.Enabled = State.overlayOn; save() end end)
+
+local feedConn, tickThread
+feedConn = Draft.OnClientEvent:Connect(function(kind, payload)
+    if kind == "State" and type(payload) == "table" and type(payload.phase) == "string" then
+        State.raw = payload; State.lastStateAt = os.clock()
+        local prev = State.lastPhase
+        if payload.phase ~= prev then
+            local log = string.format("R%s %s → %s", tostring(payload.round or "?"), tostring(prev or "start"), tostring(payload.phase))
+            table.insert(State.logs, 1, log); if #State.logs > 20 then table.remove(State.logs) end
+            if State.pHistory then State.pHistory:SetDesc(#State.logs > 0 and table.concat(State.logs, "\n") or "No events.") end
+        end
+        State.lastPhase = payload.phase
+    elseif kind == "Note" and type(payload) == "table" then State.note = tostring(payload.text or "") end
+end)
+local function renderAll()
+    local r = analyze(State.raw)
+    if not r.hasState then hl.Text = "DRAFT ORACLE — waiting for draft state…\nLoad before a draft starts (or next State update)."; return end
+    local offer = "No card revealed in this phase."
+    local stats = "No card revealed in this phase."
+    local moves = "No card revealed in this phase."
+    if r.charId and Characters.ById[r.charId] then
+        local c = Characters.ById[r.charId]
+        local barRows = {}
+        for _, v in ipairs(r.ranked or {}) do local n = math.floor(v.value + 0.5); barRows[#barRows + 1] = string.format("%-12s %2d/10  %s  weighted %.2f%s", v.cat, v.value, string.rep("█", n) .. string.rep("░", 10 - n), v.weighted, v.cat == r.bestCat and "  ★" or "") end
+        offer = string.format("%s  —  %s  [%s]\nWeighted-fit score: %.2f/10  •  Grade %s  •  Best open slot: %s (+%d raw)\nFair value ≈ $%d of your $%g budget  •  Safe max bid $%d after $%d reserve", tostring(r.charName), tostring(r.charId), tostring(c.source or c.pack or "?"), r.composite or 0, tostring(r.grade), tostring(r.bestCat), r.bestRaw or 0, r.fairValue or 0, r.money, r.maxSpend or 0, r.reserve or 0)
+        stats = string.format("Grade %s  •  weighted fit %.2f/10  •  unweighted mean %.2f/10\n\n%s\n\nPLACEMENT VALUE FOR YOUR OPEN SLOTS:\n%s", tostring(r.grade), r.composite or 0, (function() local s = 0; for _, cat in ipairs(CATS) do s = s + (c.stats[cat] or 0) end; return s / #CATS end)(), table.concat(barRows, "\n"), #r.place > 0 and table.concat(r.place, "\n") or "No open slots.")
+        local kl = kitLines(r.charId); moves = #kl > 0 and table.concat(kl, "\n") or "No resolved kit information."
+    end
+    if State.pHeader then State.pHeader:SetDesc(r.header) end
+    if State.pAdvice then State.pAdvice:SetDesc(tostring(r.recommendation or "")) end
+    if State.pOffer then State.pOffer:SetDesc(offer) end
+    if State.pStats then State.pStats:SetDesc(stats) end
+    if State.pMoves then State.pMoves:SetDesc(moves) end
+    if State.pRoster then State.pRoster:SetDesc(r.rosterSummary .. "\n\n" .. table.concat(r.rosterLines, "\n")) end
+    if State.pOpp then local ol = {}; if State.raw and State.raw.opp and type(State.raw.opp.slots) == "table" then for _, cat in ipairs(CATS) do local id = State.raw.opp.slots[cat]; if id then ol[#ol + 1] = cat .. ": " .. tostring(Characters.ById[id] and Characters.ById[id].name or id) end end end; State.pOpp:SetDesc(#ol > 0 and table.concat(ol, "\n") or "Opponent slots are hidden during blind draft (this is intentional).") end
+    local short = r.myTurn and (tostring(r.action or "DECIDE") .. " — " .. tostring(r.bestCat or "")) or "watching"
+    hl.Text = string.format("DRAFT ORACLE  •  %s\n%s\n%s", tostring(r.phase), r.charName ~= "" and (r.charName .. "   fit " .. fmt(r.composite or 0) .. "  grade " .. tostring(r.grade) .. "  fair $" .. tostring(r.fairValue or 0)) or "No card revealed", r.recommendation or "")
+    hl.TextColor3 = r.myTurn and Color3.fromRGB(255, 224, 130) or Color3.fromRGB(210, 235, 255)
+end
+tickThread = task.spawn(function() while State.running do task.wait(0.16); pcall(renderAll) end end)
+function State.stop()
+    State.running = false
+    if feedConn then pcall(function() feedConn:Disconnect() end) end
+    if tickThread then pcall(task.cancel, tickThread) end
+    if dragConn then pcall(function() dragConn:Disconnect() end) end
+    if keyConn then pcall(function() keyConn:Disconnect() end) end
+    if hud then pcall(function() hud:Destroy() end) end
+    if State.window then pcall(function() State.window:Destroy() end) end
+    local root = getgenv().DraftOracle; if root and root.state == State then getgenv().DraftOracle = nil end
+end
+getgenv().DraftOracle = { state = State, stop = State.stop, version = "1.0.0", _debug = { analyze = analyze } }
