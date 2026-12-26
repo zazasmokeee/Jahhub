@@ -78,11 +78,18 @@ local function pressButton(d)
             local switched=pcall(setidentity,2)
             local activated=false
             if switched then
-                -- Activated handlers expect a mouse input record (not the
-                -- button itself). Run every connection: LobbyReady has two
-                -- handlers and stopping after the first would not submit.
+                -- Different game buttons expect different handler arguments.
+                -- MainMenuPlay/Solo accept the button; LobbyReady's two
+                -- handlers read input.UserInputType and need a mouse record.
+                -- Run every connection or the submit handler gets skipped.
                 local mouseInput={UserInputType=Enum.UserInputType.MouseButton1,UserInputState=Enum.UserInputState.Begin,KeyCode=Enum.KeyCode.Unknown,Position=Vector3.new(0,0,0)}
-                for _,c in ipairs(cs) do if type(c.Function)=="function" then local o=pcall(c.Function,mouseInput); if o then activated=true end end end
+                for _,c in ipairs(cs) do
+                    if type(c.Function)=="function" then
+                        local o=pcall(c.Function,d)
+                        if not o then o=pcall(c.Function,mouseInput) end
+                        if o then activated=true end
+                    end
+                end
                 pcall(setidentity,previous)
             end
             if activated then S.lastUiAt=os.clock(); return true end
