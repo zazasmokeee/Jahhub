@@ -255,17 +255,25 @@ local function rewardStep(st)
     for _,spec in ipairs({{"takenRelic","relicChoices","relic"},{"takenGear","gearChoices","gear"},{"takenBonusCard","bonusCardChoices","bonus_card"}}) do
         local flag,key,kind=spec[1],spec[2],spec[3]
         if rw[flag]~=true and type(rw[key])=="table" and #rw[key]>0 then
-            local bi=1
-            if kind=="bonus_card" or kind=="card" then local bs=-1e9; for i,c in ipairs(rw[key]) do local sc=rewardCardScore(c); if sc>bs then bi,bs=i,sc end end end
-            local fit=true
-            if kind=="gear" then
-                local item=rw[key][bi] or {}; if tostring(item.slot or "") == "consumable" then local count=#(st.inventoryGear or {}); if count >= (tonumber(st.consumableSlots) or 3) then fit=false end end
+            -- Multi-choice rows keep already-claimed entries in the state.
+            -- PotionRewardRows sends the entry's own index as BOTH index and
+            -- roundIndex; reusing rw.cardRewardIndex picked the already-taken
+            -- first potion forever.
+            local candidates={}
+            for i,c in ipairs(rw[key]) do if type(c)~="table" or (c.rewardTaken~=true and c.taken~=true) then candidates[#candidates+1]=i end end
+            if #candidates>0 then
+                local bi=candidates[1]
+                if kind=="bonus_card" or kind=="card" then local bs=-1e9; for _,i in ipairs(candidates) do local sc=rewardCardScore(rw[key][i]); if sc>bs then bi,bs=i,sc end end end
+                local fit=true
+                if kind=="gear" then
+                    local item=rw[key][bi] or {}; if tostring(item.slot or "") == "consumable" then local count=#(st.inventoryGear or {}); if count >= (tonumber(st.consumableSlots) or 3) then fit=false end end
+                end
+                if fit then
+                    local payload={index=bi,rewardType=kind}
+                    if kind=="gear" then payload.roundIndex=bi end
+                    send("TakeReward",payload); S.rewards=S.rewards+1; note("Claim reward "..kind.." #"..bi); return
+                else mustSkip=true; note("Skip "..kind.." reward: potion belt full ("..#(st.inventoryGear or {}).."/"..tostring(st.consumableSlots or 3)..")") end
             end
-            if fit then
-                local payload={index=bi,rewardType=kind}
-                if kind=="gear" then payload.roundIndex=(rw.roundIndex or rw.cardRewardIndex or bi) end
-                send("TakeReward",payload); S.rewards=S.rewards+1; note("Claim reward "..kind.." #"..bi); return
-            else mustSkip=true; note("Skip "..kind.." reward: potion belt full ("..#(st.inventoryGear or {}).."/"..tostring(st.consumableSlots or 3)..")") end
         end
     end
     if mustSkip then send("TakeReward",{rewardType="skip"}); note("Skip remaining unclaimable reward → continue"); return end
@@ -850,4 +858,4 @@ local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pSt
     S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nTurn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
     S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n")) end) end end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); if S.window then pcall(function() S.window:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.2.2",_debug={send=send,chooseCard=chooseCard,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.2.3",_debug={send=send,chooseCard=chooseCard,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
