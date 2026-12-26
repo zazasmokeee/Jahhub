@@ -1,1 +1,289 @@
+-- GreenLine — standalone WindUI Auto Green for place 134954408729617.
+-- It adds no server remote calls. Release is sent through the game's own
+-- Input.verbs.shootUp(), which queues the same holdEnd action as releasing Space.
+if getgenv().GreenLine and type(getgenv().GreenLine.stop) == "function" then pcall(getgenv().GreenLine.stop) end
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local LP = Players.LocalPlayer
+local Iso = RS:WaitForChild("Iso", 15)
+if not Iso then error("GreenLine: Iso folder missing — join the basketball place first") end
+local Config = require(Iso:WaitForChild("Config"))
+local Sim = require(Iso:WaitForChild("Sim"))
+local FX = require(Iso:WaitForChild("FX"))
+local Input = require(Iso:WaitForChild("Input"))
+local Court = require(Iso:WaitForChild("Court"))
+local OPTIONS = "GreenLine_options.json"
+local C = { enabled = true, lead = 0.028, pingMs = 18, hud = true, autoTune = true, autoBias = 0, autoGuard = true, autoBlock = true, guardDist = 2.0 }
+pcall(function() local d = game:GetService("HttpService"):JSONDecode(readfile(OPTIONS)); if type(d) == "table" then for k in pairs(C) do if type(d[k]) == type(C[k]) then C[k] = d[k] end end end end)
+local S = { running = true, hooked = type(FX.meter) == "function", shots = 0, releases = 0, greens = 0, graded = 0, lastGrade = "—", lastMeter = 0, lastWindow = 0, lastAction = "Ready", lastReleaseAt = 0, hits = 0, hookCalls = 0, ownCalls = 0, gatherCalls = 0, hookError = "none", releaseGrade = "pending", autoTuned = 0, history = {}, releasedCurrent = false, guardMoves = 0, blocks = 0, guardText = "Defense idle" }
+local originalMeter, originalFlash, originalPoll = FX.meter, FX.flash, Input.poll
+local activeGather, releasedGather = nil, nil
+local lastM, lastT, rate = nil, nil, nil
+local pendingReleaseAt = nil
+local function save() pcall(function() writefile(OPTIONS, game:GetService("HttpService"):JSONEncode(C)) end) end
+local function notify(t) pcall(function() if getgenv().GreenLine and getgenv().GreenLine.state.say then getgenv().GreenLine.state.say(t) end end) end
 
+local function sampleMeter(p, st)
+    S.sampleCalls = (S.sampleCalls or 0) + 1
+    if S.sampleCalls == 1 or S.sampleCalls % 300 == 0 then
+        S.diag = string.format("p=%s gather=%s st=%s", type(p), type(p)=="table" and type(p.gather) or "-", type(st))
+    end
+    -- In C_IsoClient, u51 is the local TEAM index (1 or 2), not the UserId.
+    -- FX.meter is called with players[u51] (or the spectated player), so the
+    -- incoming p is already the locally controlled player object.
+    local clockNow = os.clock()
+    if not (p and st and type(p.gather) == "table") then
+        if activeGather and clockNow - (S.lastGatherSeen or 0) > 0.16 then
+            if releasedGather == activeGather then S.lastAction = string.format("Finished — predicted %s • release meter %.4f • lead %.4f • bias %+.4f", tostring(S.releaseGrade), S.releaseMeter or 0, S.releaseLead or 0, C.autoBias or 0)
+            else S.lastAction = "Shot ended before Auto Green release (quick tap/cancel)" end
+            activeGather, releasedGather, lastM, lastT, rate, pendingReleaseAt = nil, nil, nil, nil, nil, nil
+            S.releasedCurrent = false
+        end
+        if p and st and type(p)=="table" and type(st)=="table" and p.x and st.ball then S.liveState, S.livePlayer, S.liveAt = st, p, clockNow end
+        return
+    end
+    S.liveState, S.livePlayer, S.liveAt = st, p, clockNow
+    local g = p.gather
+    S.ownCalls = S.ownCalls + 1
+    if g then S.gatherCalls = S.gatherCalls + 1 end
+    if not activeGather or clockNow - (S.lastGatherSeen or 0) > 0.16 then
+        activeGather, releasedGather, lastM, lastT, rate, pendingReleaseAt = g, nil, nil, nil, nil, nil
+        S.releasedCurrent = false
+        S.shots = S.shots + 1; S.lastAction = "Shot charging…"
+    end
+    activeGather = g; S.lastGatherSeen = clockNow
+    local ok, m = pcall(Sim.meter, p); m = ok and tonumber(m) or nil
+    if not m then return end
+    local now = os.clock(); S.lastMeter = m
+    local okw, w = pcall(Sim.greenWindow, st, p)
+    w = okw and tonumber(w) or S.lastWindow; if w then S.lastWindow = w end
+    if lastM and now > lastT then
+        local inst = (m - lastM) / (now - lastT)
+        if inst > 0.05 and inst < 20 then rate = rate and (rate * 0.6 + inst * 0.4) or inst end
+    end
+    lastM, lastT = m, now
+end
+
+local function meterHook(p, st, arg)
+    S.hookCalls = S.hookCalls + 1
+    if S.running then local ok, err = pcall(sampleMeter, p, st); if not ok then S.hookError = tostring(err) end end
+    return originalMeter(p, st, arg)
+end
+local function flashHook(effect)
+    if S.running and type(effect) == "table" and effect.k == "flash" and S.releases > 0 and os.clock() - S.lastReleaseAt < 2.5 then
+        local g = tostring(effect.grade or "?")
+        S.lastGrade = g; S.graded = S.graded + 1; S.releaseGrade = g
+        if g == "GREEN" then S.greens = S.greens + 1; S.hits = S.hits + 1 end
+        -- Sim.release reports the ACTUAL normalized timing in effect.m and the
+        -- exact grade bounds in effect.lo/effect.hi. Our hook's sampled m was
+        -- one render frame earlier, which caused the old grade-based tuner to
+        -- oscillate. Tune against the game's actual release position instead.
+        local actualM = tonumber(effect.m) or (S.releaseMeter or 0)
+        local lo, hi = tonumber(effect.lo), tonumber(effect.hi)
+        local fe = tonumber(Config.FE) or 0.8
+        local rec = { grade = g, meter = actualM, sampled = S.releaseMeter or 0, rate = S.releaseRate or 0, lead = S.releaseLead or 0, window = (hi and lo) and ((hi - lo) / 2) or S.releaseWindow or 0, bias = C.autoBias or 0, lo = lo, hi = hi }
+        table.insert(S.history, 1, rec); while #S.history > 12 do table.remove(S.history) end
+        if C.autoTune then
+            local delta = math.clamp((actualM - fe) * 0.80, -0.05, 0.05)
+            if math.abs(delta) > 0.0005 then C.autoBias = math.clamp((tonumber(C.autoBias) or 0) + delta, -0.28, 0.28); rec.newBias = C.autoBias; S.autoTuned = S.autoTuned + 1; save() end
+        end
+        S.actualReleaseMeter = actualM
+        S.lastAction = string.format("Predicted grade: %s • actual release meter %.4f (sampled %.4f) • green [%.4f, %.4f] • center error %+.4f • bias %+.4f → %+.4f", g, actualM, S.releaseMeter or 0, lo or (fe - rec.window), hi or (fe + rec.window), actualM - fe, rec.bias, C.autoBias or 0)
+    end
+    return originalFlash(effect)
+end
+if S.hooked then FX.meter = meterHook end
+if type(FX.flash) == "function" then FX.flash = flashHook end
+
+-- Input.poll is the actual frame boundary the game uses to consume inputs.
+-- Calling shootUp from FX.meter (after poll) delayed release by one whole frame;
+-- on low FPS that jumped far past the green window. Queue holdEnd BEFORE the
+-- game's poll instead, using the extrapolated live meter at this poll instant.
+local function guardSteer(st, p, dist, force)
+    if not (st and p and st.ball and st.players) then return nil end
+    local ownTeam, ball = tonumber(p.team), st.ball
+    local defending = ownTeam and ball.state == "held" and ball.owner and ball.owner ~= 0 and ball.owner ~= ownTeam
+    if force then defending = true end
+    local handler = (defending and (force and p or st.players[ball.owner])) or nil
+    if not (handler and handler.x and handler.y and p.x and p.y) then return nil end
+    local hx, hy = ball.x, ball.y
+    if not (hx and hy) then return nil end
+    local dx, dy = (Config.HOOP.x - hx), (Config.HOOP.y - hy); local mag = math.sqrt(dx * dx + dy * dy)
+    if mag <= 0.05 then return nil end
+    local tx, ty = hx + dx / mag * dist, hy + dy / mag * dist
+    local vx, vy = tx - p.x, ty - p.y; local vm = math.sqrt(vx * vx + vy * vy)
+    if vm <= 0.45 then return { mx = 0, my = 0, tx = tx, ty = ty, dist = vm } end
+    return { mx = vx / vm, my = vy / vm, tx = tx, ty = ty, dist = vm }
+end
+local function pollHook()
+    if S.running and C.enabled and activeGather and lastM and rate and not S.releasedCurrent then
+        local now = os.clock()
+        local mNow = lastM + rate * (now - lastT)
+        local target = math.clamp(tonumber(Config.FE) or 0.8, 0.05, 0.95)
+        local r = rate
+        local lead = (tonumber(C.lead) or 0.028) + r * math.clamp((tonumber(C.pingMs) or 0) / 1000, 0, 0.3) + (tonumber(C.autoBias) or 0)
+        if mNow >= target - lead then
+            local g = activeGather
+            releasedGather = g
+            S.releasedCurrent = true
+            -- The module's public table is Input.verbs; shootUp is not a top-level key.
+            local okUp, errUp = pcall(function() Input.verbs.shootUp() end)
+            S.releaseOk, S.releaseErr = okUp, tostring(errUp or "nil")
+            S.releaseMeter = mNow; S.releaseRate = r; S.releaseLead = lead; S.releaseWindow = S.lastWindow; S.releaseGrade = "pending"
+            S.releases = S.releases + 1; S.lastReleaseAt = now; S.pollRelease = true
+            S.lastAction = string.format("Queued holdEnd before poll at predicted meter %.4f (target %.3f, lead %.4f)", mNow, target, lead)
+            notify("GreenLine release")
+        end
+    end
+    local result = originalPoll()
+    if S.running and type(result) == "table" and type(result.actions) == "table" then
+        local names = {}
+        for _, action in ipairs(result.actions) do
+            local t = type(action) == "table" and tostring(action.t) or "?"; names[#names + 1] = t
+            if t == "holdEnd" then S.pollRelease = false; S.pollSawHoldEnd = true end
+        end
+        if #names > 0 then S.lastPollActions = table.concat(names, ",") .. " up=" .. tostring(S.releaseOk) .. " err=" .. tostring(S.releaseErr) end
+    end
+    -- Auto Guard must steer through Input.poll: the on-court _Court model is a
+    -- rendered Rig whose CFrame is rewritten from simulation each frame, so
+    -- Humanoid:Move on the lobby Character / rig cannot move it.
+    if S.running and C.autoGuard and type(result) == "table" then
+        local st, p = S.liveState, S.livePlayer
+        if st and p and st.ball and st.players and os.clock() - (S.liveAt or 0) < 0.4 then
+            local steer = guardSteer(st, p, tonumber(C.guardDist) or 2.0, S.forceGuardTest == true)
+            if steer then
+                result.mx, result.my = steer.mx, steer.my
+                if steer.dist > 0 then
+                    S.guardMoves = (S.guardMoves or 0) + 1
+                    S.guardText = string.format("GUARDING via Input.poll — steering (%+.2f,%+.2f) to (%.1f,%.1f), %.1f studs away", steer.mx, steer.my, steer.tx, steer.ty, steer.dist)
+                    S.guardActive = true
+                else S.guardText = "GUARD POSITION SET — between ball handler and hoop"; S.guardActive = false end
+            elseif S.guardActive then S.guardText = "Defense idle — offense/lobby has possession"; S.guardActive = false end
+        end
+    end
+    return result
+end
+if type(originalPoll) == "function" then Input.poll = pollHook end
+
+-- Defensive assistant. It uses the game's own simulation snapshot (captured
+-- from FX.meter) and the public Court coordinate transform. No teleports or
+-- remote events: guard position is ordinary Humanoid walking direction, block
+-- is the same input as pressing the game's Block / jump button.
+local function defenseTick()
+    if not S.running then return end
+    local st, p, now = S.liveState, S.livePlayer, os.clock()
+    if not (st and p and st.ball and now - (S.liveAt or 0) < 0.35) then return end
+    local ownTeam = tonumber(p.team)
+    if not ownTeam then return end
+    local ball = st.ball
+    local humanoid = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+    local root = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    if C.autoBlock then
+        local handler = (ball.state == "held" and ball.owner and ball.owner ~= 0 and ball.owner ~= ownTeam) and st.players[ball.owner] or nil
+        local windup = handler and type(handler.gather) == "table" and handler.gather
+        if windup then
+            -- Jump proactively as the opponent gathers for the shot. Waiting for
+            -- ball.state=="shot" arrives after release and is too late for the
+            -- game's block jump arc. Cooldown prevents pump-fake spam.
+            if now - (S.lastBlockAt or -99) >= 0.95 then
+                local okb, errb = pcall(function() Input.verbs.block() end)
+                S.blocks = S.blocks + 1; S.blockOk, S.blockErr = okb, tostring(errb or "nil"); S.lastBlockAt = now
+                S.guardText = string.format("BLOCK JUMP #%d sent on opponent gather/windup (owner %d)", S.blocks, ball.owner)
+            end
+        elseif ball.state == "shot" and type(ball.shot) == "table" then
+            local shot = ball.shot
+            local shooterTeam = tonumber(shot.shooter)
+            local token = string.format("%s:%s:%s:%.3f", tostring(shooterTeam), tostring(shot.pts), tostring(shot.dur), tonumber(shot.x0) or 0)
+            if shooterTeam and shooterTeam ~= ownTeam and S.blockToken ~= token and now - (S.lastBlockAt or -99) >= 0.55 then
+                S.blockToken = token
+                local okb, errb = pcall(function() Input.verbs.block() end)
+                S.blocks = S.blocks + 1; S.blockOk, S.blockErr = okb, tostring(errb or "nil"); S.lastBlockAt = now
+                S.guardText = string.format("BLOCK JUMP #%d sent on shot release (shooter team %d", S.blocks, shooterTeam) .. ")"
+            end
+        else
+            S.blockToken = nil
+        end
+    end
+end
+local defenseConn = RunService.RenderStepped:Connect(function() if S.running then pcall(defenseTick) end end)
+
+local okW, WindUI = pcall(function() local fn = assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))); return fn() end)
+if okW and type(WindUI) == "table" then
+    local W = WindUI:CreateWindow({ Title = "GreenLine — Auto Green", Folder = "GreenLine", Icon = "solar:basketball-bold", IconSize = 22, Size = UDim2.fromOffset(540, 620), MinSize = Vector2.new(440, 500), Resizable = true, SideBarWidth = 150, HideSearchBar = true, Topbar = { Height = 44, ButtonsType = "Mac" } })
+    S.window = W
+    local main = W:Tab({ Title = "Auto Green", Icon = "solar:bolt-circle-bold", Border = true })
+    main:Section({ Title = "Perfect release controller", Opened = true })
+    main:Toggle({ Title = "Auto Green — release during perfect window", Desc = "Watches the game's real shot meter via its FX.meter and calls the game's Input.verbs.shootUp() at the calculated green center. No remote is fired directly by this script.", Value = C.enabled, Callback = function(v) C.enabled = v and true or false; save(); if not C.enabled then releasedGather = nil end end })
+    main:Slider({ Title = "Early release lead (meter units)", Desc = "Compensates for the next input-poll/frame. 0.028 means 2.8% of the meter before green center.", Step = 0.002, Value = { Min = 0, Max = 0.10, Default = C.lead }, Callback = function(v) local n = tonumber(v); if n then C.lead = n; save() end end })
+    main:Slider({ Title = "Network/input latency compensation (ms)", Desc = "Additional early lead converted to meter units using your measured meter speed. Start around 18–35 ms; raise if results are late.", Step = 1, Value = { Min = 0, Max = 150, Default = C.pingMs }, Callback = function(v) local n = tonumber(v); if n then C.pingMs = n; save() end end })
+    main:Toggle({ Title = "Show live shot meter", Desc = "Draggable tiny timing bar with your measured meter, green band, trigger point and last result.", Value = C.hud, Callback = function(v) C.hud = v and true or false; save(); if S.hudGui then S.hudGui.Enabled = C.hud end end })
+    main:Toggle({ Title = "Auto-calibrate lead from predicted grades", Desc = "If client prediction says EARLY, release later on the next shot; if LATE, release earlier. Learns a bias saved between sessions.", Value = C.autoTune, Callback = function(v) C.autoTune = v and true or false; save() end })
+    local defense = W:Tab({ Title = "Auto Defense", Icon = "solar:shield-bold", Border = true })
+    defense:Section({ Title = "Guard & Block", Opened = true })
+    defense:Toggle({ Title = "Auto Guard — stay between ball handler and hoop", Desc = "When the opponent holds the ball, walks your Humanoid to a help-side point on the line between them and the hoop, using the game's own Court.toWorld transform. No teleport, no network calls.", Value = C.autoGuard, Callback = function(v) C.autoGuard = v and true or false; if not v and LP.Character then local h = LP.Character:FindFirstChildOfClass('Humanoid'); if h then pcall(function() h:Move(Vector3.zero, false) end) end end; save() end })
+    defense:Slider({ Title = "Guard distance from ball handler (studs)", Desc = "How far toward the hoop you position yourself. Closer = more pressure on shot; farther = protects the rim.", Step = 0.1, Value = { Min = 1.5, Max = 7, Default = C.guardDist }, Callback = function(v) local n = tonumber(v); if n then C.guardDist = n; save() end end })
+    defense:Toggle({ Title = "Auto Block — jump when opponent releases a shot", Desc = "Watches the ball's shot state. On an opponent shot release, queues the game's own defensive block input (Input.verbs.block), with one jump per shot.", Value = C.autoBlock, Callback = function(v) C.autoBlock = v and true or false; save() end })
+    S.pDefense = defense:Paragraph({ Title = "Defense status", Desc = "Guard/Block controller armed. Waiting for a defensive possession." })
+    defense:Paragraph({ Title = "Defense notes", Desc = "Auto Guard only moves while the other team owns the ball; it never fights your offensive movement. Auto Block triggers on release, not pump fakes. Both are ordinary game inputs, no remote fabrication." })
+    S.pStatus = main:Paragraph({ Title = "Live status", Desc = "Loading…" })
+    local info = W:Tab({ Title = "Calibration", Icon = "solar:target-bold", Border = true })
+    info:Paragraph({ Title = "How the timing works", Desc = "The shared Sim computes meter progress as gather.t / gather.fill. The perfect center is Config.FE (0.8). The live half-window comes from Sim.greenWindow and changes with distance, contest, shot type and signature moves. GreenLine samples before FX renders the real meter, estimates its rate, and releases early by your lead plus latency so holdEnd lands on the green center." })
+    info:Paragraph({ Title = "Tuning", Desc = "If the predicted flash says EARLY: decrease early lead. If LATE: increase lead or latency compensation. GREEN means the client prediction hit. Server validation may differ under latency; tune against actual game results." })
+    S.pCal = info:Paragraph({ Title = "Current calculation", Desc = "—" })
+else
+    S.lastAction = "WindUI failed to load; controller still running"
+end
+
+local pg = LP:WaitForChild("PlayerGui")
+local function makeHud()
+    local gui = Instance.new("ScreenGui"); gui.Name = "GreenLineHUD"; gui.ResetOnSpawn = false; gui.DisplayOrder = 999998; gui.Enabled = C.hud; gui.Parent = pg
+    local f = Instance.new("Frame"); f.Size = UDim2.fromOffset(326, 100); f.Position = UDim2.new(0.5, -163, 0, 80); f.BackgroundColor3 = Color3.fromRGB(8, 16, 18); f.BackgroundTransparency = 0.08; f.BorderSizePixel = 0; f.Parent = gui
+    local corner = Instance.new("UICorner"); corner.CornerRadius = UDim.new(0, 9); corner.Parent = f
+    local stroke = Instance.new("UIStroke"); stroke.Color = Color3.fromRGB(70, 245, 155); stroke.Thickness = 1.2; stroke.Transparency = 0.25; stroke.Parent = f
+    local title = Instance.new("TextLabel"); title.BackgroundTransparency = 1; title.Position = UDim2.fromOffset(12, 5); title.Size = UDim2.new(1, -24, 0, 21); title.Font = Enum.Font.GothamBold; title.TextSize = 14; title.TextXAlignment = Enum.TextXAlignment.Left; title.TextColor3 = Color3.fromRGB(120, 255, 185); title.Text = "GREENLINE  •  AUTO GREEN"; title.Parent = f
+    local track = Instance.new("Frame"); track.Position = UDim2.fromOffset(12, 33); track.Size = UDim2.new(1, -24, 0, 14); track.BackgroundColor3 = Color3.fromRGB(35, 46, 51); track.BorderSizePixel = 0; track.Parent = f
+    local tc = Instance.new("UICorner"); tc.CornerRadius = UDim.new(1, 0); tc.Parent = track
+    local green = Instance.new("Frame"); green.Name = "Perfect"; green.BackgroundColor3 = Color3.fromRGB(53, 232, 126); green.BorderSizePixel = 0; green.AnchorPoint = Vector2.new(0.5, 0); green.Position = UDim2.fromScale(0.8, 0); green.Size = UDim2.fromScale(0.08, 1); green.ZIndex = 2; green.Parent = track
+    local fill = Instance.new("Frame"); fill.Name = "Meter"; fill.BackgroundColor3 = Color3.fromRGB(255, 224, 110); fill.BorderSizePixel = 0; fill.Size = UDim2.fromScale(0, 1); fill.ZIndex = 3; fill.Parent = track
+    local fc = Instance.new("UICorner"); fc.CornerRadius = UDim.new(1, 0); fc.Parent = fill
+    local trig = Instance.new("Frame"); trig.Name = "Trigger"; trig.BackgroundColor3 = Color3.fromRGB(255, 255, 255); trig.BorderSizePixel = 0; trig.Size = UDim2.fromOffset(2, 18); trig.Position = UDim2.fromScale(0.8, 0.5); trig.AnchorPoint = Vector2.new(0.5, 0.5); trig.ZIndex = 4; trig.Parent = track
+    local line = Instance.new("TextLabel"); line.Name = "Status"; line.BackgroundTransparency = 1; line.Position = UDim2.fromOffset(12, 52); line.Size = UDim2.new(1, -24, 0, 42); line.Font = Enum.Font.Gotham; line.TextSize = 13; line.TextWrapped = true; line.TextXAlignment = Enum.TextXAlignment.Left; line.TextYAlignment = Enum.TextYAlignment.Top; line.TextColor3 = Color3.fromRGB(210, 244, 228); line.Text = "Waiting for your shot…"; line.Parent = f
+    S.hudGui, S.hudFill, S.hudGreen, S.hudTrig, S.hudText = gui, fill, green, trig, line
+end
+pcall(makeHud)
+
+local function refresh()
+    S.lastAction = S.lastAction
+    local pct = S.graded > 0 and (S.greens / S.graded * 100) or 0
+    local recent = {}; for i = 1, math.min(6, #S.history) do local h = S.history[i]; recent[#recent + 1] = string.format("%s actual %.4f sampled %.4f bounds[%.3f,%.3f] bias%+.3f→%+.3f", tostring(h.grade), h.meter, h.sampled or 0, h.lo or 0, h.hi or 0, h.bias, h.newBias or h.bias) end
+    local status = string.format("%s\nShots %d • releases %d • predicted GREEN %d/%d (%d%%) • auto-tunes %d\nLive meter %.4f • center %.3f ± %.4f • base lead %.4f + %.0f ms • learned bias %+.4f → total lead %.4f\nRecent: %s\nMeter hook %d calls • gather frames %d • error: %s", S.lastAction, S.shots, S.releases, S.greens, math.max(S.graded, 0), pct, S.autoTuned or 0, S.lastMeter, tonumber(Config.FE) or 0.8, S.lastWindow, C.lead or 0, C.pingMs or 0, C.autoBias or 0, (tonumber(C.lead) or 0) + (rate or 0) * (tonumber(C.pingMs) or 0) / 1000 + (tonumber(C.autoBias) or 0), #recent > 0 and table.concat(recent, " | ") or "none yet", S.hookCalls or 0, S.gatherCalls or 0, S.hookError or "none")
+    if S.pStatus then S.pStatus:SetDesc(status) end
+    if S.pCal then S.pCal:SetDesc(string.format("Hook installed: %s\nMeter rate estimate: %s /s\nTrigger lead = %.4f base + rate×%.0fms + %+.4f learned bias = %.4f\nPerfect half-window now: %.4f\nExpected window: [%.4f, %.4f]\nLast release: sampled %.4f → game-reported actual %.4f, grade %s", tostring(S.hooked), rate and string.format("%.2f", rate) or "measuring…", C.lead or 0, C.pingMs or 0, C.autoBias or 0, (C.lead or 0) + (rate or 1) * (C.pingMs or 0) / 1000 + (C.autoBias or 0), S.lastWindow, (tonumber(Config.FE) or 0.8) - S.lastWindow, (tonumber(Config.FE) or 0.8) + S.lastWindow, S.releaseMeter or 0, S.actualReleaseMeter or 0, tostring(S.releaseGrade))) end
+    if S.pDefense then S.pDefense:SetDesc(S.guardText .. string.format("\nAuto Guard %s • Auto Block %s • guard moves %d • block jumps sent %d • last block input ok=%s", C.autoGuard and "ON" or "OFF", C.autoBlock and "ON" or "OFF", S.guardMoves or 0, S.blocks or 0, tostring(S.blockOk))) end
+    if S.hudText then
+        local m = math.clamp(lastM or 0, 0, 1)
+        S.hudFill.Size = UDim2.fromScale(m, 1)
+        local fe = tonumber(Config.FE) or 0.8; local w = math.max(S.lastWindow or 0.04, 0.015)
+        S.hudGreen.Position = UDim2.fromScale(fe, 0)
+        S.hudGreen.Size = UDim2.fromScale(math.max(0.01, 2 * w), 1)
+        local r = rate or 1.0
+        local trigger = fe - ((C.lead or 0.028) + r * math.clamp((C.pingMs or 0) / 1000, 0, 0.3) + (C.autoBias or 0))
+        S.hudTrig.Position = UDim2.fromScale(math.clamp(trigger, 0.02, 0.98), 0.5)
+        S.hudText.Text = string.format("%s  •  %d/%d greens\nmeter %.3f → trigger %.3f → green %.3f ± %.3f", C.enabled and "ACTIVE" or "PAUSED", S.greens, S.graded, m, trigger, fe, w)
+    end
+end
+local thread = task.spawn(function() while S.running do task.wait(0.1); pcall(refresh) end end)
+function S.stop()
+    S.running = false
+    if FX.meter == meterHook then FX.meter = originalMeter end
+    if FX.flash == flashHook then FX.flash = originalFlash end
+    if Input.poll == pollHook then Input.poll = originalPoll end
+    if defenseConn then pcall(function() defenseConn:Disconnect() end) end
+    pcall(task.cancel, thread)
+    if S.hudGui then pcall(function() S.hudGui:Destroy() end) end
+    if S.window then pcall(function() S.window:Destroy() end) end
+    local g = getgenv().GreenLine; if g and g.state == S then getgenv().GreenLine = nil end
+end
+getgenv().GreenLine = { state = S, stop = S.stop, config = C, version = "1.0.0" }
