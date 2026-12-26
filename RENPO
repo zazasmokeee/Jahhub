@@ -25,10 +25,13 @@ local function uiVisible(d)
     local p=d
     while p and p~=PlayerGui do
         if p:IsA("ScreenGui") and not p.Enabled then return false end
-        if p:IsA("GuiObject") and (p.Visible==false or p.AbsoluteSize.X<2 or p.AbsoluteSize.Y<2) then return false end
+        -- A layout wrapper (e.g. LobbyMainMenu.MenuSlant) may be 1x1 while
+        -- its button child is 256x144 and fully clickable. Only reject zero-size
+        -- controls themselves, not their ancestors.
+        if p:IsA("GuiObject") and p.Visible==false then return false end
         p=p.Parent
     end
-    return p==PlayerGui and d.Visible==true
+    return p==PlayerGui and d.Visible==true and d.AbsoluteSize.X>=2 and d.AbsoluteSize.Y>=2
 end
 local function findVisibleTextButton(key)
     for _,d in ipairs(PlayerGui:GetDescendants()) do
@@ -71,11 +74,15 @@ local function pressButton(d)
     -- identity 8 (executor) makes those handlers fail require() with
     -- "Cannot require a non-RobloxScript module from a RobloxScript".
     if not d then return false end
+    local debugInfo={name=tostring(d.Name),events={}}
+    S.lastPressDebug=debugInfo
     if type(getconnections)=="function" and type(setidentity)=="function" then
         local ok,cs=pcall(getconnections,d.Activated)
+        debugInfo.ok=ok; debugInfo.count=type(cs)=="table" and #cs or -1; debugInfo.openType=type(getconnections); debugInfo.setType=type(setidentity)
         if ok and type(cs)=="table" and #cs>0 then
             local previous=8; if type(getidentity)=="function" then local a,v=pcall(getidentity); if a and type(v)=="number" then previous=v end end
             local switched=pcall(setidentity,2)
+            debugInfo.switched=switched; debugInfo.afterSet=getidentity and getidentity() or -1; debugInfo.previous=previous
             local activated=false
             if switched then
                 -- Different game buttons expect different handler arguments.
@@ -85,13 +92,15 @@ local function pressButton(d)
                 local mouseInput={UserInputType=Enum.UserInputType.MouseButton1,UserInputState=Enum.UserInputState.Begin,KeyCode=Enum.KeyCode.Unknown,Position=Vector3.new(0,0,0)}
                 for _,c in ipairs(cs) do
                     if type(c.Function)=="function" then
-                        local o=pcall(c.Function,d)
-                        if not o then o=pcall(c.Function,mouseInput) end
+                        local o,e=pcall(c.Function,d)
+                        debugInfo.events[#debugInfo.events+1]="button:"..tostring(o)..":"..tostring(e)
+                        if not o then o,e=pcall(c.Function,mouseInput); debugInfo.events[#debugInfo.events+1]="input:"..tostring(o)..":"..tostring(e) end
                         if o then activated=true end
                     end
                 end
                 pcall(setidentity,previous)
             end
+            debugInfo.activated=activated; debugInfo.restored=getidentity and getidentity() or -1
             if activated then S.lastUiAt=os.clock(); return true end
         end
     end
@@ -503,4 +512,4 @@ local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pSt
     S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nTurn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
     S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n")) end) end end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); if S.window then pcall(function() S.window:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
-getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.1.0",_debug={send=send,chooseCard=chooseCard,roomType=roomType,chooseRoomIndex=chooseRoomIndex}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.1.0",_debug={send=send,chooseCard=chooseCard,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton}}
