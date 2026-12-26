@@ -162,10 +162,30 @@ local function cardValue(c,b)
     if dmg>0 and #(b.enemies or {})==1 then local e=b.enemies[1]; if e and alive(e) and (tonumber(e.hp) or 999)<=dmg then value=value+1000 end end
     return value/math.max(0.5,cost), value
 end
+local function cardUsable(c,b)
+    if c.canPlay==false or c.requiresAllyTarget then return false end
+    if (tonumber(c.cost) or 0)>(tonumber(b.energy) or 0) then return false end
+    if type(c.playReason)=="string" and c.playReason~="" then return false end
+    -- canPlay only reports the base playability check. Target-dependent cards
+    -- can still be listed as canPlay while outcome.available is false (for
+    -- example Strike against The Spirit of the Pearl while The Dutchman keeps
+    -- it untargetable). Firing those forever never spends energy or ends the
+    -- turn; respect the server-computed outcome instead.
+    if type(c.outcome)=="table" and c.outcome.available==false then return false end
+    if c.requiresTarget then
+        local target=bestTarget(b); if not target then return false end
+        local ti=target.index or target.slot or 1
+        if type(c.outcomeByTarget)=="table" and next(c.outcomeByTarget)~=nil then
+            local outcome=c.outcomeByTarget[ti] or c.outcomeByTarget[tostring(ti)]
+            if type(outcome)=="table" and outcome.available==false then return false end
+        end
+    end
+    return true
+end
 local function chooseCard(b)
     local best,bv=nil,-1e9
     for pos,c in ipairs(b.hand or {}) do
-        if c.canPlay~=false and (not c.requiresAllyTarget) and (tonumber(c.cost) or 0)<=(tonumber(b.energy) or 0) then
+        if cardUsable(c,b) then
             local sc=select(1,cardValue(c,b))
             -- Prefer non-basic utility cards when values tie.
             if (tonumber(c.rarity) or 0)>0 then sc=sc+0.05 end
@@ -678,7 +698,7 @@ local function step()
         -- Zero-cost draw skills come first: play the free draw, resolve its
         -- prompts, then evaluate the newly drawn hand normally.
         for _,fc in ipairs(b.hand or {}) do
-            if fc.canPlay~=false and (not fc.requiresAllyTarget) and (tonumber(fc.cost) or 0)<=0 and string.find(string.lower(tostring(fc.desc or "")),"draw",1,true) then
+            if cardUsable(fc,b) and (tonumber(fc.cost) or 0)<=0 and string.find(string.lower(tostring(fc.desc or "")),"draw",1,true) then
                 playCard(b,fc); return
             end
         end
@@ -825,4 +845,4 @@ local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pSt
     S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nTurn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
     S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n")) end) end end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); if S.window then pcall(function() S.window:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.2.0",_debug={send=send,chooseCard=chooseCard,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.2.1",_debug={send=send,chooseCard=chooseCard,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
