@@ -1,1 +1,438 @@
-RENPO
+-- RENPŌ Autopilot — WindUI full-run driver for universe 10712893823.
+-- Uses only the game's normal remotes with ActionPayloadControls.Stamp.
+-- Never calls Admin* actions. Stops on unknown screens instead of guessing.
+if getgenv().RenpoAuto and type(getgenv().RenpoAuto.stop)=="function" then pcall(getgenv().RenpoAuto.stop) end
+local Players=game:GetService("Players"); local RS=game:GetService("ReplicatedStorage")
+local LP=Players.LocalPlayer; local R=RS.PraxDeckbuilder.Remotes
+local PS=LP.PlayerScripts; local APC=require(PS.ActionPayloadControls)
+local OPTIONS="RenpoAuto_options.json"; local C={enabled=true,fastCombat=true}
+pcall(function() local d=game:GetService("HttpService"):JSONDecode(readfile(OPTIONS)); if type(d)=="table" then for k in pairs(C) do if type(d[k])==type(C[k]) then C[k]=d[k] end end end end)
+local S={running=true,last="Starting…",actions=0,plays=0,endTurns=0,rooms=0,rewards=0,errors=0,seq=0,mode="?",floor=0,hp=0,maxHp=0,gold=0,turn=0,energy=0,hand=0,incoming=0,lastActAt=0,history={}}
+local SESSION=tostring(LP.UserId).."-auto-"..tostring(os.time())
+local PlayerGui=LP:WaitForChild("PlayerGui")
+if type(C.autoLobby)~="boolean" then C.autoLobby=true end
+local function save() pcall(function() writefile(OPTIONS,game:GetService("HttpService"):JSONEncode(C)) end) end
+local function note(t) S.last=t; table.insert(S.history,1,os.date("%H:%M:%S").." "..t); while #S.history>16 do table.remove(S.history) end end
+local function clone(t) if type(t)~="table" then return t end local r={}; for k,v in pairs(t) do r[k]=clone(v) end return r end
+local function uiVisible(d)
+    local p=d
+    while p and p~=PlayerGui do
+        if p:IsA("ScreenGui") and not p.Enabled then return false end
+        if p:IsA("GuiObject") and (p.Visible==false or p.AbsoluteSize.X<2 or p.AbsoluteSize.Y<2) then return false end
+        p=p.Parent
+    end
+    return p==PlayerGui and d.Visible==true
+end
+local function findVisibleTextButton(key)
+    for _,d in ipairs(PlayerGui:GetDescendants()) do
+        if d:IsA("TextButton") and uiVisible(d) and string.find(string.lower(tostring(d.Text or "")),string.lower(key),1,true) then return d end
+    end
+    return nil
+end
+local function findVisibleTextLabel(key)
+    local want=string.lower(tostring(key))
+    for _,d in ipairs(PlayerGui:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("TextLabel")) and uiVisible(d) then
+            local t=string.lower(tostring(d.Text or "")):gsub("^%s+",""):gsub("%s+$","")
+            if t==want then return d end
+        end
+    end
+    return nil
+end
+local function clickAt(x,y)
+    if type(mousemoveabs)~="function" then return false end
+    if not pcall(mousemoveabs,x,y) then return false end
+    task.wait(0.16)
+    if type(mouse1click)=="function" then return pcall(mouse1click) end
+    if type(mouse1press)=="function" and type(mouse1release)=="function" then pcall(mouse1press); task.wait(0.09); pcall(mouse1release); return true end
+    return false
+end
+local function clickControl(d)
+    local p=d.AbsolutePosition; local z=d.AbsoluteSize
+    return clickAt(p.X+z.X*0.5,p.Y+z.Y*0.5)
+end
+local function clickNormalized(nx,ny)
+    local vp=workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize
+    if not vp then return false end
+    local ok=clickAt(vp.X*nx,vp.Y*ny); S.lastUiAt=os.clock(); return ok
+end
+local function clickNamedOrFallback(key,nx,ny)
+    local b=findVisibleTextButton(key)
+    if b then local ok=clickControl(b); S.lastUiAt=os.clock(); return ok end
+    return clickNormalized(nx,ny)
+end
+local function pressIntroContinueSoon()
+    task.spawn(function()
+        task.wait(5.0)
+        for i=1,36 do
+            if not S.running or not C.enabled or not C.autoLobby then return end
+            local b=findVisibleTextButton("continue")
+            if b then clickControl(b); note("Lobby: clicked intro Continue"); return end
+            task.wait(0.45)
+        end
+        if S.running and C.enabled and C.autoLobby then clickNormalized(0.6413,0.9468); note("Lobby: clicked intro Continue fallback") end
+    end)
+end
+local function autoRevealUnlocks(st)
+    if not C.autoLobby then return end
+    local ok,t=pcall(require,LP.PlayerScripts.UnlockProgressClient)
+    if not ok or type(t)~="table" then return end
+    local okg,data=pcall(t.Get)
+    if okg and type(data)=="table" and type(data.pending)=="table" and #data.pending>0 then
+        local id=data.pending[1]
+        local okr,err=pcall(t.Reveal,id)
+        note("Lobby unlock: reveal "..tostring(id).." ("..tostring(okr)..")")
+        S.lastUiAt=os.clock()
+    end
+end
+local function send(action,payload)
+    local st=select(1,R.GetState:InvokeServer())
+    local p=payload or {}
+    S.seq=S.seq+1
+    -- The session component must stay stable for the whole autopilot session;
+    -- changing it every action caused the server to reject subsequent commands.
+    p.clientActionId=APC.ClientActionId("renpoauto",LP.UserId,SESSION,action,S.seq)
+    APC.Stamp(action,p,st,{party=true,route=true})
+    R.Action:FireServer(action,p); S.actions=S.actions+1; S.lastActAt=os.clock()
+    return st
+end
+local function alive(e) return type(e)=="table" and not e.dead and not e.escaped and not e.reviving and not e.untargetable and (tonumber(e.hp) or 0)>0 end
+local function enemyScore(e) local hp=tonumber(e.hp) or 999; local intent=tostring(e.statusText or ""); local th=0; if intent~="" then th=th+10 end; if e.partyWideIntent then th=th+15 end; return th - hp*0.02, hp end
+local function bestTarget(b) local best,bs=nil,-1e9; for i,e in ipairs(b.enemies or {}) do if alive(e) then local sc=select(1,enemyScore(e)); if sc>bs then best,bs=e,sc end end end; return best end
+local function cardValue(c,b)
+    local cost=tonumber(c.cost) or 0; local dmg=(tonumber(c.base_damage) or 0)*(tonumber(c.hits) or 1)
+    local blk=tonumber(c.base_block) or 0; local incoming=tonumber(b.incomingHpLoss) or 0
+    local value=dmg*1.0
+    if incoming>0 then value=value+math.min(blk,incoming)*1.25 end
+    if dmg>0 and #(b.enemies or {})==1 then local e=b.enemies[1]; if e and alive(e) and (tonumber(e.hp) or 999)<=dmg then value=value+1000 end end
+    return value/math.max(0.5,cost), value
+end
+local function chooseCard(b)
+    local best,bv=nil,-1e9
+    for pos,c in ipairs(b.hand or {}) do
+        if c.canPlay~=false and (not c.requiresAllyTarget) and (tonumber(c.cost) or 0)<=(tonumber(b.energy) or 0) then
+            local sc=select(1,cardValue(c,b))
+            -- Prefer non-basic utility cards when values tie.
+            if (tonumber(c.rarity) or 0)>0 then sc=sc+0.05 end
+            -- Free card-draw skills (e.g. Tactical Master: cost 0, Draw 3)
+            -- should be played before spending energy or choosing an attack.
+            if (tonumber(c.cost) or 0)<=0 and string.find(string.lower(tostring(c.desc or "")),"draw",1,true) then sc=sc+1000 end
+            if sc>bv then best,bv=c,sc end
+        end
+    end
+    return best
+end
+local function chooseConsumable(st,b)
+    if b.playerTurn==false or b.partyTurnReady==true or b.pendingCardRequirement or b.pendingCardChoice then return nil end
+    local hp=tonumber(st.hp) or 0; local maxhp=tonumber(st.maxHp) or hp; local incoming=tonumber(b.incomingHpLoss) or 0
+    local target=bestTarget(b); local enemyIndex=target and (target.index or target.slot or 1) or 1
+    local options={}
+    for _,g in ipairs(st.inventoryGear or {}) do
+        if g.inventoryIndex and (tonumber(g.count or g.charges or g.quantity or 1) or 1)>0 then
+            local d=string.lower(tostring(g.desc or "")); local name=string.lower(tostring(g.name or "")); local usable=false
+            local needsEnemy=(string.lower(tostring(g.targetMode or ""))=="enemy") or d:find("deal")~=nil and d:find("dmg")~=nil or d:find("vulnerable")~=nil or d:find("burn")~=nil or d:find("poison")~=nil
+            if needsEnemy and #b.enemies==0 then usable=false
+            elseif (d:find("heal") or d:find("restore")) and (d:find("hp") or d:find("health")) then usable=hp<maxhp
+            elseif d:find("draw") then usable=(#(b.hand or {}))<=8
+            elseif d:find("add to your hand") or d:find("into your hand") or d:find("from your discard") or d:find("add a card") or d:find("random skl") or d:find("skill card") then usable=(#(b.hand or {}))<=8
+            elseif d:find("gain") or d:find("apply") or d:find("increase") or d:find("restore") or d:find("block") or d:find("slateskin") or d:find("regen") then usable=true
+            elseif d:find("potion slots") or d:find("random potions") or name:find("grab bag") then usable=true
+            elseif d:find("upgrade all cards") then usable=(#(b.hand or {}))>0
+            elseif d:find("deal") and d:find("dmg") then usable=true
+            elseif needsEnemy then usable=true
+            elseif name:find("tnt") or name:find("bomb") then usable=true end
+            -- Defensive potions are still preferred earlier when lethal damage is pending.
+            if usable then local priority=0; if d:find("def") or d:find("shield") or d:find("block") or d:find("slateskin") then priority=incoming>0 and 100 or 20 elseif d:find("draw") then priority=80 elseif d:find("atk") or d:find("nrg") or d:find("energy") then priority=70 elseif d:find("vulnerable") or d:find("burn") or d:find("deal") then priority=60 end; options[#options+1]={gear=g,priority=priority,target=enemyIndex} end
+        end
+    end
+    table.sort(options,function(a,b) return a.priority>b.priority end)
+    local pick=options[1]
+    if pick then return pick.gear,pick.target end
+    return nil
+end
+local function endTurn(b)
+    local p={confirmed=true,intent=((b.partyTurnReady==true) and "cancel_end_turn" or "end_turn"),turnNumber=math.max(1,math.floor(tonumber(b.turn) or 1))}
+    send("EndTurn",p); S.endTurns=S.endTurns+1; note("End turn "..tostring(p.turnNumber))
+end
+local function playCard(b,c)
+    local target=bestTarget(b); local ti=target and (target.index or target.slot or 1) or 1
+    local p={handIndex=tonumber(c.index) or 1,cardInstanceId=c.instanceId,targetIndex=ti}
+    send("PlayCard",p); S.plays=S.plays+1; note(string.format("Play %s (%s) cost %s → enemy %s | energy %s→%s",tostring(c.name),tostring(c.typeName),tostring(c.cost),tostring(ti),tostring(b.energy),tostring((tonumber(b.energy) or 0)-(tonumber(c.cost) or 0))))
+end
+local function rewardCardScore(c)
+    local dmg=(tonumber(c.base_damage) or 0)*(tonumber(c.hits) or 1); if c.all_enemies then dmg=dmg*1.45 end
+    local val=dmg+(tonumber(c.base_block) or 0)+(tonumber(c.draw_cards) or 0)*2.2+(tonumber(c.discard_after_draw) or 0)*(-0.7)
+    if (tonumber(c.rarity) or 0)>=2 then val=val+0.5 end
+    return val/math.max(0.5,tonumber(c.cost) or 1)
+end
+local function rewardStep(st)
+    local rw=st.reward or {}; local choices=rw.cardChoices or {}; local function list(t) local n=0; for _ in pairs(t or {}) do n=n+1 end; return n end
+    if rw.takenCard~=true and list(choices)>0 then
+        local bi,bs=1,-1e9; for i,c in ipairs(choices) do local sc=rewardCardScore(c); if sc>bs then bi,bs=i,sc end end
+        send("TakeReward",{index=bi,rewardType="card"}); S.rewards=S.rewards+1
+        note(string.format("Reward card: %s (score %.2f) from %s",tostring(choices[bi].name),bs,tostring(rw.source or "reward"))); return
+    end
+    if rw.takenGold~=true and (tonumber(rw.gold) or 0)>0 then send("TakeReward",{rewardType="gold"}); S.rewards=S.rewards+1; note("Claim gold reward $"..tostring(rw.gold)); return end
+    if rw.takenRelic~=true and type(rw.relicChoice)=="table" and rw.relicChoice.id then
+        send("TakeReward",{rewardType="relic",index=1}); S.rewards=S.rewards+1; note("Claim treasure relic "..tostring(rw.relicChoice.name or rw.relicChoice.id)); return
+    end
+    local mustSkip=false
+    for _,spec in ipairs({{"takenRelic","relicChoices","relic"},{"takenGear","gearChoices","gear"},{"takenBonusCard","bonusCardChoices","bonus_card"}}) do
+        local flag,key,kind=spec[1],spec[2],spec[3]
+        if rw[flag]~=true and type(rw[key])=="table" and #rw[key]>0 then
+            local bi=1
+            if kind=="bonus_card" or kind=="card" then local bs=-1e9; for i,c in ipairs(rw[key]) do local sc=rewardCardScore(c); if sc>bs then bi,bs=i,sc end end end
+            local fit=true
+            if kind=="gear" then
+                local item=rw[key][bi] or {}; if tostring(item.slot or "") == "consumable" then local count=#(st.inventoryGear or {}); if count >= (tonumber(st.consumableSlots) or 3) then fit=false end end
+            end
+            if fit then
+                local payload={index=bi,rewardType=kind}
+                if kind=="gear" then payload.roundIndex=(rw.roundIndex or rw.cardRewardIndex or bi) end
+                send("TakeReward",payload); S.rewards=S.rewards+1; note("Claim reward "..kind.." #"..bi); return
+            else mustSkip=true; note("Skip "..kind.." reward: potion belt full ("..#(st.inventoryGear or {}).."/"..tostring(st.consumableSlots or 3)..")") end
+        end
+    end
+    if mustSkip then send("TakeReward",{rewardType="skip"}); note("Skip remaining unclaimable reward → continue"); return end
+    if rw.takenStolenGold~=true and (tonumber(rw.stolenGold) or 0)>0 then send("TakeReward",{rewardType="stolen_gold"}); note("Claim stolen gold"); return end
+    -- Grave Robber can steal a card from the deck. The reward UI exposes it as
+    -- an optional "stolen_card" row; always recover it before finishing.
+    local sc=rw.stolenCardChoice
+    if rw.takenStolenCard~=true and rw.skippedStolenCard~=true and type(sc)=="table" and (sc.id or sc.name) then
+        send("TakeReward",{rewardType="stolen_card",index=1}); S.rewards=S.rewards+1
+        note("Recover stolen card: "..tostring(sc.name or sc.id)); return
+    end
+    send("FinishReward",{}); note("Reward finished → continue run"); return
+end
+local function roomType(st,idx)
+    local fl=st.floor or (st.map and st.map.floor) or 1; local rooms=(st.map and st.map.floors and st.map.floors[fl]) or (st.map and st.map.floors and st.map.floors[tostring(fl)]) or {}
+    local direct=rooms[idx] or rooms[tostring(idx)]; if type(direct)=="table" and direct.type then return direct.type end
+    for _,r in pairs(rooms) do if type(r)=="table" and ((tonumber(r.column) or tonumber(r.index) or 0)==tonumber(idx)) then return r.type or "?" end end
+    return "?"
+end
+local function chooseRoomIndex(st)
+    local choices={}
+    for k,v in pairs((st.map and st.map.available) or {}) do local n=tonumber(v) or tonumber(k); if n then choices[#choices+1]=n end end
+    table.sort(choices)
+    if #choices==0 then return nil end
+    local hp=tonumber(st.hp) or 0; local mx=tonumber(st.maxHp) or 100; local fl=tonumber(st.floor) or 0
+    local total=tonumber(st.totalFloor) or (((tonumber(st.act) or 1)-1)*16+fl)
+    local ratio=hp/math.max(1,mx); local dangerous=total>=20; local needRest=ratio<0.55 or (dangerous and ratio<0.70)
+    local best=choices[1]; local bs=-1e9
+    for _,idx in ipairs(choices) do local ty=roomType(st,idx); local sc=0
+        if ty=="rest" then sc=needRest and 180 or ((ratio<0.78) and 28 or 20) elseif ty=="treasure" then sc=80 elseif ty=="shop" then sc=((tonumber(st.gold) or 0)>=50) and 55 or 10 elseif ty=="event" then sc=40 elseif ty=="combat" then sc=30 elseif ty=="elite" then sc=(ratio>0.72) and 35 or 5 elseif ty=="boss" then sc=90 end
+        if sc>bs then bs=sc; best=idx end
+    end
+    return best
+end
+local function step()
+    if not C.enabled then S.last="Paused by toggle."; return end
+    local st=R.GetState:InvokeServer(); if type(st)~="table" then return end
+    S.mode=tostring(st.mode); S.floor=tonumber(st.floor) or 0; S.hp=tonumber(st.hp) or 0; S.maxHp=tonumber(st.maxHp) or 0; S.gold=tonumber(st.gold) or 0
+    local b=st.battle
+    if b then S.turn=tonumber(b.turn) or 0; S.energy=tonumber(b.energy) or 0; S.hand=#(b.hand or {}); S.incoming=tonumber(b.incomingHpLoss) or 0 else S.turn=0;S.energy=0;S.hand=0;S.incoming=0 end
+    if os.clock()-S.lastActAt<0.85 then return end
+    if S.lastUiAt and os.clock()-S.lastUiAt<3 then return end
+    if st.mode=="setup" then autoRevealUnlocks(st) end
+    local pc=st.pendingCardChoice
+    if type(pc)=="table" and pc.id and type(pc.eligibleDeckIndices)=="table" and not (type(pc.cards)=="table" and #pc.cards>0) then
+        -- Event rewards and some cards can pause the game for a deck choice.
+        -- Answer ALL required picks in one request. Removing/transforming picks
+        -- the worst eligible cards; upgrading/enchanting picks the best.
+        local allow={}; for _,idx in ipairs(pc.eligibleDeckIndices) do allow[tonumber(idx)]=true end
+        local kind=string.lower(tostring(pc.kind or "")); local removeMode=kind:find("remove",1,true)~=nil or kind:find("destroy",1,true)~=nil or kind:find("transform",1,true)~=nil or kind:find("replace",1,true)~=nil or kind:find("exhaust",1,true)~=nil
+        local cands={}
+        for _,card in ipairs(st.deck or {}) do local idx=tonumber(card.index); if idx and allow[idx] then local sc=rewardCardScore(card); if card.upgraded then sc=sc-0.3 end; cands[#cands+1]={idx=idx,sc=sc} end end
+        table.sort(cands,function(a,b) if removeMode then return a.sc<b.sc end return a.sc>b.sc end)
+        local need=math.max(1,math.floor(tonumber(pc.remaining) or tonumber(pc.total) or 1)); need=math.min(need,#cands)
+        local picks={}; for i=1,need do picks[#picks+1]=cands[i].idx end
+        if #picks==0 then for _,idx in ipairs(pc.eligibleDeckIndices) do picks[#picks+1]=tonumber(idx); if #picks>=need then break end end end
+        if #picks>0 then send("ResolveCardChoice",{finish=true,choiceId=pc.id,deckIndices=picks}); note(string.format("Resolve %s choice (%s): deck indices %s",tostring(pc.kind),tostring(pc.prompt),table.concat(picks,","))) end
+        return
+    end
+    if type(pc)=="table" and pc.id and type(pc.cards)=="table" and #pc.cards>0 then
+        -- Hand-card selection (discard/exhaust style) may ask for multiple cards.
+        local ranked={}; for _,c in ipairs(pc.cards) do ranked[#ranked+1]={card=c,score=rewardCardScore(c)} end
+        local keepMode=string.find(string.lower(tostring(pc.kind or "")),"discard_pile_free",1,true)~=nil or string.find(string.lower(tostring(pc.kind or "")),"retrieve",1,true)~=nil
+        table.sort(ranked,function(a,b) if keepMode then return a.score>b.score end return a.score<b.score end)
+        local need=math.min(#ranked,math.max(1,math.floor(tonumber(pc.remaining) or tonumber(pc.maxSelections) or 1))); local idxs={}
+        for i=1,need do idxs[#idxs+1]=tonumber(ranked[i].card.index) or ranked[i].card.index end
+        if need==1 then send("ResolveCardChoice",{choiceId=pc.id,deckIndex=idxs[1]})
+        else send("ResolveCardChoice",{choiceId=pc.id,deckIndices=idxs,finish=(pc.allowFinish==true)}) end
+        note("Resolve card choice "..tostring(pc.kind).." ×"..need.." → "..table.concat(idxs,",")); return
+    end
+    if st.ancientProceedPending==true then
+        send("ChooseStartingRune",{proceed=true}); note("Ancient/Brickmaster boon accepted → proceed"); return
+    end
+    if st.mode=="map" and type(st.ancientTask)=="table" then
+        -- Brickmaster "Admin tasks" pause the map until the selected reward is
+        -- chosen. The wire action is still ChooseStartingRune, but with
+        -- task=true; plain {index=...} is ignored (The Golden Robloxian etc).
+        local task=st.ancientTask; local choices=task.choices or {}; local kind=string.lower(tostring(task.kind or "")); local title=tostring(task.title or task.prompt or "Admin task")
+        if #choices>0 then
+            if kind=="card_pack" then
+                -- Choices are individual cards carrying a shared pack number;
+                -- score each pack by its average card value.
+                local groups={}; for i,c in ipairs(choices) do local pk=tostring(c.pack or i); local g=groups[pk] or {sum=0,n=0,idx=i}; g.sum=g.sum+rewardCardScore(c); g.n=g.n+1; groups[pk]=g end
+                local bestPk,bestAvg=nil,-1e9; for pk,g in pairs(groups) do local avg=g.sum/math.max(1,g.n); if avg>bestAvg then bestAvg=avg; bestPk=pk end end
+                local bi=bestPk and groups[bestPk].idx or 1
+                send("ChooseStartingRune",{task=true,index=bi}); note("Admin task "..title..": choose card pack #"..tostring(bestPk).." via index "..bi)
+            elseif kind=="deck" then
+                local op=string.lower(tostring(task.operation or "")); local low=op:find("remove",1,true)~=nil or op:find("transform",1,true)~=nil or op:find("exh",1,true)~=nil
+                local ranked={}; for i,c in ipairs(choices) do ranked[#ranked+1]={i=i,score=rewardCardScore(c)} end
+                table.sort(ranked,function(a,b) if low then return a.score<b.score end return a.score>b.score end)
+                local need=math.max(1,math.min(#ranked,math.floor(tonumber(task.remaining) or tonumber(task.total) or 1))); local ids={}; for i=1,need do ids[#ids+1]=ranked[i].i end
+                send("ChooseStartingRune",{task=true,indices=ids,finish=true}); note("Admin task "..title.." ("..op.."): choose indices "..table.concat(ids,","))
+            else
+                local bi,bs=1,-1e9; for i,c in ipairs(choices) do local sc=rewardCardScore(c); if sc>bs then bi,bs=i,sc end end
+                local need=math.max(1,math.min(#choices,math.floor(tonumber(task.remaining) or 1)))
+                if need==1 then send("ChooseStartingRune",{task=true,index=bi}); note("Admin task "..title..": choose card #"..bi.." "..tostring(choices[bi] and choices[bi].name or ""))
+                else local ranked={}; for i,c in ipairs(choices) do ranked[#ranked+1]={i=i,score=rewardCardScore(c)} end; table.sort(ranked,function(a,b) return a.score>b.score end); local ids={}; for i=1,need do ids[#ids+1]=ranked[i].i end; send("ChooseStartingRune",{task=true,indices=ids,finish=true}); note("Admin task "..title..": choose indices "..table.concat(ids,",")) end
+            end
+        else S.last="Admin task "..title.." has no selectable choices." end
+        return
+    end
+    local runes=st.startingRuneChoices
+    if st.mode=="map" and type(runes)=="table" and next(runes)~=nil then
+        -- New act Brickmaster boon. O NOES upgrades 6 random cards and is the
+        -- most reliable immediate deck-power choice; never loop on empty rooms.
+        local pickI,pickS=1,-1e9
+        for i,c in ipairs(runes) do local text=string.lower(tostring(c.name or "").." "..tostring(c.desc or "")); local sc=0; if text:find("upgrade") then sc=sc+100 end; if text:find("max hp") or text:find("heal") then sc=sc+60 end; if text:find("transform") then sc=sc+30 end; if sc>pickS then pickI,pickS=i,sc end end
+        send("ChooseStartingRune",{index=pickI}); note("Act boon: choose #"..pickI.." "..tostring(runes[pickI] and runes[pickI].name or ""))
+    elseif st.mode=="map" then
+        local idx=chooseRoomIndex(st); if not idx then S.last="Map has no available room."; return end
+        local ty=roomType(st,idx); send("ChooseRoom",{index=idx}); S.rooms=S.rooms+1; note("ChooseRoom "..tostring(idx).." ["..ty.."]")
+    elseif st.mode=="battle" and b then
+        if b.playerTurn==false or b.partyTurnReady==true then S.last="Waiting for turn / party."; return end
+        local req=b.pendingCardRequirement
+        if type(req)=="table" and type(req.card)=="table" and req.cardInstanceId then
+            -- Sword Slash and similar cards pause PlayCard for an explicit
+            -- discard requirement (possibly 2+ cards). Resume with exactly
+            -- the required number of low-value eligible cards.
+            local ids=req.eligibleInstanceIds or {}; local byId={}
+            for _,h in ipairs(b.hand or {}) do byId[tostring(h.instanceId)]=h; byId[h.instanceId]=h end
+            local ranked={}; for _,id in ipairs(ids) do local c=byId[tostring(id)] or byId[id]; ranked[#ranked+1]={id=id,score=c and rewardCardScore(c) or 0} end
+            table.sort(ranked,function(a,b) return a.score<b.score end)
+            local need=math.min(#ranked,math.max(1,math.floor(tonumber(req.maximum) or tonumber(req.remaining) or 1)))
+            if need>0 then
+                local picks={}; for i=1,need do picks[#picks+1]=ranked[i].id end
+                send("ResolveCardRequirement",{requirementId=req.requirementId,sourceActionId=req.clientActionId,cardInstanceId=req.cardInstanceId,discardInstanceIds=picks})
+                note("Resolve "..tostring(req.action or "discard").." for "..tostring(req.card.name or "card").." → "..need.." card(s): "..table.concat(picks,",")); return
+            end
+        end
+        -- Zero-cost draw skills come first: play the free draw, resolve its
+        -- prompts, then evaluate the newly drawn hand normally.
+        for _,fc in ipairs(b.hand or {}) do
+            if fc.canPlay~=false and (not fc.requiresAllyTarget) and (tonumber(fc.cost) or 0)<=0 and string.find(string.lower(tostring(fc.desc or "")),"draw",1,true) then
+                playCard(b,fc); return
+            end
+        end
+        -- Use beneficial consumables proactively (draw, buffs, damage, shield,
+        -- healing when hurt), instead of only at lethal HP.
+        local item,itemTarget=chooseConsumable(st,b)
+        if item then send("UseConsumable",{inventoryIndex=item.inventoryIndex,targetIndex=itemTarget}); note("Use item "..tostring(item.name).." — "..tostring(item.desc).." (target "..tostring(itemTarget)..")"); return end
+        local c=chooseCard(b)
+        if c then playCard(b,c)
+        else endTurn(b) end
+    elseif st.mode=="treasure" then
+        send("OpenTreasure",{}); note("Open treasure chest")
+    elseif st.mode=="reward" then
+        rewardStep(st)
+    elseif st.mode=="shop" and type(st.shop)=="table" then
+        local shop=st.shop; local gold=tonumber(st.gold) or 0; local best,bv=nil,-1e9
+        local bestIndex=nil
+        for i,c in ipairs(shop.cards or {}) do
+            local price=tonumber(c.price) or 99999; local sc=rewardCardScore(c)
+            if price<=gold and sc>=7 then local ratio=sc/math.max(1,price); if ratio>bv then bv=ratio; best=c; bestIndex=i end end
+        end
+        if best then send("ShopBuy",{kind="cards",index=bestIndex}); note(string.format("Buy %s for $%s (value %.1f, ratio %.3f, list index %d)",tostring(best.name),tostring(best.price),rewardCardScore(best),bv,bestIndex))
+        else send("LeaveShop",{}); note("Leave shop ($"..gold.." remaining)") end
+    elseif st.mode=="rest" and type(st.restSite)=="table" then
+        local rs=st.restSite; local used=rs.usedActions or {}; local anyUsed=false; for _ in pairs(used) do anyUsed=true end
+        -- Egg/companion quest cards are hatched at rests. This takes priority
+        -- over optional healing/upgrades so the mystery reward is not wasted.
+        if not anyUsed and rs.hatchEggName and tostring(rs.hatchEggName)~="" and used.hatch~=true then send("RestAction",{action="hatch"}); note("Rest: hatch "..tostring(rs.hatchEggName).." → "..tostring(rs.hatchCardName or "reward"))
+        elseif anyUsed and rs.multiAction~=true then send("RestAction",{action="leave"}); note("Leave rest site")
+        elseif not anyUsed and (tonumber(st.hp) or 0)<(tonumber(st.maxHp) or 0) then send("RestAction",{action="heal"}); note("Rest: heal")
+        elseif not anyUsed then
+            local bi,bs=nil,-1e9
+            for _,card in ipairs(st.deck or {}) do if not card.upgraded and card.upgradeable~=false and card.index then local sc=rewardCardScore(card); if sc>bs then bi,bs=tonumber(card.index),sc end end end
+            if bi then send("RestAction",{action="upgrade",deckIndex=bi}); note("Rest: upgrade "..tostring(bi)) else send("RestAction",{action="leave"}); note("Leave rest site") end
+        else send("RestAction",{action="leave"}); note("Leave rest site") end
+    elseif st.mode=="event" and type(st.event)=="table" then
+        local ev=st.event
+        local node=ev.nodes and ev.nodes[ev.nodeId or "start"]; local choices=node and node.choices or ev.choices or {}
+        if ev.resultText~=nil and tostring(ev.resultText)~="" then send("LeaveEvent",{}); note("Event resolved ("..tostring(ev.chosen or ev.title)..") → proceed")
+        elseif #choices==0 then
+            if ev.chosen~=nil then send("LeaveEvent",{}); note("Event resolved ("..tostring(ev.chosen or ev.title)..") → proceed")
+            else S.last="Event has no selectable choices." end
+        else
+            local bestI,bestV=1,-1e9
+            for i,c in ipairs(choices) do
+                local txt=string.lower(tostring(c.label or "").." "..tostring(c.desc or "").." "..tostring(c.text or "")); local sc=0
+                -- Value collectible/quest eggs and seeds over consuming them.
+                -- Drakegg: "Take the Egg" must win instead of "Eat the Egg".
+                local label=string.lower(tostring(c.label or ""))
+                if label:find("eat") or label:find("consume") or label:find("drink") then sc=sc-30 end
+                if txt:find("hatch") then sc=sc+150 end
+                if txt:find("take the egg") or label:find("take") or label:find("keep") or label:find("plant") or label:find("grow") then sc=sc+60 end
+                if txt:find("quest") and (txt:find("deck") or txt:find("add")) then sc=sc+40 end
+                if c.effect=="enchant_card" then sc=sc+25 end
+                if txt:find("max hp") then sc=sc+10+((tonumber(c.val) or 0)) end
+                if txt:find("heal") then sc=sc+7 end
+                if txt:find("gain") and (txt:find("gold") or txt:find("relic") or txt:find("card")) then sc=sc+5 end
+                if txt:find("lose") or txt:find("damage") or txt:find("curse") or txt:find("fight") or txt:find("enemy") then sc=sc-4 end
+                if c.effect=="max_hp" then sc=sc+12 end
+                if sc>bestV then bestV=sc; bestI=i end
+            end
+            send("EventOption",{index=bestI}); note("Event "..tostring(ev.id)..": choose #"..bestI.." "..tostring(choices[bestI] and choices[bestI].label or ""))
+        end
+    elseif st.mode=="setup" then
+        local ss=st.saveSummary or {}
+        if not C.autoLobby then S.last="Setup screen — auto lobby disabled."
+        elseif st.mainMenu==true then
+            -- Title screen: PLAY is the right-side button. Clicking it is
+            -- required for both an existing saved run and entering the hub.
+            local play=findVisibleTextLabel("play"); local ok=false
+            if play then ok=clickControl(play); S.lastUiAt=os.clock() else ok=clickNormalized(0.9564,0.5675) end
+            note("Lobby: click PLAY ("..tostring(ok)..") — save "..tostring(ss.available)..", floor "..tostring(ss.floor or 0))
+        else
+            local solo=findVisibleTextLabel("solo") or findVisibleTextButton("solo")
+            local affinity=findVisibleTextLabel("affinity") or findVisibleTextLabel("weapon")
+            if solo then local ok=clickControl(solo); S.lastUiAt=os.clock(); note("Lobby hub: click Solo ("..tostring(ok)..")")
+            elseif affinity then
+                local ok=clickNormalized(0.969,0.776); note("Lobby setup: click Start/checkmark ("..tostring(ok)..")")
+                if ok then pressIntroContinueSoon() end
+            elseif ss.available==true and ss.completed~=true then
+                send("ContinueRun",{saveMode=(ss.mode=="multiplayer" and "multiplayer" or "solo")}); note("Setup: ContinueRun saved campaign (floor "..tostring(ss.floor)..", "..tostring(ss.actName)..")")
+            else S.last="Lobby: waiting for a recognized menu." end
+        end
+    elseif st.mode=="game_over" or st.mode=="gameover" or st.mode=="ended" then
+        local rz=st.resurrection
+        local rzCost=type(rz)=="table" and tonumber(rz.robux) or nil
+        local rzPaid=type(rz)=="table" and (rz.purchasing==true or (rzCost~=nil and rzCost>0) or string.find(string.lower(tostring(rz.label or "")),"robux",1,true)~=nil)
+        if type(rz)=="table" and rz.pending==true and rz.canAccept==true and not rzPaid and rz.runId and rz.offerId then
+            send("ResurrectionChoice",{runId=rz.runId,offerId=rz.offerId,choice="accept"}); note("Game over: accept free/owned resurrection "..tostring(rz.label or ""))
+        elseif type(rz)=="table" and rz.pending==true and rzPaid then
+            send("ResurrectionChoice",{runId=rz.runId,offerId=rz.offerId,choice="decline"}); note("Game over: refuse paid resurrection ("..tostring(rz.label)..")")
+        else send("RetryRun",{}); note("Run ended at floor "..tostring(st.floor).." — RetryRun") end
+    else S.last="Mode '"..tostring(st.mode).."' needs handler." end
+end
+
+local okW,WindUI=pcall(function() local fn=assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))); return fn() end)
+if okW and type(WindUI)=="table" then
+    local W=WindUI:CreateWindow({Title="RENPŌ Autopilot",Folder="RenpoAuto",Icon="solar:sword-bold",IconSize=22,Size=UDim2.fromOffset(570,650),Resizable=true,SideBarWidth=150,HideSearchBar=true,Topbar={Height=44,ButtonsType="Mac"}})
+    S.window=W; local tab=W:Tab({Title="Autopilot",Icon="solar:play-circle-bold",Border=true})
+    tab:Section({Title="Full-run automation",Opened=true})
+    tab:Toggle({Title="Enable RENPŌ Autopilot",Desc="Automatically chooses map rooms, plays legitimate playable cards, targets enemies and ends turn. Stops on reward/shop/rest/event screens until their handlers are verified.",Value=C.enabled,Callback=function(v) C.enabled=v and true or false; save(); note(C.enabled and "Autopilot enabled" or "Autopilot paused") end})
+    tab:Toggle({Title="Auto lobby: start/retry runs and reveal unlocks",Desc="After death declines paid revives, retries, clicks Solo + Start in lobby, continues intro, and reveals pending card unlocks. Never buys Robux offers.",Value=C.autoLobby,Callback=function(v) C.autoLobby=v and true or false; save(); note(C.autoLobby and "Auto lobby enabled" or "Auto lobby disabled") end})
+    S.pStatus=tab:Paragraph({Title="Live run state",Desc="Loading…"})
+    S.pAction=tab:Paragraph({Title="Last action / log",Desc="—"})
+    tab:Paragraph({Title="Verification",Desc="All commands use ActionPayloadControls.Stamp and the normal Action RemoteEvent with a unique clientActionId. PlayCard, EndTurn and ChooseRoom were first verified individually against the live run before enabling this loop."})
+end
+local thread=task.spawn(function() while S.running do task.wait(0.22); if S.running and C.enabled then local ok,err=pcall(step); if not ok then S.errors=S.errors+1; note("ERROR: "..tostring(err)) end end end end)
+local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pStatus then pcall(function()
+    S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nTurn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
+    S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n")) end) end end end)
+function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); if S.window then pcall(function() S.window:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
+getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.1.0",_debug={send=send,chooseCard=chooseCard,roomType=roomType,chooseRoomIndex=chooseRoomIndex}}
