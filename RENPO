@@ -5,7 +5,7 @@ if getgenv().RenpoAuto and type(getgenv().RenpoAuto.stop)=="function" then pcall
 local Players=game:GetService("Players"); local RS=game:GetService("ReplicatedStorage")
 local LP=Players.LocalPlayer; local R=RS.PraxDeckbuilder.Remotes
 local PS=LP.PlayerScripts; local APC=require(PS.ActionPayloadControls)
-local OPTIONS="RenpoAuto_options.json"; local C={enabled=true,fastCombat=true}
+local OPTIONS="RenpoAuto_options.json"; local C={enabled=true,fastCombat=true,payDirtCredit=true}
 local TRAIL_FILE="RenpoAuto_trail.log"
 pcall(function() local d=game:GetService("HttpService"):JSONDecode(readfile(OPTIONS)); if type(d)=="table" then for k in pairs(C) do if type(d[k])==type(C[k]) then C[k]=d[k] end end end end)
 local S={running=true,last="Starting…",actions=0,plays=0,endTurns=0,rooms=0,rewards=0,errors=0,seq=0,mode="?",floor=0,hp=0,maxHp=0,gold=0,turn=0,energy=0,hand=0,incoming=0,lastActAt=0,history={}}
@@ -297,6 +297,289 @@ local function chooseRoomIndex(st)
     end
     return best,table.concat(details,", ")
 end
+
+-- ==== Pay Dirt event: value-aware automatic digging ====
+-- The client only reveals buried rectangles once a cell of them is cleared.
+-- Shovel clears the surrounding 3x3; Trowel clears one cell. Every use costs
+-- one dig. These values avoid curses and prioritize completing valuable known
+-- items, while prior weights choose where to search before anything is known.
+local PAYDIRT_VALUE={150,15,15,45,20,35,60,-60,10,10,10,10,10,30,30}
+-- Offline Monte Carlo priors for Pay Dirt hidden rectangles. Each row is 121 cells; values are expected reward weight if that cell is cleared.
+local PAYDIRT_PRIOR = {
+    {
+        0.00, 0.00, 0.00, 0.22, 0.50, 0.50, 0.50, 0.28, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.26, 0.71, 1.19, 1.43, 1.16, 0.71, 0.23, 0.00, 0.00,
+        0.00, 0.20, 0.68, 1.34, 2.07, 2.35, 2.13, 1.47, 0.74, 0.26, 0.00,
+        0.23, 0.68, 1.40, 2.30, 3.01, 3.25, 3.00, 2.35, 1.41, 0.72, 0.24,
+        0.48, 1.18, 2.19, 3.11, 3.52, 3.77, 3.49, 3.09, 2.20, 1.25, 0.52,
+        0.48, 1.40, 2.39, 3.26, 3.71, 3.72, 3.68, 3.33, 2.40, 1.47, 0.52,
+        0.48, 1.20, 2.20, 3.09, 3.53, 3.71, 3.40, 3.04, 2.12, 1.20, 0.52,
+        0.25, 0.72, 1.48, 2.36, 3.03, 3.26, 2.97, 2.37, 1.45, 0.75, 0.28,
+        0.00, 0.22, 0.69, 1.33, 2.02, 2.23, 1.99, 1.35, 0.66, 0.22, 0.00,
+        0.00, 0.00, 0.22, 0.67, 1.13, 1.35, 1.13, 0.68, 0.22, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.23, 0.44, 0.44, 0.44, 0.22, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.07, 0.07, 0.08, 0.09, 0.08, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.09, 0.12, 0.13, 0.13, 0.16, 0.16, 0.08, 0.00, 0.00,
+        0.00, 0.09, 0.17, 0.18, 0.18, 0.17, 0.20, 0.23, 0.15, 0.08, 0.00,
+        0.08, 0.16, 0.23, 0.17, 0.15, 0.13, 0.16, 0.19, 0.23, 0.18, 0.11,
+        0.18, 0.24, 0.18, 0.15, 0.12, 0.11, 0.13, 0.17, 0.20, 0.28, 0.19,
+        0.28, 0.25, 0.17, 0.15, 0.11, 0.11, 0.13, 0.15, 0.21, 0.26, 0.28,
+        0.21, 0.26, 0.19, 0.17, 0.14, 0.12, 0.14, 0.16, 0.19, 0.25, 0.17,
+        0.11, 0.19, 0.21, 0.19, 0.17, 0.14, 0.15, 0.18, 0.24, 0.15, 0.09,
+        0.00, 0.09, 0.14, 0.23, 0.22, 0.16, 0.17, 0.21, 0.16, 0.09, 0.00,
+        0.00, 0.00, 0.06, 0.15, 0.15, 0.12, 0.12, 0.15, 0.10, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.09, 0.08, 0.06, 0.07, 0.08, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.09, 0.06, 0.10, 0.07, 0.10, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.08, 0.18, 0.12, 0.15, 0.16, 0.17, 0.08, 0.00, 0.00,
+        0.00, 0.09, 0.16, 0.24, 0.18, 0.20, 0.21, 0.23, 0.15, 0.06, 0.00,
+        0.08, 0.18, 0.22, 0.19, 0.17, 0.14, 0.17, 0.17, 0.20, 0.13, 0.08,
+        0.16, 0.25, 0.19, 0.15, 0.15, 0.12, 0.13, 0.15, 0.18, 0.22, 0.18,
+        0.25, 0.25, 0.17, 0.14, 0.14, 0.11, 0.12, 0.15, 0.19, 0.23, 0.26,
+        0.17, 0.25, 0.16, 0.16, 0.15, 0.12, 0.15, 0.15, 0.20, 0.24, 0.17,
+        0.09, 0.18, 0.17, 0.20, 0.17, 0.15, 0.18, 0.19, 0.23, 0.15, 0.08,
+        0.00, 0.09, 0.11, 0.25, 0.19, 0.21, 0.22, 0.21, 0.16, 0.08, 0.00,
+        0.00, 0.00, 0.06, 0.18, 0.13, 0.16, 0.16, 0.16, 0.09, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.09, 0.07, 0.10, 0.08, 0.08, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.17, 0.39, 0.42, 0.41, 0.20, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.21, 0.53, 0.68, 0.72, 0.71, 0.55, 0.20, 0.00, 0.00,
+        0.00, 0.23, 0.60, 0.67, 0.56, 0.55, 0.57, 0.62, 0.51, 0.17, 0.00,
+        0.21, 0.60, 0.66, 0.53, 0.45, 0.44, 0.48, 0.51, 0.63, 0.53, 0.18,
+        0.38, 0.68, 0.50, 0.42, 0.37, 0.35, 0.38, 0.41, 0.54, 0.65, 0.33,
+        0.32, 0.62, 0.48, 0.41, 0.37, 0.30, 0.36, 0.41, 0.46, 0.57, 0.31,
+        0.35, 0.66, 0.51, 0.44, 0.40, 0.31, 0.35, 0.49, 0.57, 0.65, 0.36,
+        0.19, 0.55, 0.63, 0.52, 0.45, 0.43, 0.47, 0.58, 0.69, 0.55, 0.20,
+        0.00, 0.20, 0.55, 0.62, 0.53, 0.60, 0.69, 0.71, 0.54, 0.18, 0.00,
+        0.00, 0.00, 0.19, 0.54, 0.73, 0.77, 0.79, 0.59, 0.19, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.21, 0.45, 0.44, 0.41, 0.21, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.13, 0.21, 0.18, 0.16, 0.08, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.10, 0.30, 0.36, 0.31, 0.30, 0.24, 0.09, 0.00, 0.00,
+        0.00, 0.09, 0.23, 0.26, 0.25, 0.26, 0.26, 0.28, 0.24, 0.08, 0.00,
+        0.09, 0.23, 0.25, 0.20, 0.20, 0.22, 0.22, 0.22, 0.27, 0.27, 0.11,
+        0.18, 0.31, 0.25, 0.21, 0.18, 0.16, 0.18, 0.21, 0.24, 0.32, 0.19,
+        0.17, 0.31, 0.26, 0.21, 0.16, 0.15, 0.16, 0.20, 0.22, 0.26, 0.15,
+        0.16, 0.28, 0.24, 0.21, 0.17, 0.15, 0.15, 0.19, 0.24, 0.30, 0.17,
+        0.08, 0.22, 0.25, 0.23, 0.20, 0.18, 0.18, 0.20, 0.24, 0.24, 0.10,
+        0.00, 0.08, 0.22, 0.30, 0.27, 0.23, 0.22, 0.25, 0.21, 0.07, 0.00,
+        0.00, 0.00, 0.09, 0.27, 0.34, 0.31, 0.31, 0.26, 0.10, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.10, 0.19, 0.18, 0.19, 0.10, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.15, 0.31, 0.33, 0.36, 0.20, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.14, 0.44, 0.55, 0.53, 0.62, 0.53, 0.19, 0.00, 0.00,
+        0.00, 0.18, 0.42, 0.48, 0.41, 0.38, 0.48, 0.57, 0.45, 0.14, 0.00,
+        0.16, 0.46, 0.48, 0.34, 0.32, 0.34, 0.39, 0.41, 0.46, 0.41, 0.16,
+        0.30, 0.52, 0.37, 0.32, 0.30, 0.29, 0.31, 0.33, 0.38, 0.54, 0.33,
+        0.28, 0.48, 0.36, 0.31, 0.30, 0.25, 0.25, 0.30, 0.35, 0.49, 0.30,
+        0.32, 0.56, 0.42, 0.32, 0.29, 0.26, 0.24, 0.30, 0.38, 0.49, 0.29,
+        0.17, 0.48, 0.51, 0.37, 0.34, 0.32, 0.31, 0.37, 0.44, 0.40, 0.16,
+        0.00, 0.18, 0.45, 0.49, 0.46, 0.44, 0.44, 0.49, 0.39, 0.13, 0.00,
+        0.00, 0.00, 0.16, 0.47, 0.63, 0.59, 0.57, 0.44, 0.15, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.17, 0.36, 0.34, 0.31, 0.16, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.29, 0.61, 0.61, 0.61, 0.32, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.30, 0.80, 1.03, 1.00, 1.00, 0.78, 0.24, 0.00, 0.00,
+        0.00, 0.30, 0.83, 0.94, 0.75, 0.71, 0.73, 0.73, 0.61, 0.25, 0.00,
+        0.33, 0.84, 0.90, 0.71, 0.58, 0.56, 0.55, 0.51, 0.69, 0.71, 0.28,
+        0.61, 0.98, 0.68, 0.55, 0.45, 0.46, 0.46, 0.50, 0.63, 0.86, 0.51,
+        0.54, 0.85, 0.61, 0.55, 0.46, 0.43, 0.46, 0.58, 0.69, 0.79, 0.45,
+        0.56, 0.95, 0.69, 0.55, 0.52, 0.49, 0.50, 0.64, 0.75, 0.93, 0.54,
+        0.31, 0.79, 0.80, 0.55, 0.51, 0.53, 0.52, 0.61, 0.87, 0.84, 0.31,
+        0.00, 0.25, 0.69, 0.78, 0.61, 0.57, 0.57, 0.74, 0.77, 0.30, 0.00,
+        0.00, 0.00, 0.28, 0.85, 1.04, 0.94, 0.96, 0.77, 0.28, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.35, 0.67, 0.63, 0.63, 0.32, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.17, 0.14, 0.17, 0.16, 0.17, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.15, 0.11, 0.11, 0.09, 0.06, 0.09, 0.17, 0.00, 0.00,
+        0.00, 0.15, 0.13, 0.07, 0.10, 0.05, 0.07, 0.07, 0.11, 0.16, 0.00,
+        0.19, 0.11, 0.08, 0.08, 0.09, 0.06, 0.09, 0.08, 0.07, 0.11, 0.17,
+        0.13, 0.06, 0.10, 0.08, 0.06, 0.07, 0.07, 0.09, 0.08, 0.11, 0.12,
+        0.16, 0.06, 0.10, 0.08, 0.09, 0.07, 0.06, 0.06, 0.09, 0.10, 0.12,
+        0.14, 0.09, 0.09, 0.09, 0.06, 0.07, 0.08, 0.05, 0.06, 0.11, 0.14,
+        0.17, 0.09, 0.12, 0.06, 0.08, 0.08, 0.08, 0.05, 0.09, 0.12, 0.15,
+        0.00, 0.13, 0.11, 0.09, 0.09, 0.07, 0.08, 0.09, 0.10, 0.15, 0.00,
+        0.00, 0.00, 0.15, 0.09, 0.11, 0.07, 0.09, 0.09, 0.16, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.20, 0.11, 0.15, 0.14, 0.18, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.13, 0.13, 0.14, 0.12, 0.19, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.15, 0.11, 0.07, 0.10, 0.08, 0.13, 0.16, 0.00, 0.00,
+        0.00, 0.16, 0.11, 0.09, 0.09, 0.08, 0.07, 0.08, 0.10, 0.16, 0.00,
+        0.13, 0.13, 0.08, 0.10, 0.07, 0.07, 0.08, 0.07, 0.11, 0.12, 0.17,
+        0.11, 0.10, 0.06, 0.07, 0.08, 0.07, 0.05, 0.08, 0.07, 0.10, 0.12,
+        0.11, 0.09, 0.08, 0.08, 0.07, 0.07, 0.05, 0.05, 0.11, 0.10, 0.14,
+        0.11, 0.09, 0.08, 0.07, 0.10, 0.07, 0.09, 0.09, 0.10, 0.10, 0.12,
+        0.16, 0.11, 0.10, 0.12, 0.08, 0.09, 0.08, 0.08, 0.07, 0.13, 0.19,
+        0.00, 0.16, 0.10, 0.11, 0.08, 0.07, 0.06, 0.07, 0.12, 0.14, 0.00,
+        0.00, 0.00, 0.16, 0.11, 0.08, 0.09, 0.08, 0.11, 0.15, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.17, 0.14, 0.12, 0.14, 0.17, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.15, 0.12, 0.12, 0.12, 0.14, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.16, 0.12, 0.09, 0.11, 0.09, 0.11, 0.17, 0.00, 0.00,
+        0.00, 0.12, 0.11, 0.09, 0.07, 0.09, 0.07, 0.09, 0.12, 0.16, 0.00,
+        0.12, 0.09, 0.09, 0.11, 0.09, 0.10, 0.06, 0.10, 0.10, 0.11, 0.14,
+        0.14, 0.10, 0.09, 0.09, 0.07, 0.07, 0.10, 0.06, 0.07, 0.09, 0.15,
+        0.12, 0.09, 0.11, 0.08, 0.06, 0.07, 0.07, 0.06, 0.10, 0.08, 0.09,
+        0.14, 0.08, 0.07, 0.08, 0.07, 0.09, 0.05, 0.06, 0.08, 0.10, 0.14,
+        0.16, 0.09, 0.10, 0.11, 0.06, 0.06, 0.09, 0.08, 0.07, 0.10, 0.15,
+        0.00, 0.18, 0.13, 0.08, 0.10, 0.10, 0.06, 0.11, 0.13, 0.18, 0.00,
+        0.00, 0.00, 0.17, 0.12, 0.09, 0.07, 0.11, 0.10, 0.18, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.16, 0.10, 0.13, 0.15, 0.13, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.16, 0.11, 0.14, 0.12, 0.17, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.17, 0.10, 0.11, 0.06, 0.07, 0.12, 0.14, 0.00, 0.00,
+        0.00, 0.20, 0.10, 0.09, 0.07, 0.09, 0.08, 0.10, 0.08, 0.15, 0.00,
+        0.16, 0.07, 0.09, 0.08, 0.10, 0.08, 0.06, 0.13, 0.10, 0.12, 0.15,
+        0.13, 0.11, 0.10, 0.09, 0.08, 0.09, 0.10, 0.08, 0.09, 0.09, 0.12,
+        0.11, 0.09, 0.07, 0.06, 0.08, 0.07, 0.11, 0.09, 0.10, 0.06, 0.16,
+        0.12, 0.10, 0.07, 0.09, 0.08, 0.08, 0.08, 0.08, 0.09, 0.07, 0.11,
+        0.19, 0.13, 0.08, 0.07, 0.07, 0.08, 0.07, 0.08, 0.06, 0.10, 0.13,
+        0.00, 0.17, 0.10, 0.08, 0.09, 0.07, 0.09, 0.10, 0.10, 0.19, 0.00,
+        0.00, 0.00, 0.14, 0.10, 0.08, 0.09, 0.09, 0.11, 0.18, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.10, 0.13, 0.14, 0.13, 0.18, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.16, 0.13, 0.14, 0.12, 0.13, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.16, 0.12, 0.07, 0.09, 0.10, 0.11, 0.13, 0.00, 0.00,
+        0.00, 0.17, 0.10, 0.08, 0.07, 0.08, 0.10, 0.08, 0.09, 0.13, 0.00,
+        0.14, 0.12, 0.07, 0.08, 0.08, 0.07, 0.10, 0.07, 0.10, 0.11, 0.18,
+        0.14, 0.09, 0.11, 0.07, 0.09, 0.06, 0.10, 0.10, 0.06, 0.07, 0.11,
+        0.12, 0.10, 0.09, 0.06, 0.07, 0.06, 0.11, 0.09, 0.08, 0.09, 0.12,
+        0.16, 0.09, 0.10, 0.07, 0.07, 0.08, 0.05, 0.08, 0.10, 0.08, 0.12,
+        0.15, 0.08, 0.08, 0.11, 0.08, 0.08, 0.09, 0.11, 0.09, 0.09, 0.16,
+        0.00, 0.14, 0.10, 0.09, 0.11, 0.10, 0.07, 0.07, 0.14, 0.14, 0.00,
+        0.00, 0.00, 0.16, 0.10, 0.08, 0.11, 0.12, 0.12, 0.16, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.16, 0.11, 0.13, 0.13, 0.18, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.30, 0.55, 0.57, 0.60, 0.29, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.28, 0.47, 0.35, 0.32, 0.38, 0.50, 0.28, 0.00, 0.00,
+        0.00, 0.25, 0.39, 0.28, 0.26, 0.23, 0.26, 0.30, 0.46, 0.30, 0.00,
+        0.22, 0.37, 0.31, 0.28, 0.23, 0.24, 0.26, 0.28, 0.37, 0.51, 0.30,
+        0.20, 0.31, 0.26, 0.23, 0.22, 0.25, 0.24, 0.23, 0.26, 0.35, 0.20,
+        0.22, 0.36, 0.26, 0.22, 0.23, 0.27, 0.25, 0.25, 0.25, 0.28, 0.18,
+        0.19, 0.28, 0.20, 0.21, 0.24, 0.28, 0.26, 0.25, 0.25, 0.34, 0.23,
+        0.23, 0.36, 0.27, 0.31, 0.30, 0.26, 0.24, 0.30, 0.34, 0.39, 0.23,
+        0.00, 0.25, 0.43, 0.31, 0.25, 0.26, 0.25, 0.30, 0.48, 0.29, 0.00,
+        0.00, 0.00, 0.25, 0.40, 0.29, 0.30, 0.34, 0.40, 0.22, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.32, 0.66, 0.63, 0.61, 0.32, 0.00, 0.00, 0.00,
+    },
+    {
+        0.00, 0.00, 0.00, 0.30, 0.64, 0.57, 0.53, 0.29, 0.00, 0.00, 0.00,
+        0.00, 0.00, 0.29, 0.46, 0.33, 0.27, 0.29, 0.45, 0.27, 0.00, 0.00,
+        0.00, 0.28, 0.40, 0.28, 0.28, 0.25, 0.24, 0.28, 0.42, 0.25, 0.00,
+        0.25, 0.41, 0.27, 0.23, 0.25, 0.23, 0.25, 0.31, 0.36, 0.48, 0.30,
+        0.20, 0.29, 0.28, 0.35, 0.27, 0.21, 0.24, 0.26, 0.25, 0.31, 0.17,
+        0.19, 0.31, 0.23, 0.23, 0.24, 0.28, 0.27, 0.22, 0.28, 0.34, 0.17,
+        0.18, 0.34, 0.25, 0.22, 0.27, 0.27, 0.23, 0.25, 0.30, 0.34, 0.19,
+        0.25, 0.43, 0.32, 0.29, 0.30, 0.28, 0.25, 0.26, 0.32, 0.43, 0.26,
+        0.00, 0.28, 0.44, 0.28, 0.24, 0.23, 0.26, 0.31, 0.45, 0.27, 0.00,
+        0.00, 0.00, 0.23, 0.36, 0.27, 0.24, 0.30, 0.46, 0.27, 0.00, 0.00,
+        0.00, 0.00, 0.00, 0.33, 0.63, 0.61, 0.64, 0.34, 0.00, 0.00, 0.00,
+    },
+}
+local function payDirtValue(id,it)
+    local v=PAYDIRT_VALUE[id]; if v~=nil then return v end
+    local kind=tostring(it.kind or ""); local rarity=tostring(it.rarity or "")
+    if kind=="curse" then return -60 elseif kind=="relic" then return 150
+    elseif kind=="gold" then return ((tonumber(it.w) or 1)*(tonumber(it.h) or 1)>1) and 30 or 10
+    elseif kind=="potion" then return rarity=="rare" and 45 or 15
+    elseif kind=="card" then return rarity=="rare" and 60 or (rarity=="uncommon" and 35 or 20) end
+    return 0
+end
+local function payDirtChoose(st,ev,dig)
+    local n=tonumber(dig.size) or 11; local total=n*n
+    local clear=tostring(dig.clear or ""); local digs=tonumber(dig.digsLeft) or 0; local digsTotal=tonumber(dig.digsTotal) or digs
+    -- With only three digs there is no spare budget to chase partial items:
+    -- pure completion value scored best in simulation. Six digs leave room to
+    -- value progress toward revealed rectangles, so use a mixed objective.
+    local k=digsTotal>=6 and 0.6 or 0.0
+    local allowed={}; for _,tool in ipairs(type(dig.tools)=="table" and dig.tools or {"shovel","trowel"}) do allowed[tool]=true end
+    local items=type(dig.items)=="table" and dig.items or {}
+    local revealed={}; for _,it in ipairs(items) do local id=type(it)=="table" and tonumber(it.id); if id then revealed[id]=it end end
+    local function isClear(c) return c>=0 and c<total and string.sub(clear,c+1,c+1)=="1" end
+    local weights={}; for c=1,total do weights[c]=0 end
+    -- Unrevealed rectangles keep their unconditional placement priors.
+    for id=1,#PAYDIRT_PRIOR do if not revealed[id] then local row=PAYDIRT_PRIOR[id]; for c=1,total do weights[c]=weights[c]+(row[c] or 0) end end end
+    local curseDone=false
+    for _,it in pairs(revealed) do
+        local id=tonumber(it.id) or 0; local val=payDirtValue(id,it); local kind=tostring(it.kind or "")
+        local w=tonumber(it.w) or 0; local h=tonumber(it.h) or 0; local x=tonumber(it.x) or 0; local y=tonumber(it.y) or 0
+        if kind=="curse" and it.found==true then curseDone=true end
+        if val>0 and it.found~=true and w>0 and h>0 then
+            local weight=val/(w*h)*k
+            for dy=0,h-1 do for dx=0,w-1 do local c=(y+dy)*n+x+dx; if not isClear(c) then weights[c+1]=weights[c+1]+weight end end end
+        end
+    end
+    local bestTool,bestCenter,bestScore=nil,nil,-1e99
+    -- With three digs, a fresh board is best opened in the dense middle.
+    -- The value model's prior alone underperforms here because most edges are
+    -- partial hits that cannot be finished before the budget runs out.
+    if digsTotal<=3 and digs==digsTotal and #items==0 and allowed["shovel"] then
+        bestTool="shovel"; bestCenter=5*n+6; bestScore=0
+    else
+        for _,tool in ipairs({"shovel","trowel"}) do
+            if allowed[tool] then
+                for center=0,total-1 do
+                    if not isClear(center) then
+                        local new={}; local newSet={}
+                        if tool=="trowel" then new[1]=center; newSet[center]=true
+                        else
+                            local cx=center%n; local cy=math.floor(center/n)
+                            for yy=math.max(0,cy-1),math.min(n-1,cy+1) do for xx=math.max(0,cx-1),math.min(n-1,cx+1) do local c=yy*n+xx; if not isClear(c) then new[#new+1]=c; newSet[c]=true end end end
+                        end
+                        if #new>0 then
+                            local sc=0; for _,c in ipairs(new) do sc=sc+weights[c+1] end
+                            for id,it in pairs(revealed) do
+                                local val=payDirtValue(id,it); local w=tonumber(it.w) or 0; local h=tonumber(it.h) or 0; local x=tonumber(it.x) or 0; local y=tonumber(it.y) or 0
+                                if it.found~=true and w>0 and h>0 then
+                                    local wasFound=true; local nowFound=true
+                                    for dy=0,h-1 do for dx=0,w-1 do local c=(y+dy)*n+x+dx; if not isClear(c) then wasFound=false; if not newSet[c] then nowFound=false end end end end
+                                    if not wasFound and nowFound then
+                                        if val<0 then if not curseDone then sc=sc+val end
+                                        else sc=sc+val-val*k end
+                                    end
+                                end
+                            end
+                            if sc>bestScore then bestScore=sc; bestTool=tool; bestCenter=center end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if not bestTool then return nil end
+    local actionIndex=(bestTool=="shovel" and 2000 or 1000)+bestCenter
+    return actionIndex,bestTool,bestCenter,bestScore
+end
+local function payDirtDescription(tool,center,score,n)
+    return string.format("%s at (%d,%d) · score %.2f",tool,center%n,math.floor(center/n),score)
+end
+
 local function step()
     if not C.enabled then S.last="Paused by toggle."; return end
     local st=R.GetState:InvokeServer(); if type(st)~="table" then return end
@@ -433,6 +716,36 @@ local function step()
         else send("RestAction",{action="leave"}); note("Leave rest site") end
     elseif st.mode=="event" and type(st.event)=="table" then
         local ev=st.event
+        if tostring(ev.id)=="pay_dirt" and type(ev.dig)=="table" then
+            local dig=ev.dig; local nodeId=tostring(ev.nodeId or "")
+            if nodeId=="dig" then
+                local digsLeft=tonumber(dig.digsLeft) or 0
+                if digsLeft<=0 or dig.done==true then S.last="Pay Dirt: waiting for the haul screen."; return end
+                if S.digPendingSeq~=nil then
+                    if tonumber(dig.seq)==S.digPendingSeq and os.clock()-S.digPendingAt<5 then
+                        S.last="Pay Dirt: waiting for dig result (seq "..tostring(dig.seq)..")."; return
+                    end
+                    S.digPendingSeq=nil
+                end
+                local actionIndex,tool,center,score=payDirtChoose(st,ev,dig)
+                if not actionIndex then S.last="Pay Dirt: no usable dig move."; return end
+                local n=tonumber(dig.size) or 11
+                S.digPendingSeq=tonumber(dig.seq); S.digPendingAt=os.clock()
+                send("EventOption",{index=actionIndex})
+                note("Pay Dirt: "..payDirtDescription(tool,center,score,n).." · digs "..tostring(digsLeft).."→"..tostring(digsLeft-1).." · revealed "..#(type(dig.items)=="table" and dig.items or {}))
+                return
+            elseif nodeId=="start" and C.payDirtCredit~=false then
+                local node0=ev.nodes and ev.nodes.start; local choices0=node0 and node0.choices or {}
+                for i,c in ipairs(choices0) do
+                    local label=string.lower(tostring(c.label or ""))
+                    if c.effect=="pay_dirt_credit" or label:find("credit") or label:find("debt") then
+                        S.digPendingSeq=nil; send("EventOption",{index=i})
+                        note("Event pay_dirt: choose #"..i.." "..tostring(c.label or "Dig on Credit").." — six digs beat three after paying the Debt card")
+                        return
+                    end
+                end
+            end
+        end
         local node=ev.nodes and ev.nodes[ev.nodeId or "start"]; local choices=node and node.choices or ev.choices or {}
         if ev.resultText~=nil and tostring(ev.resultText)~="" then send("LeaveEvent",{}); note("Event resolved ("..tostring(ev.chosen or ev.title)..") → proceed")
         elseif #choices==0 then
@@ -512,4 +825,4 @@ local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pSt
     S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nTurn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
     S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n")) end) end end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); if S.window then pcall(function() S.window:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.1.0",_debug={send=send,chooseCard=chooseCard,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.2.0",_debug={send=send,chooseCard=chooseCard,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
