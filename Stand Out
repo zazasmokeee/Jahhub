@@ -1,1 +1,765 @@
+-- Place 128828638194450 — utility-only hub. No combat, parry, attack or dodge logic.
+-- Usage in Potassium: loadstring(readfile("Place128Utility.luau"))()
+if getgenv().Place128Utility and type(getgenv().Place128Utility.stop) == "function" then pcall(getgenv().Place128Utility.stop) end
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local UIS = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+local VirtualUser = game:GetService("VirtualUser")
+local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
+local LocalPlayer = Players.LocalPlayer
+local pg = LocalPlayer:WaitForChild("PlayerGui")
+local OPTIONS = "Place128Utility_options.json"
+local DEFAULTS = { AutoArrows = true, AutoWorldDrops = true, DropRadar = true, AutoFreeGarden = false, AntiAFK = true, HideUnderground = false, AutoQuestline = false, AutoKillBosses = false, BossEngageRange = 1200, BossAttackRange = 7, BossAttackCooldown = 0.70, BossSkillInterval = 1.8, BossMinHealth = 35, TravelMode = "Tween", CollectRadius = 350, PlayerDropDelay = 3 }
+local CONFIG = {}
+for k, v in pairs(DEFAULTS) do CONFIG[k] = v end
+pcall(function()
+    local raw = readfile(OPTIONS); if type(raw) ~= "string" then return end
+    local d = HttpService:JSONDecode(raw); if type(d) ~= "table" then return end
+    for k, v in pairs(DEFAULTS) do if type(d[k]) == type(v) then CONFIG[k] = d[k] end end
+    if CONFIG.TravelMode == "Teleport" then CONFIG.TravelMode = "Tween" end
+    -- Underground travel caused client setbacks and prompts could not be accepted
+    -- from below terrain. Keep every path above ground.
+    CONFIG.HideUnderground = false
+    CONFIG.BossTestFightable = nil
+end)
+local function save()
+    pcall(function() writefile(OPTIONS, HttpService:JSONEncode(CONFIG)) end)
+end
+local State = { running = true, requests = 0, confirmed = 0, detected = 0, last = "Ready — watching SpawnedItems / WorldEventDrops / player drops / free garden prompts.", lastFound = {}, recent = {}, radar = {}, gui = nil, hidden = nil, lockedKey = nil, dropSeen = {}, worldEventPresent = false, workerBusy = false, boss = { engaged = false, target = nil, attacks = 0, damage = 0, kills = 0, lastText = "Auto Kill Bosses OFF.", lastHp = nil, lastAttack = 0, noDamage = 0, totalKills = 0 } }
+local conns = {}
+local function notify(text, title)
+    pcall(function() StarterGui:SetCore("SendNotification", { Title = title or "Place 128 Utility", Text = tostring(text), Duration = 4 }) end)
+end
+local function characterParts()
+    local c = LocalPlayer.Character; if not c then return nil end
+    local h = c:FindFirstChildOfClass("Humanoid"); local r = c:FindFirstChild("HumanoidRootPart")
+    if not h or h.Health <= 0 or not r or not r:IsA("BasePart") then return nil end
+    return c, h, r
+end
+local function promptPosition(p)
+    local x = p
+    for _ = 1, 6 do
+        if not x then break end
+        if x:IsA("BasePart") then return x.Position end
+        if x:IsA("Model") then local pp = x.PrimaryPart or x:FindFirstChildWhichIsA("BasePart", true); if pp then return pp.Position end end
+        if x:IsA("Attachment") and x.Parent and x.Parent:IsA("BasePart") then return x.Parent.Position end
+        x = x.Parent
+    end
+    local owner = p.Parent
+    if owner and (owner:IsA("Model") or owner:IsA("BasePart")) then
+        local pp = owner:IsA("BasePart") and owner or owner.PrimaryPart or owner:FindFirstChildWhichIsA("BasePart", true)
+        if pp then return pp.Position end
+    end
+    return nil
+end
+local function itemPosition(item)
+    if item:IsA("BasePart") then return item.Position end
+    if item.PrimaryPart then return item.PrimaryPart.Position end
+    local p = item:FindFirstChildWhichIsA("BasePart", true); if p then return p.Position end
+end
+local ARROW_WORDS = { "arrow", "meteor fragment", "meteor shard", "arrow part", "arrowpart", "arrow fragment", "fallen arrow", "meteor core" }
+local THROWABLE_WORDS = { "throw", "knife", "kunai", "shuriken", "dart", "grenade", "bomb", "molotov", "dynamite", "explosive", "rock", "brick", "ball", "bola", "chakram", "tomahawk", "hatchet", "harpoon", "javelin", "spear", "disc", "frisbee", "razor", "blade", "dagger", "syringe", "crossbow bolt", "projectile" }
+local function isArrowName(name)
+    local s = string.lower(tostring(name or ""))
+    for _, w in ipairs(ARROW_WORDS) do if string.find(s, w, 1, true) then return true end end
+    return false
+end
+local function itemLabel(item, prompt)
+    for _, attrName in ipairs({ "ItemName", "DisplayName", "ToolName", "WeaponName", "Name" }) do
+        local attr = item and item:GetAttribute(attrName)
+        if type(attr) == "string" and attr ~= "" then return attr end
+    end
+    if prompt then
+        local obj = tostring(prompt.ObjectText or "")
+        if obj ~= "" then return obj end
+        local act = tostring(prompt.ActionText or "")
+        local stripped = act:gsub("^%s*[Pp]ick up%s+", "")
+        if stripped ~= "" and string.lower(stripped) ~= "item" then return stripped end
+    end
+    if item and item.Name ~= "DroppedItem" then return tostring(item.Name) end
+    return tostring(item and item.Name or "")
+end
+local function itemLabelFromChildren(item, prompt)
+    local base = itemLabel(item, prompt)
+    if isArrowName(base) then return base end
+    if not item then return base end
+    local ok, descendants = pcall(function() return item:GetDescendants() end)
+    if ok then
+        for _, d in ipairs(descendants) do
+            if d:IsA("StringValue") and isArrowName(tostring(d.Value)) then return tostring(d.Value) end
+            if (d:IsA("TextLabel") or d:IsA("TextButton")) and isArrowName(tostring(d.Text)) then return tostring(d.Text) end
+            if d:IsA("Model") and d ~= item and isArrowName(d.Name) then return d.Name end
+        end
+    end
+    return base
+end
+local function isThrowableItem(item, prompt, label)
+    local s = string.lower(tostring(label or ""))
+    for _, w in ipairs(THROWABLE_WORDS) do if string.find(s, w, 1, true) then return true end end
+    if prompt then
+        local act = string.lower(tostring(prompt.ActionText or "") .. " " .. tostring(prompt.ObjectText or ""))
+        for _, w in ipairs(THROWABLE_WORDS) do if string.find(act, w, 1, true) then return true end end
+    end
+    local ok, attrs = pcall(function() return item:GetAttributes() end)
+    if ok and type(attrs) == "table" then
+        for k, v in pairs(attrs) do
+            local kl = string.lower(tostring(k))
+            if (string.find(kl, "throw", 1, true) or string.find(kl, "projectile", 1, true)) and v and v ~= false and v ~= "" then return true end
+        end
+    end
+    return false
+end
+local function inFolder(item, root)
+    local x = item
+    for _ = 1, 6 do if not x then return false end; if x == root then return true end; x = x.Parent end
+    return false
+end
+local function scanDropFolders()
+    local out = {}
+    local function consider(item, sourceName, forcedPrompt, forcedClick)
+        if not item or not item.Parent or not (item:IsA("Model") or item:IsA("BasePart")) then return end
+        local prompt = forcedPrompt or item:FindFirstChildWhichIsA("ProximityPrompt", true)
+        local click = forcedClick or item:FindFirstChildWhichIsA("ClickDetector", true)
+        if not prompt and not click then return end
+        local label = itemLabelFromChildren(item, prompt)
+        local throwable = isThrowableItem(item, prompt, label)
+        local arrow = isArrowName(label)
+        -- Generic world-event drops are allowed, but player throwables are never eligible.
+        -- Player-dropped arrows live directly under Workspace named DroppedItem; only
+        -- arrows are collected from there, never arbitrary dropped tools/throwables.
+        local world = CONFIG.AutoWorldDrops and sourceName == "WorldEventDrops" and not throwable
+        if not throwable and ((arrow and CONFIG.AutoArrows) or world) then
+            local pos = prompt and promptPosition(prompt) or itemPosition(item)
+            if pos then
+                out[#out + 1] = { key = prompt or click, item = item, prompt = prompt, click = click, pos = pos, kind = arrow and "Arrow" or "World drop", name = label, source = sourceName }
+            end
+        end
+    end
+    local function ownerFor(p, root)
+        local x = p.Parent
+        while x and x ~= root and not x:IsA("Model") do x = x.Parent end
+        if x and x ~= root then return x end
+        x = p.Parent
+        while x and x ~= root and not x:IsA("BasePart") do x = x.Parent end
+        return (x and x ~= root) and x or nil
+    end
+    local seenOwners = {}
+    local function scanInteractableTree(root, sourceName)
+        local owners = {}
+        local ok, list = pcall(function() return root:GetDescendants() end)
+        if not ok then return end
+        for _, d in ipairs(list) do
+            if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+                local owner = ownerFor(d, root)
+                if owner then
+                    local e = owners[owner]
+                    if not e then e = {}; owners[owner] = e end
+                    if d:IsA("ProximityPrompt") then e.prompt = d else e.click = d end
+                end
+            end
+        end
+        for owner, entry in pairs(owners) do
+            if not seenOwners[owner] then seenOwners[owner] = true; consider(owner, sourceName, entry.prompt, entry.click) end
+        end
+    end
+    local gameFolder = workspace:FindFirstChild("Game")
+    if gameFolder then
+        for _, folderName in ipairs({ "SpawnedItems", "WorldEventDrops" }) do
+            local folder = gameFolder:FindFirstChild(folderName)
+            if folder then scanInteractableTree(folder, folderName) end
+        end
+    end
+    -- Player-dropped items (Combat DropItem) are parented directly in Workspace.
+    for _, item in ipairs(workspace:GetChildren()) do
+        if item.Name == "DroppedItem" and (item:IsA("Model") or item:IsA("BasePart")) then scanInteractableTree(item, "PlayerDrop") end
+    end
+    return out
+end
+local GARDEN_WORDS = { "harvest fruit", "uncover supplies", "pick up", "collect" }
+local function scanFreeGarden()
+    local out = {}
+    if not CONFIG.AutoFreeGarden then return out end
+    local gf = workspace:FindFirstChild("Game"); local garden = gf and gf:FindFirstChild("Gardening"); if not garden then return out end
+    for _, subName in ipairs({ "Foraging", "Pots" }) do
+        local sub = garden:FindFirstChild(subName); if not sub then continue end
+        for _, p in ipairs(sub:GetDescendants()) do
+            if p:IsA("ProximityPrompt") and p.Enabled then
+                local action = string.lower(tostring(p.ActionText or "")); local wanted = false
+                for _, w in ipairs(GARDEN_WORDS) do if string.find(action, w, 1, true) then wanted = true; break end end
+                if wanted and not string.find(action, "pack up", 1, true) and not string.find(action, "personal pot", 1, true) then
+                    local pos = promptPosition(p); if pos then out[#out + 1] = { key = p, prompt = p, pos = pos, kind = "Garden", name = tostring(p.ActionText or p.Parent.Name) } end
+                end
+            end
+        end
+    end
+    return out
+end
+local function activatePrompt(p)
+    if not p or not p.Enabled then return false end
+    local fired = false
+    if type(fireproximityprompt) == "function" then
+        local ok = pcall(fireproximityprompt, p, tonumber(p.HoldDuration) or 0)
+        fired = ok
+    end
+    if not fired then
+        local ok = pcall(function() p:InputHoldBegin() end); if not ok then return false end
+        task.wait(math.max(0.05, tonumber(p.HoldDuration) or 0) + 0.04)
+        pcall(function() p:InputHoldEnd() end); fired = true
+    end
+    return fired
+end
+local function clearRadar()
+    for _, r in pairs(State.radar) do pcall(function() r.gui:Destroy() end) end
+    State.radar = {}
+end
+local function updateRadar(candidates, root)
+    local alive = {}
+    for _, c in ipairs(candidates) do alive[c.key] = true end
+    for key, r in pairs(State.radar) do if not alive[key] then pcall(function() r.gui:Destroy() end); State.radar[key] = nil end end
+    if not CONFIG.DropRadar then clearRadar(); return end
+    for _, c in ipairs(candidates) do
+        local attach = nil
+        if c.item and typeof(c.item) == "Instance" then
+            attach = c.item:IsA("BasePart") and c.item or (c.item.PrimaryPart or c.item:FindFirstChildWhichIsA("BasePart", true))
+        elseif c.prompt then
+            local x = c.prompt.Parent
+            for _ = 1, 6 do
+                if not x then break end
+                if x:IsA("BasePart") then attach = x; break end
+                if x:IsA("Model") then attach = x.PrimaryPart or x:FindFirstChildWhichIsA("BasePart", true); if attach then break end end
+                x = x.Parent
+            end
+        end
+        if attach then
+            local r = State.radar[c.key]
+            if not r then
+                local bb = Instance.new("BillboardGui"); bb.Name = "Place128DropRadar"; bb.AlwaysOnTop = true; bb.Size = UDim2.fromOffset(235, 42); bb.StudsOffset = Vector3.new(0, 3, 0); bb.MaxDistance = 2500; bb.Adornee = attach; bb.Parent = attach
+                local lab = Instance.new("TextLabel"); lab.BackgroundTransparency = 1; lab.Size = UDim2.fromScale(1, 1); lab.Font = Enum.Font.GothamBold; lab.TextColor3 = c.kind == "Arrow" and Color3.fromRGB(255, 205, 60) or Color3.fromRGB(80, 230, 255); lab.TextStrokeTransparency = 0; lab.TextScaled = true; lab.Text = ""; lab.Parent = bb
+                r = { gui = bb, label = lab }; State.radar[c.key] = r
+            end
+            local d = root and math.floor((c.pos - root.Position).Magnitude + 0.5) or 0
+            r.label.Text = string.format("%s  •  %d studs\n%s", c.kind, d, tostring(c.name):sub(1, 35))
+        end
+    end
+end
 
+local function buildGui()
+    local okUI, WindUI = pcall(function()
+        local fn = assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua")))
+        if not fn then error("WindUI source failed to compile") end
+        return fn()
+    end)
+    if not okUI or type(WindUI) ~= "table" then State.guiError = tostring(WindUI); return false end
+    State.windUI = WindUI
+    local Window = WindUI:CreateWindow({
+        Title = "Place 128 Utility", Folder = "Place128Utility", Icon = "solar:shield-check-bold", IconSize = 22,
+        Size = UDim2.fromOffset(560, 650), MinSize = Vector2.new(430, 500), Resizable = true, SideBarWidth = 150, NewElements = true, HideSearchBar = true,
+        OpenButton = { Title = "Place 128 Utility", CornerRadius = UDim.new(1, 0), StrokeThickness = 2, Enabled = true, Draggable = true, OnlyMobile = false, Scale = 0.5, Color = ColorSequence.new(Color3.fromHex("#14b8a6"), Color3.fromHex("#0ea5e9")) },
+        Topbar = { Height = 44, ButtonsType = "Mac" },
+    })
+    State.window = Window; State.gui = Window
+    local Main = Window:Tab({ Title = "Utility", Icon = "solar:shield-check-bold", Border = true })
+    Main:Section({ Title = "Non-combat utility hub — no parry, attack or dodge", Opened = true })
+    local function say(text)
+        State.last = text
+        if State.statusPara then pcall(State.statusPara.SetDesc, State.statusPara, tostring(text)) end
+    end
+    State.say = say
+    local function dropdownValue(v)
+        if type(v) == "table" then return tostring(v.Value or v.Title or v.Text or v[1] or "") end
+        return tostring(v or "")
+    end
+    Main:Toggle({ Title = "Auto Pickup Arrows + Arrow Parts", Desc = "Detects Mysterious/Lucky/Bizarre/red/blue/golden arrows and arrow parts from SpawnedItems, WorldEventDrops and player-dropped DroppedItems in Workspace. Throwables are never collected.", Value = CONFIG.AutoArrows == true, Callback = function(v) CONFIG.AutoArrows = v == true; save(); State.last = "AutoArrows → " .. (CONFIG.AutoArrows and "ON" or "OFF"); State.refreshGui() end })
+    Main:Toggle({ Title = "Auto Collect World-Event / Meteor Drops", Desc = "Collects non-throwable world-event drops (for example Buried Treasure/snow piles, meteor fragments). Throwables are always filtered out.", Value = CONFIG.AutoWorldDrops == true, Callback = function(v) CONFIG.AutoWorldDrops = v == true; save(); State.last = "AutoWorldDrops → " .. (CONFIG.AutoWorldDrops and "ON" or "OFF"); State.refreshGui() end })
+    Main:Toggle({ Title = "Drop Radar", Desc = "Always-on-top WindUI-side radar labels showing item type, name and live distance through walls for detected pickups.", Value = CONFIG.DropRadar == true, Callback = function(v) CONFIG.DropRadar = v == true; save(); State.last = "DropRadar → " .. (CONFIG.DropRadar and "ON" or "OFF"); State.refreshGui() end })
+    Main:Toggle({ Title = "Auto Free Garden Harvest / Forage", Desc = "Uses only enabled free prompts: Harvest fruit, Uncover supplies, pick up/collect. Never plants, buys, spends fertilizer, packs personal pots or uses paid prompts.", Value = CONFIG.AutoFreeGarden == true, Callback = function(v) CONFIG.AutoFreeGarden = v == true; save(); State.last = "AutoFreeGarden → " .. (CONFIG.AutoFreeGarden and "ON" or "OFF"); State.refreshGui() end })
+    Main:Toggle({ Title = "Anti-AFK", Desc = "VirtualUser idle guard while the hub runs.", Value = CONFIG.AntiAFK == true, Callback = function(v) CONFIG.AntiAFK = v == true; save(); State.last = "AntiAFK → " .. (CONFIG.AntiAFK and "ON" or "OFF"); State.refreshGui() end })
+    Main:Toggle({ Title = "Auto Questline — Take a HUBER", Desc = "Current-quest autopilot. Reads tracked quest. For P9_01B_TAKE_HUBER it calls the HUBER remote, teleports to the active Hubert passenger seat, sends Board, chooses RohanTrail, and waits while the ride plays. Pauses pickup automation during the ride. Stops/reports when the quest changes.", Value = CONFIG.AutoQuestline == true, Callback = function(v) CONFIG.AutoQuestline = v == true; save(); State.last = "AutoQuestline → " .. (CONFIG.AutoQuestline and "ON" or "OFF"); if State.quest then State.quest.lastSent = {} end; State.refreshGui() end })
+    Main:Toggle({ Title = "Auto Kill Bosses — Jotaro / DIO / Weather Report / Santa / MK only", Desc = "STRICT boss whitelist: only living FightableNPC/BossNPC models named Jotaro, DIO, Weather Report, Santa or MK. All other bosses and enemies are ignored, including Bobby Jean, Rohan, guards and quest mobs. Experimental mouse-driven attack (not yet a verified full kill). Does not use Auto Parry.", Value = CONFIG.AutoKillBosses == true, Callback = function(v) CONFIG.AutoKillBosses = v == true; State.boss.lastText = CONFIG.AutoKillBosses and "Auto Kill Bosses ON — searching for a living BossNPC." or "Auto Kill Bosses OFF."; if not CONFIG.AutoKillBosses then State.boss.engaged = false end; save(); State.refreshGui() end })
+    Main:Section({ Title = "Travel — above ground only", Opened = true })
+    State.modePara = Main:Paragraph({ Title = "Travel mode", Desc = "" })
+    Main:Dropdown({ Title = "How to reach pickups", Desc = "Tween: visible above-ground tween then stays at the pickup until taken. Instant: direct CFrame teleport above ground. Walk: Humanoid:MoveTo. Underground travel is disabled.", Values = { "Tween", "Instant", "Walk" }, Value = CONFIG.TravelMode, AllowNone = false, Width = 410, MenuWidth = 470, Callback = function(v) local m = dropdownValue(v); if m == "Tween" or m == "Instant" or m == "Walk" then CONFIG.TravelMode = m; save(); State.last = "Travel mode → " .. m; State.refreshGui() end end })
+    Main:Slider({ Title = "World-drop collection radius (studs)", Desc = "Only applies to non-arrow world-event drops. Arrows are always collected regardless of distance.", Step = 10, Value = { Min = 50, Max = 500, Default = math.clamp(math.floor(tonumber(CONFIG.CollectRadius) or 350), 50, 500) }, Callback = function(v) local n = tonumber(v); if n then CONFIG.CollectRadius = math.clamp(math.floor(n), 50, 500); save(); State.refreshGui() end end })
+    Main:Section({ Title = "Live status", Opened = true })
+    State.statusPara = Main:Paragraph({ Title = "What it is doing", Desc = State.last })
+    State.countPara = Main:Paragraph({ Title = "Pickup counters", Desc = "DETECTED 0   •   CONFIRMED 0   •   PROMPT ATTEMPTS 0   •   LIVE 0" })
+    State.questPara = Main:Paragraph({ Title = "Auto Questline", Desc = "OFF — enable the toggle above to auto-complete the current supported quest." })
+    State.bossPara = Main:Paragraph({ Title = "Auto Kill Bosses", Desc = "OFF" })
+    Main:Paragraph({ Title = "How it works", Desc = "Tween lands above ground next to the pickup, stays unanchored, and retries until the item actually disappears or the prompt disables. Throwables are filtered by ItemName, prompt text and attributes. Player drops are scanned directly from Workspace children named DroppedItem. Auto Kill Bosses uses only real mouse input aimed at BossNPC models; Auto Parry is not present." })
+    State.refreshGui = function()
+        if not State.running or not State.gui then return end
+        if State.modePara then pcall(State.modePara.SetDesc, State.modePara, "Current: " .. tostring(CONFIG.TravelMode) .. "  •  above ground, unanchored. Pickup arrows: " .. (CONFIG.AutoArrows and "ON" or "OFF") .. "  •  stealth/underground: REMOVED") end
+        if State.statusPara then pcall(State.statusPara.SetDesc, State.statusPara, tostring(State.last)) end
+        if State.questPara then pcall(State.questPara.SetDesc, State.questPara, tostring(State.questLine or "OFF")) end
+        if State.bossPara then pcall(State.bossPara.SetDesc, State.bossPara, tostring(State.boss.lastText or "OFF")) end
+        if State.countPara then pcall(State.countPara.SetDesc, State.countPara, string.format("DETECTED %d   •   CONFIRMED %d   •   PROMPT ATTEMPTS %d   •   LIVE %d", State.detected, State.confirmed, State.requests, State.lastFoundCount or 0)) end
+    end
+    return true
+end
+local guiOk = buildGui()
+if not guiOk then notify("WindUI load failed: " .. tostring(State.guiError)) end
+local function restoreFromHidden(immediate)
+    local hid = State.hidden; if not hid then return end
+    State.hidden = nil
+    local root = hid.root
+    if root and root.Parent then
+        pcall(function()
+            if immediate then root.Anchored = hid.originalAnchored; root.CFrame = hid.originalCFrame; return end
+            local dist = (root.Position - hid.originalCFrame.Position).Magnitude
+            local duration = math.clamp(dist / 240, 0.14, 1.1)
+            local tween = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut), { CFrame = hid.originalCFrame })
+            local done = false; local c = tween.Completed:Connect(function() done = true end); tween:Play()
+            local started = os.clock()
+            while State.running and not done and os.clock() - started < duration + 0.4 do task.wait(0.03) end
+            c:Disconnect(); if not done then pcall(function() tween:Cancel() end) end
+            root.Anchored = hid.originalAnchored
+            if not done then root.CFrame = hid.originalCFrame end
+        end)
+    end
+end
+local function pickupGone(c)
+    if not c then return true end
+    if c.item then
+        if not c.item:IsDescendantOf(workspace) then return true end
+    elseif not c.prompt then return true end
+    if c.prompt and (c.prompt.Parent == nil or not c.prompt.Enabled) then return true end
+    return false
+end
+local function travelAndPrompt(c)
+    local ch, h, root = characterParts(); if not ch or not root then return false, 0 end
+    if c.click and not c.prompt then
+        if type(fireclickdetector) ~= "function" then return false, 0 end
+        local ok = pcall(fireclickdetector, c.click, math.max(8, (root.Position - c.pos).Magnitude))
+        task.wait(0.2)
+        return pickupGone(c), ok and 1 or 0
+    end
+    if not c.prompt then return false, 0 end
+    if CONFIG.HideUnderground then
+        -- Stealth mode: anchor underground directly below the pickup, still inside
+        -- ProximityPrompt range, and do not move on until the item is actually gone.
+        local maxDist = tonumber(c.prompt.MaxActivationDistance) or 10
+        -- Stay buried but only ~3.8 studs below the pickup. Earlier we hid almost
+        -- the full activation distance underground (8.8 studs), which was near
+        -- the server's range boundary and made pickups fail several times.
+        local clearance = math.clamp(math.min(3.8, maxDist - 2.0), 1.5, 3.8)
+        local goalY = c.pos.Y - clearance
+        local rayParams = RaycastParams.new(); rayParams.FilterType = Enum.RaycastFilterType.Exclude; rayParams.FilterDescendantsInstances = { ch }
+        local hit = workspace:Raycast(Vector3.new(c.pos.X, c.pos.Y + 12, c.pos.Z), Vector3.new(0, -80, 0), rayParams)
+        if hit then goalY = math.min(goalY, hit.Position.Y - clearance) end
+        -- Never place the root farther than the prompt's actual activation range.
+        local maxDown = math.max(0.5, maxDist - 1.0)
+        goalY = math.max(goalY, c.pos.Y - maxDown)
+        local goalPos = Vector3.new(c.pos.X, goalY, c.pos.Z)
+        local goal = CFrame.new(goalPos, goalPos + Vector3.new(0, 0, 1))
+        if not State.hidden or State.hidden.root ~= root or not root.Parent then
+            if State.hidden then State.hidden = nil end
+            State.hidden = { root = root, originalCFrame = root.CFrame, originalAnchored = root.Anchored }
+        end
+        root.Anchored = true
+        local dist = (root.Position - goalPos).Magnitude
+        if dist > 0.25 then
+            local duration = math.clamp(dist / 150, 0.12, 3.5)
+            local tween = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { CFrame = goal })
+            local finished = false; local cc = tween.Completed:Connect(function() finished = true end); tween:Play()
+            local started = os.clock()
+            while State.running and not finished and os.clock() - started < duration + 0.6 do task.wait(0.025) end
+            cc:Disconnect(); if not finished then pcall(function() tween:Cancel() end); return false, 0 end
+        else root.CFrame = goal end
+        root.Anchored = true
+        task.wait(0.12)
+        local attempts = 0; local started = os.clock(); local lastNotify = 0
+        while State.running and not pickupGone(c) and root.Parent do
+            if os.clock() - started > 30 then break end
+            if not c.prompt.Enabled then break end
+            if (c.kind == "Arrow" and not CONFIG.AutoArrows) or (c.kind == "World drop" and not CONFIG.AutoWorldDrops) or (c.kind == "Garden" and not CONFIG.AutoFreeGarden) then break end
+            attempts = attempts + 1; State.requests = State.requests + 1
+            State.last = string.format("UNDERGROUND • pickup attempt %d for %s — staying until taken", attempts, c.name)
+            pcall(State.refreshGui)
+            local heldOk = activatePrompt(c.prompt)
+            local waitUntil = os.clock() + 0.38
+            repeat task.wait(0.055) until pickupGone(c) or os.clock() >= waitUntil or not State.running
+            if os.clock() - lastNotify > 5 then lastNotify = os.clock(); if attempts == 1 then notify("Underground pickup: " .. tostring(c.name)) end end
+        end
+        local taken = pickupGone(c)
+        if taken then State.confirmed = State.confirmed + 1 end
+        return taken, attempts
+    end
+    -- Non-stealth modes (visible).
+    if CONFIG.TravelMode == "Tween" then
+        local maxd = math.max(4, (tonumber(c.prompt.MaxActivationDistance) or 8) * 0.55)
+        local dist = (root.Position - c.pos).Magnitude
+        if dist > maxd then
+            local targetPos = c.pos + Vector3.new(0, 3, 0); local goal = CFrame.new(targetPos, c.pos)
+            local duration = math.clamp(dist / 115, 0.16, 3.5)
+            local tween = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { CFrame = goal })
+            local finished = false; local completedConn = tween.Completed:Connect(function() finished = true end); tween:Play()
+            local started = os.clock(); while State.running and not finished and os.clock() - started < duration + 0.6 do task.wait(0.025) end
+            completedConn:Disconnect(); if not finished then pcall(function() tween:Cancel() end); return false, 0 end
+            task.wait(0.14)
+        end
+    elseif CONFIG.TravelMode == "Instant" then
+        if (root.Position - c.pos).Magnitude > math.max(4, (tonumber(c.prompt.MaxActivationDistance) or 8) * 0.55) then
+            local ok = pcall(function() root.CFrame = CFrame.new(c.pos + Vector3.new(0, 3, 0), c.pos) end); if not ok then return false, 0 end
+            task.wait(0.16)
+        end
+    else
+        h:MoveTo(c.pos); local start = os.clock(); local maxd = math.max(2, (tonumber(c.prompt.MaxActivationDistance) or 8) * 0.75)
+        while State.running and os.clock() - start < 4 do local _, _, rr = characterParts(); if not rr then return false, 0 end; if (rr.Position - c.pos).Magnitude <= maxd then break end; task.wait(0.08) end
+    end
+    -- Hold the character at the arrived position for the whole pickup retry loop.
+    -- Keep the root unanchored (prompts accept it) but cancel any fling velocity
+    -- and rewrite the CFrame every rendered frame until the item is taken.
+    State.pickupLock = { root = root, cf = root.CFrame }
+    pcall(function()
+        root.AssemblyLinearVelocity = Vector3.zero; root.AssemblyAngularVelocity = Vector3.zero
+        if State.pickupLockConn then pcall(function() State.pickupLockConn:Disconnect() end) end
+        State.pickupLockConn = game:GetService("RunService").RenderStepped:Connect(function()
+            local lock = State.pickupLock
+            if lock and lock.root and lock.root.Parent then
+                lock.root.CFrame = lock.cf
+                lock.root.AssemblyLinearVelocity = Vector3.zero
+                lock.root.AssemblyAngularVelocity = Vector3.zero
+            end
+        end)
+    end)
+    local started = os.clock(); local attempts = 0
+    while State.running and not pickupGone(c) and os.clock() - started < 30 do
+        if (c.kind == "Arrow" and not CONFIG.AutoArrows) or (c.kind == "World drop" and not CONFIG.AutoWorldDrops) or (c.kind == "Garden" and not CONFIG.AutoFreeGarden) then break end
+        attempts = attempts + 1; State.requests = State.requests + 1
+        State.last = string.format("Pickup attempt %d for %s — staying until taken", attempts, c.name)
+        activatePrompt(c.prompt)
+        local waitUntil = os.clock() + 0.38
+        repeat task.wait(0.055) until pickupGone(c) or os.clock() >= waitUntil or not State.running
+    end
+    State.pickupLock = nil
+    if State.pickupLockConn then pcall(function() State.pickupLockConn:Disconnect() end); State.pickupLockConn = nil end
+    local taken = pickupGone(c); if taken then State.confirmed = State.confirmed + 1 end
+    return taken, attempts
+end
+
+local function loop()
+    local lastGui, gardenCache, lastGardenScan = 0, {}, 0
+    while State.running do
+        task.wait(0.18)
+        if CONFIG.AutoQuestline and State.quest and State.quest.engaged then State.refreshGui(); continue end
+        local ok, err = pcall(function()
+            local now = os.clock(); local ch, h, root = characterParts()
+            local candidates = scanDropFolders()
+            if now - lastGardenScan >= 1.0 then gardenCache = scanFreeGarden(); lastGardenScan = now end
+            for _, c in ipairs(gardenCache) do if c.prompt and c.prompt.Enabled and c.prompt.Parent ~= nil then candidates[#candidates + 1] = c end end
+            State.worldEventPresent = false
+            for _, c in ipairs(candidates) do
+                if c.source == "WorldEventDrops" and (c.click or (c.prompt and c.prompt.Enabled)) then State.worldEventPresent = true; break end
+            end
+            updateRadar(candidates, root)
+            local newSeen = {}
+            for _, c in ipairs(candidates) do
+                newSeen[c.key] = true
+                if not State.lastFound[c.key] then State.detected = State.detected + 1; State.last = string.format("Detected %s: %s", c.kind, c.name); if c.kind == "Arrow" then notify(c.name .. " detected") end end
+                if (not State.lastFound[c.key]) or now - (State.lastFound[c.key] or 0) > 3 then State.lastFound[c.key] = now end
+            end
+            for k in pairs(State.lastFound) do if not newSeen[k] then State.lastFound[k] = nil end end
+            if root then
+                local best, bd, bestTier = nil, nil, 0
+                for _, c in ipairs(candidates) do
+                    -- Deterministic tiers, never nearest-across-categories: lower-tier
+                    -- pickups are not even considered while a higher-priority category
+                    -- has an enabled target. This removes arrow/world-event fighting.
+                    local isWorld = c.source == "WorldEventDrops"
+                    if State.worldEventPresent and not isWorld then continue end
+                    if State.boss.engaged and not isWorld then continue end
+                    local tier = isWorld and 3 or (c.source == "Arrow" or c.kind == "Arrow" or c.source == "PlayerDrop") and 2 or 1
+                    if tier < bestTier then continue end
+                    local d = (c.pos - root.Position).Magnitude
+                    -- Arrows are always worth going to when detected, even across the map
+                    -- (the radar may see them beyond CollectRadius). Other world drops
+                    -- still respect CollectRadius.
+                    local reachable = c.kind == "Arrow" or d <= CONFIG.CollectRadius
+                    -- A player-dropped arrow is briefly pickup-locked. Do not send its prompt
+                    -- immediately: wait PlayerDropDelay seconds after first seeing that drop,
+                    -- then keep retrying above ground until the item is actually taken.
+                    if c.source == "PlayerDrop" and c.item then
+                        local first = State.dropSeen[c.item]
+                        if not first then first = now; State.dropSeen[c.item] = first end
+                        if now - first < (tonumber(CONFIG.PlayerDropDelay) or 3) then reachable = false end
+                    end
+                    if reachable and now - (State.recent[c.key] or -99) > 1.3 and (tier > bestTier or not bd or d < bd) then
+                        if c.prompt and c.prompt.Enabled or c.click then best, bd, bestTier = c, d, tier end
+                    end
+                end
+                if not best and State.hidden then restoreFromHidden(false); State.last = State.last .. " • returned to surface." end
+                if best and now >= (State.forceScan or 0) - 0.11 then
+                    State.recent[best.key] = now
+                    State.last = string.format("Going to %s: %s (%.0f studs)%s", best.kind, best.name, bd, CONFIG.HideUnderground and " — underground stealth" or "")
+                    if State.say then State.say(State.last) end
+                    State.workerBusy = true
+                    local okTravel, taken, attempts = pcall(travelAndPrompt, best)
+                    State.workerBusy = false
+                    if not okTravel then State.last = "Pickup task error: " .. tostring(taken); taken, attempts = false, 0 end
+                    State.recent[best.key] = os.clock()
+                    if taken then State.last = string.format("CONFIRMED PICKED UP: %s — stayed above ground at the pickup until taken (%d attempt%s).", best.name, attempts, attempts == 1 and "" or "s"); notify("Pickup confirmed: " .. tostring(best.name))
+                    else State.last = string.format("Not taken yet: %s after %d attempt(s) — stayed above ground; will retry shortly.", best.name, attempts); State.recent[best.key] = os.clock() + 8; if State.hidden then restoreFromHidden(false) end end
+                    if State.say then State.say(State.last) end
+                end
+            end
+            local found = #candidates
+            State.lastFoundCount = found
+            State.refreshGui()
+        end)
+        if not ok then State.last = "Worker error: " .. tostring(err); if State.hidden then pcall(restoreFromHidden, false) end; pcall(State.refreshGui); task.wait(0.5) end
+    end
+end
+State.thread = task.spawn(loop)
+
+-- Auto Questline — current supported quest: P9_01B_TAKE_HUBER (Take a HUBER).
+-- Uses the same Huber remote messages as the phone UI: Call → Ride state → teleport to
+-- Hubert's PassengerSeat → Board({Id}) → Choose({Id, Stop="RohanTrail"}) → wait for arrival.
+local function questDriver()
+    local RS = game:GetService("ReplicatedStorage")
+    local H = RS:WaitForChild("Remotes"):WaitForChild("Huber")
+    State.quest = State.quest or { lastSent = {}, ride = nil, engaged = false, lastText = "OFF" }
+    local q = State.quest
+    local conn = H.OnClientEvent:Connect(function(cmd, data)
+        if cmd == "Ride" and type(data) == "table" then q.ride = { Id = data.Id, State = data.State, Text = data.Text, Model = data.Model, Outcome = data.Outcome } end
+        if cmd == "Notice" and type(data) == "string" then q.notice = tostring(data) end
+    end)
+    conns[#conns + 1] = conn
+    local lastCall = 0; local wasIn = false
+    while State.running do
+        task.wait(0.3)
+        local ok, err = pcall(function()
+            if not CONFIG.AutoQuestline then q.engaged = false; q.lastText = "OFF — enable Auto Questline above."; State.questLine = q.lastText; if State.refreshGui then State.refreshGui() end; return end
+            local stats = LocalPlayer:FindFirstChild("Data") and LocalPlayer.Data:FindFirstChild("Stats")
+            if not stats then q.lastText = "Waiting for player stats…"; return end
+            local tracked = stats:FindFirstChild("TrackedQuest") and tostring(stats.TrackedQuest.Value) or ""
+            local active = stats:FindFirstChild("ActiveQuest") and tostring(stats.ActiveQuest.Value) or ""
+            if tracked == "P9_01B_TAKE_HUBER" or active == "P9_01B_TAKE_HUBER" then
+                q.engaged = true; wasIn = true
+                local ob = stats.QuestObjectives and tostring(stats.QuestObjectives.Value) or ""
+                local called = string.find(ob, "Call_Huber", 1, true) ~= nil
+                local ride = q.ride
+                if not ride or ride.State == "Ended" then
+                    if not called and os.clock() - lastCall > 4 then
+                        lastCall = os.clock(); H:FireServer("Call"); q.lastText = "Take a HUBER: calling Hubert (Call_Huber objective)."; notify("Auto Questline: calling HUBER")
+                    elseif called then q.lastText = "Take a HUBER: Call_Huber complete — waiting for Hubert ride state…"
+                    end
+                else
+                    local id = ride.Id; local st = ride.State; local key = tostring(id) .. ":" .. tostring(st)
+                    if st == "AwaitingBoard" and not q.lastSent[key] then
+                        local seat = ride.Model and ride.Model:FindFirstChild("PassengerSeat", true)
+                        local _, _, root = characterParts()
+                        if seat and root then
+                            root.Anchored = false; root.CFrame = CFrame.new(seat.Position + Vector3.new(0, 3, 4)); task.wait(0.32)
+                            H:FireServer("Board", { Id = id }); q.lastSent[key] = os.clock(); q.lastText = "Take a HUBER: teleported to Hubert's passenger seat and sent Board."
+                        else q.lastText = "Take a HUBER: awaiting Hubert's PassengerSeat/model…" end
+                    elseif st == "ChoosingDestination" and not q.lastSent[key] then
+                        H:FireServer("Choose", { Id = id, Stop = "RohanTrail" }); q.lastSent[key] = os.clock(); q.lastText = "Take a HUBER: boarded; chose destination RohanTrail (Rohan's Villa Trail)."
+                    elseif st == "Boarding" or st == "Leaving" or st == "Fading" or st == "Transit" or st == "Arriving" then
+                        q.lastText = "Take a HUBER: ride in progress — " .. tostring(st) .. " • " .. tostring(ride.Text or "")
+                    elseif st == "AwaitingBoard" and q.lastSent[key] then q.lastText = "Take a HUBER: waiting for boarding confirmation…"
+                    elseif st == "ChoosingDestination" and q.lastSent[key] then q.lastText = "Take a HUBER: waiting for destination confirmation…"
+                    else q.lastText = "Take a HUBER: ride state " .. tostring(st) .. " — " .. tostring(ride.Text or "")
+                    end
+                end
+            else
+                q.engaged = false
+                if wasIn then q.lastText = "P9_01B_TAKE_HUBER COMPLETE ✓ — now tracked: " .. tracked .. ". Full autopilot for the next quest is not built yet."; wasIn = false; notify("Auto Questline: Take a HUBER complete!"); q.lastSent = {}
+                else q.lastText = "Auto Questline current support: Take a HUBER. Current tracked quest: " .. (tracked ~= "" and tracked or "none") .. " (not automated yet)." end
+            end
+            State.questLine = q.lastText
+            if State.refreshGui then State.refreshGui() end
+        end)
+        if not ok then State.questLine = "Quest driver error: " .. tostring(err); if State.refreshGui then State.refreshGui() end end
+    end
+end
+State.questThread = task.spawn(questDriver)
+
+-- Auto Kill Bosses — real mouse input aimed at living BossNPC models.
+local function bossDriver()
+    local b = State.boss
+    local RunService = game:GetService("RunService")
+    local originalCamType = nil
+    local originalCamSubject = nil
+    local current = nil
+    local lockedRoot, originalAnchored = nil, false
+    local lockConn = nil
+    local function releaseLock()
+        b.lockCF = nil; b.lockRoot = nil
+        if lockConn then pcall(function() lockConn:Disconnect() end); lockConn = nil end
+        if lockedRoot and lockedRoot.Parent then lockedRoot.Anchored = originalAnchored end
+        lockedRoot = nil
+    end
+    local function isBossModel(m)
+        if not m or m:IsDescendantOf(game.Players) then return false end
+        -- Strict user-requested whitelist. Even BossNPC models with other names
+        -- (for example Bobby Jean or ordinary fightable quest mobs) do not count.
+        local fightable = m:GetAttribute("FightableNPC") == true or m:GetAttribute("BossNPC") == true
+        if not fightable then return false end
+        -- Runtime-only practice fixture, explicitly requested for testing and never saved/exposed.
+        if State.boss.practiceSnowmen == true and string.find(string.lower(m.Name), "evil snowman", 1, true) then return true end
+        if m:GetAttribute("Part9StoryNPC") == true and m:GetAttribute("BossNPC") ~= true then return false end
+        local n = string.lower(m.Name)
+        local function wholeWord(key)
+            local a, z = string.find(n, key, 1, true)
+            if not a then return false end
+            local before = a == 1 or not string.match(string.sub(n, a - 1, a - 1), "%a")
+            local after = z == #n or not string.match(string.sub(n, z + 1, z + 1), "%a")
+            return before and after
+        end
+        if wholeWord("jotaro") or wholeWord("dio") or wholeWord("santa") or wholeWord("mk") then return true end
+        return string.find(n, "weather report", 1, true) ~= nil
+    end
+    local function restoreCamera()
+        if originalCamType then
+            pcall(function()
+                local cam = workspace.CurrentCamera
+                cam.CameraType = originalCamType
+                cam.CameraSubject = originalCamSubject or (workspace:FindFirstChild("Game") and workspace.Game:FindFirstChild("Camera")) or (LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid"))
+            end)
+            originalCamType = nil; originalCamSubject = nil
+        end
+    end
+    while State.running do
+        task.wait(0.08)
+        local ok, err = pcall(function()
+            if not CONFIG.AutoKillBosses then
+                if b.engaged or current then b.engaged = false; current = nil; b.target = nil; b.lastHp = nil; b.lastText = "OFF — enable Auto Kill Bosses above." end
+                releaseLock()
+                restoreCamera()
+                return
+            end
+            -- Strict single-task priority: world event > boss > normal pickups.
+            if State.workerBusy or State.worldEventPresent then
+                if current or b.engaged then current = nil; b.engaged = false; b.target = nil; releaseLock(); restoreCamera(); notify("Auto Kill Bosses paused: world event / pickup has priority") end
+                b.lastText = State.worldEventPresent and "YIELD — world event detected (priority 1). Waiting until world-event collection finishes." or "WAITING — active pickup task owns the character."
+                return
+            end
+            local c, h, root = characterParts()
+            if not c or not h or not root then b.lastText = "Waiting for living character…"; return end
+            if h.Health <= (tonumber(CONFIG.BossMinHealth) or 28) then
+                b.engaged = false; releaseLock(); b.lastText = string.format("SAFETY STOP — player HP %.0f ≤ %.0f. No attacks sent.", h.Health, tonumber(CONFIG.BossMinHealth) or 28)
+                restoreCamera()
+                return
+            end
+            for _, attr in ipairs({ "DialogueInputLocked", "StoryCinematic", "TutorialCinematic", "EndingCinematic" }) do
+                if LocalPlayer:GetAttribute(attr) == true then b.engaged = false; releaseLock(); b.lastText = "SAFETY STOP — dialogue/cinematic lock (" .. attr .. ")."; return end
+            end
+            -- Validate current target.
+            if current then
+                local mh = current:FindFirstChildOfClass("Humanoid")
+                if not current.Parent or not mh or mh.Health <= 0 then
+                    if b.engaged and mh then b.kills = b.kills + 1; b.totalKills = b.totalKills + 1; notify("Boss auto-kill: " .. current.Name .. " defeated!"); b.lastText = "DEFEATED ✓ " .. current.Name .. " — kills this session: " .. b.totalKills end
+                    current = nil; b.engaged = false; b.target = nil; b.lastHp = nil
+                end
+            end
+            if not current then
+                local best, bestD, bestH = nil, math.huge, nil
+                for _, d in ipairs(workspace:GetDescendants()) do
+                    if d:IsA("Humanoid") and d.Health > 0 and isBossModel(d.Parent) then
+                        local m = d.Parent; local tr = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+                        if tr then local dd = (root.Position - tr.Position).Magnitude; if dd < bestD and dd <= (tonumber(CONFIG.BossEngageRange) or 1200) then best, bestD, bestH = m, dd, d end end
+                    end
+                end
+                if best then
+                    current = best; b.engaged = true; b.target = best.Name; b.lastHp = bestH.Health; b.lastAttack = 0; b.noDamage = 0
+                    if not lockedRoot then lockedRoot = root; originalAnchored = root.Anchored end
+                    root.Anchored = false; b.lockRoot = root; b.lockCF = root.CFrame
+                    if not lockConn then lockConn = RunService.RenderStepped:Connect(function() local bb = State.boss; if bb.lockRoot and bb.lockRoot.Parent and bb.lockCF then bb.lockRoot.CFrame = bb.lockCF; bb.lockRoot.AssemblyLinearVelocity = Vector3.zero; bb.lockRoot.AssemblyAngularVelocity = Vector3.zero end end) end
+                    originalCamType = workspace.CurrentCamera.CameraType; originalCamSubject = workspace.CurrentCamera.CameraSubject; workspace.CurrentCamera.CameraType = Enum.CameraType.Scriptable
+                    b.lastText = "ENGAGED " .. best.Name .. " — aiming and attacking with real mouse input."
+                else b.engaged = false; b.target = nil; releaseLock(); b.lastText = string.format("ON — no living actual boss within %.0f studs.", tonumber(CONFIG.BossEngageRange) or 1200); return end
+            end
+            local th = current:FindFirstChildOfClass("Humanoid"); local tr = current:FindFirstChild("HumanoidRootPart") or current.PrimaryPart
+            if not th or not tr then current = nil; releaseLock(); return end
+            if th.Health < (b.lastHp or th.Health) then b.damage = b.damage + ((b.lastHp or th.Health) - th.Health); b.noDamage = 0 end; b.lastHp = th.Health
+            local pos = tr.Position; local dir = (root.Position - pos) * Vector3.new(1, 0, 1)
+            dir = dir.Magnitude > 0.1 and dir.Unit or Vector3.new(0, 0, 1)
+            local desired = tonumber(CONFIG.BossAttackRange) or 7
+            -- Lock in melee range: keep the root anchored while engaged and
+            -- reposition every tick toward the moving boss. This stops the
+            -- character falling away from running targets (Wild Cat Size test).
+            root.Anchored = false
+            local stand = pos + dir * desired
+            b.lockRoot = root; b.lockCF = CFrame.new(stand + Vector3.new(0, 3, 0), pos)
+            root.CFrame = b.lockCF
+            root.AssemblyLinearVelocity = Vector3.zero; root.AssemblyAngularVelocity = Vector3.zero
+            local dist = (root.Position - pos).Magnitude
+            local cam = workspace.CurrentCamera; cam.CameraType = Enum.CameraType.Scriptable
+            -- Aim at a solid target limb, not the empty gap at root+2. Prefer
+            -- the actual Head BasePart and verify GetMouse().Target belongs to
+            -- this boss before every click.
+            local aimPart = current:FindFirstChild("Head")
+            if not (aimPart and aimPart:IsA("BasePart")) then aimPart = tr end
+            local aim = aimPart.Position
+            -- Put the scripted camera in front of the player toward the boss,
+            -- not behind them: behind-camera rays hit the player's own Head,
+            -- so GetMouse().Target was the local character and no click was sent.
+            cam.CFrame = CFrame.lookAt(root.Position - dir * 1.5 + Vector3.new(0, 4.2, 0), aim)
+            local sp, onScreen = cam:WorldToViewportPoint(aim)
+            if onScreen then pcall(mousemoveabs, sp.X, sp.Y); task.wait(0.045) end
+            local mouseNow = LocalPlayer:GetMouse()
+            local onTarget = mouseNow.Target and (mouseNow.Target == current or mouseNow.Target:IsDescendantOf(current))
+            local humanState = h and h:GetState() or nil
+            local canAttack = humanState ~= Enum.HumanoidStateType.PlatformStanding and humanState ~= Enum.HumanoidStateType.FallingDown and humanState ~= Enum.HumanoidStateType.GettingUp
+            -- Use the game's configured Stand skills (digits1–5, verified live from
+            -- Settings Skill1Bind..Skill5Bind) and Heavy (R), then weave M1 clicks.
+            if onTarget and canAttack and os.clock() - (b.lastSkill or 0) >= (tonumber(CONFIG.BossSkillInterval) or 1.8) then
+                local skillIndex = ((b.skillIndex or 0) % 5) + 1
+                local skillKeys = { "1", "2", "3", "4", "5" }
+                local okk = pcall(function() keypress(skillKeys[skillIndex]) end)
+                if not okk then pcall(function() keypress("One") end) end
+                b.skillIndex = skillIndex; b.lastSkill = os.clock(); b.skillCasts = (b.skillCasts or 0) + 1
+                b.lastAction = "skill " .. skillKeys[skillIndex]
+                task.wait(0.16)
+            elseif onTarget and canAttack and os.clock() - (b.lastAttack or 0) >= (tonumber(CONFIG.BossAttackCooldown) or 0.70) then
+                if (b.heavyToggle or 0) == 0 then
+                    local okr = pcall(function() keypress("r") end)
+                    b.lastAction = okr and "heavy R" or "M1"; b.heavyToggle = 1
+                else
+                    pcall(mouse1click); b.lastAction = "M1 click"; b.heavyToggle = 0
+                end
+                b.lastAttack = os.clock(); b.attacks = b.attacks + 1; b.noDamage = b.noDamage + 1
+                task.wait(0.17)
+                local nh = th and th.Health or 0
+                if nh < (b.lastHp or nh) then b.damage = b.damage + ((b.lastHp or nh) - nh); b.noDamage = 0 end
+                b.lastHp = nh
+                if b.noDamage >= 7 then
+                    b.noDamage = 0
+                    local angle = math.random() * math.pi * 2
+                    local side = Vector3.new(math.cos(angle), 0, math.sin(angle)) * desired
+                    root.CFrame = CFrame.new(pos + side + Vector3.new(0, 3, 0), pos)
+                end
+            end
+            local hpPct = th.MaxHealth > 0 and (th.Health / th.MaxHealth * 100) or 0
+            b.lastText = string.format("ENGAGED %s • HP %.0f/%.0f (%.0f%%) • dist %.1f • attacks %d • skills %d • last %s • damage %.0f • session kills %d", current.Name, th.Health, th.MaxHealth, hpPct, dist, b.attacks, b.skillCasts or 0, tostring(b.lastAction or "none"), b.damage, b.totalKills)
+        end)
+        if not ok then b.lastText = "Boss driver error: " .. tostring(err); b.engaged = false; b.lastAttack = os.clock() + 1 end
+        if State.refreshGui then pcall(State.refreshGui) end
+    end
+    releaseLock()
+    restoreCamera()
+end
+State.bossThread = task.spawn(bossDriver)
+function State.stop()
+    State.running = false
+    State.pickupLock = nil
+    if State.pickupLockConn then pcall(function() State.pickupLockConn:Disconnect() end); State.pickupLockConn = nil end
+    if State.hidden then pcall(restoreFromHidden, true) end
+    if State.thread and coroutine.status(State.thread) ~= "dead" then pcall(task.cancel, State.thread) end
+    if State.questThread and coroutine.status(State.questThread) ~= "dead" then pcall(task.cancel, State.questThread) end
+    if State.bossThread and coroutine.status(State.bossThread) ~= "dead" then pcall(task.cancel, State.bossThread) end
+    State.boss.engaged = false; State.boss.target = nil
+    do
+        local cam = workspace.CurrentCamera
+        local ch = LocalPlayer.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        if cam and hum then pcall(function() cam.CameraType = Enum.CameraType.Custom; cam.CameraSubject = (workspace:FindFirstChild("Game") and workspace.Game:FindFirstChild("Camera")) or hum end) end
+    end
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    clearRadar()
+    if State.gui then pcall(function() State.gui:Destroy() end); State.gui = nil end
+    local root = getgenv().Place128Utility; if root and root.state == State then getgenv().Place128Utility = nil end
+end
+getgenv().Place128Utility = { config = CONFIG, state = State, stop = State.stop, version = "1.0.0" }
