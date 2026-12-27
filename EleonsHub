@@ -5,8 +5,8 @@ local Players=game:GetService("Players"); local LP=Players.LocalPlayer
 local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService"); local UIS=game:GetService("UserInputService")
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
-local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchMaxAttempts=2,CatchShiny=true,CatchNewWhenEmpty=true,AutoStoreCaught=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,FastBattle=true,StopOnDesiredCatch=false,AdvanceWhenAreaComplete=false,WebhookURL="",Wanted={}}
-local S={running=true,version="0.11.3",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchMaxAttempts=2,CatchShiny=true,CatchNewWhenEmpty=true,AutoStoreCaught=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,FastBattle=true,AutoCraftSelected=false,StopOnDesiredCatch=false,AdvanceWhenAreaComplete=false,WebhookURL="",Wanted={}}
+local S={running=true,version="0.11.4",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -567,6 +567,17 @@ S.threads[#S.threads+1]=task.spawn(function()
                     if not speedOk then C.FastBattle=false; save() end
                 end
             else S.speedBattleId=nil; S.speedApplied=nil end
+            if C.AutoCraftSelected then
+                local pg=LP:FindFirstChild("PlayerGui"); local craftGui=pg and pg:FindFirstChild("CraftingScreenLive")
+                if craftGui then
+                    local craftButton=craftGui:FindFirstChild("CraftButton",true)
+                    if craftButton and craftButton.Visible and os.clock()>=(S.nextCraftTry or 0) then
+                        S.nextCraftTry=os.clock()+2
+                        local pressOk,pressErr=pcall(function() firesignal(craftButton.Activated) end)
+                        if pressOk then S.lastCraft="Pressed Craft for currently selected recipe"; note("Auto Craft: "..S.lastCraft); setToggleOff("AutoCraftSelected") else S.lastCraft="Craft press failed: "..tostring(pressErr); note(S.lastCraft) end
+                    end
+                else S.lastCraft="Open the Crafting Bench screen first" end
+            end
             if s and v then
                 S.phase=tostring(v.Phase); S.turn=tonumber(v.Turn) or 0; S.battleId=tostring(s.BattleId); S.boss=s.IsBoss==true
                 if C.Enabled and C.AutoBattle and (v.Phase=="selection" or v.Phase=="replacement" or v.Phase=="skillLearn") then local legal=s.Choices:Get(); if legal then submit(s,v,legal) elseif not S.busy then S.decision="Waiting for server menu…" end end
@@ -776,6 +787,7 @@ do
         toggleButton(bp,"Enabled","Enable Eleons Helper (master)"); toggleButton(bp,"AutoBattle","Auto Battle — legal choices only"); toggleButton(bp,"AutoCatch","Auto Catch — by readiness goal"); toggleButton(bp,"SmartSwitch","Smart Switch — strongest bench matchup"); toggleButton(bp,"AutoHeal","Auto Heal — legal healing item"); toggleButton(bp,"BossMode","Boss Mode — conservative")
         toggleButton(bp,"AutoContinue","Auto press Continue on battle result popups")
         toggleButton(bp,"FastBattle","Fast Battle playback (x2, animation speed only)")
+        toggleButton(bp,"AutoCraftSelected","Auto Craft: press Craft once for the recipe selected in the open Crafting Bench")
         para(bp,"Battle action uses only the game's current legal choice. Auto Battle does nothing unless ENABLE is ON and AUTO BATTLE is ON.",Color3.fromRGB(150,157,181))
         S.uiBattle=para(bp,initial.battle or initial.all)
         local wp=pages.Wanted; heading(wp,"Encounter preferences")
