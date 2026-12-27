@@ -11,7 +11,7 @@ local HttpService=game:GetService("HttpService")
 local OPTIONS="RenpoAuto_options.json"; local C={enabled=true,fastCombat=true,payDirtCredit=true,strategy="void",webhookURL=""}
 local TRAIL_FILE="RenpoAuto_trail.log"
 pcall(function() local d=game:GetService("HttpService"):JSONDecode(readfile(OPTIONS)); if type(d)=="table" then for k in pairs(C) do if type(d[k])==type(C[k]) then C[k]=d[k] end end end end)
-local S={running=true,last="Starting…",actions=0,plays=0,endTurns=0,rooms=0,rewards=0,errors=0,seq=0,mode="?",floor=0,hp=0,maxHp=0,gold=0,turn=0,energy=0,hand=0,incoming=0,lastActAt=0,history={},webhookStatus="Webhook off",calc=nil,plan="Waiting for battle…"}
+local S={running=true,last="Starting…",actions=0,plays=0,endTurns=0,rooms=0,rewards=0,errors=0,seq=0,mode="?",floor=0,hp=0,maxHp=0,gold=0,turn=0,energy=0,hand=0,incoming=0,lastActAt=0,history={},webhookStatus="Webhook off",calc=nil,plan="Waiting for battle…",webhookBattleCounter=0,webhookTotalBattles=0}
 local SESSION=tostring(LP.UserId).."-auto-"..tostring(os.time())
 local PlayerGui=LP:WaitForChild("PlayerGui")
 if type(C.autoLobby)~="boolean" then C.autoLobby=true end
@@ -72,9 +72,27 @@ local function queueWebhook(content,force)
         webhookSending=false
     end)
 end
-local function summaryLine(kind)
-    local str=tostring(C.strategy=="void" and "Void Execution" or "Balanced")
-    return string.format("**RENPŌ %s** • Act %s • Floor %s • HP %s/%s\n%s",str,S.act or "?",S.floor or "?",S.hp or "?",S.maxHp or "?",kind)
+local function runSnapshot(st,title,completedInCycle)
+    local stats=type(st.stats)=="table" and st.stats or {}
+    local build=type(st.build)=="table" and st.build or {}
+    local function n(v,d) return tonumber(v) or d or 0 end
+    local relics={}; for _,r in ipairs(st.relics or {}) do relics[#relics+1]=tostring(r.name or r.id or "?") end
+    local relicText=#relics>0 and table.concat(relics,", ") or "none"
+    local hp=n(st.hp); local maxHp=n(st.maxHp); local tix=n(st.gold); local floor=n(st.floor); local total=n(st.totalFloor)
+    local lines={
+        "**"..tostring(title).."**",
+        string.format("**HP:** %d/%d   •   **Tix:** %d   •   **Act %s — %s**",hp,maxHp,tix,tostring(st.act or "?"),tostring(st.actName or st.actVariant or "?")),
+        string.format("**Floor:** %d (overall %d)   •   **Mode:** %s   •   **Difficulty:** %s",floor,total,tostring(st.mode or "?"),tostring(st.difficultyTrack or st.difficultyLevel or "?")),
+        string.format("**Build:** %s / %s  •  %s  •  %s",tostring(build.className or build.classId or "?"),tostring(build.affinityName or build.affinityId or "?"),tostring(build.weaponName or build.weaponId or "?"),tostring(build.runeName or "no rune")),
+        string.format("**Deck:** %d cards   •   **Relics (%d):** %s",#(st.deck or {}),#relics,relicText),
+        string.format("**Battle record:** %d won — %d normal, %d elite, %d boss",n(stats.battlesWon),n(stats.normalBattlesWon),n(stats.elitesWon),n(stats.bossesWon)),
+        string.format("**Combat:** %d damage dealt • %d taken • %d healed • %d blocked • %d max hit",n(stats.damageDealt),n(stats.damageTaken),n(stats.healingDone),n(stats.blockGained),n(stats.maxSingleHit)),
+        string.format("**Tix & cards:** %d Tix gained • %d spent • %d played • +%d / -%d cards",n(stats.tixGained),n(stats.merchantSpent),n(stats.cardsPlayed),n(stats.cardsAdded),n(stats.cardsRemoved)),
+        string.format("**Exploration:** %d rests • %d consumables used • %d question rooms • %d debuffs applied",n(stats.restsTaken),n(stats.consumablesUsed),n(stats.questionRoomsVisited),n(stats.debuffApplications)),
+        string.format("**Strategy:** %s   •   **Battles since last report:** %s/3   •   **Tracked this run:** %s",C.strategy=="void" and "Void Execution" or "Balanced",tostring(completedInCycle or S.webhookBattleCounter or 0),tostring(S.webhookTotalBattles or 0)),
+    }
+    if type(st.runId)=="string" and st.runId~="" then lines[#lines+1]="-# Run `"..st.runId:sub(1,54).."`" end
+    return table.concat(lines,"\n")
 end
 if type(C.webhookURL)=="string" and C.webhookURL~="" then S.webhookStatus="Configured — ready" end
 local function clone(t) if type(t)~="table" then return t end local r={}; for k,v in pairs(t) do r[k]=clone(v) end return r end
@@ -1067,11 +1085,28 @@ local function step()
     S.mode=tostring(st.mode); S.floor=tonumber(st.floor) or 0; S.act=st.act or S.act; S.hp=tonumber(st.hp) or 0; S.maxHp=tonumber(st.maxHp) or 0; S.gold=tonumber(st.gold) or 0
     local b=st.battle
     if b then S.turn=tonumber(b.turn) or 0; S.energy=tonumber(b.energy) or 0; S.hand=#(b.hand or {}); S.incoming=predictedIncoming(b) else S.turn=0;S.energy=0;S.hand=0;S.incoming=0 end
+    local runKey=tostring(st.runId or st.startedAt or "run"); local newRunKey=S.hookRunId~=runKey
+    if newRunKey then S.hookRunId=runKey; S.webhookBattleCounter=0; S.webhookTotalBattles=0; S.lastDeathHookRun=nil end
+    local deathMode=S.mode=="game_over" or S.mode=="gameover" or S.mode=="ended"
     if prevMode=="battle" and S.mode~="battle" then
-        local hpDelta=S.hp-prevHp
-        queueWebhook(summaryLine(string.format("Battle ended → **%s** • HP change **%+d**",S.mode,hpDelta)))
-    elseif prevMode=="setup" and S.mode=="map" then
-        queueWebhook(summaryLine("New run started • "..tostring(C.strategy=="void" and "targeting Void thresholds with shield-aware planning" or "Balanced strategy")))
+        -- One completed/finished battle. Report a full snapshot every third
+        -- battle, reset the cycle, then count 1,2,3 again. Death reports now.
+        S.webhookBattleCounter=(S.webhookBattleCounter or 0)+1; S.webhookTotalBattles=(S.webhookTotalBattles or 0)+1
+        if deathMode or S.mode=="game_over" or S.mode=="gameover" or S.mode=="ended" then
+            S.lastDeathHookRun=runKey
+            queueWebhook(runSnapshot(st,"RUN ENDED — FINAL RUN REPORT",S.webhookBattleCounter))
+            S.webhookBattleCounter=0
+        elseif S.webhookBattleCounter>=3 then
+            local n=S.webhookBattleCounter; S.webhookBattleCounter=0
+            queueWebhook(runSnapshot(st,"PROGRESS UPDATE — "..tostring(n).." battles completed",n))
+        end
+    elseif deathMode and S.lastDeathHookRun~=runKey then
+        S.lastDeathHookRun=runKey
+        queueWebhook(runSnapshot(st,"RUN ENDED — FINAL RUN REPORT",S.webhookBattleCounter or 0)); S.webhookBattleCounter=0
+    end
+    if prevMode=="setup" and S.mode=="map" then
+        S.webhookBattleCounter=0; S.webhookTotalBattles=0
+        queueWebhook(runSnapshot(st,"NEW RUN STARTED",0))
     end
     if os.clock()-S.lastActAt<0.85 then return end
     if S.lastUiAt and os.clock()-S.lastUiAt<3 then return end
@@ -1149,7 +1184,6 @@ local function step()
     elseif st.mode=="map" then
         local idx,details=chooseRoomIndex(st); if not idx then S.last="Map has no available room."; return end
         local ty=roomType(st,idx); send("ChooseRoom",{index=idx}); S.rooms=S.rooms+1; note("ChooseRoom "..tostring(idx).." ["..ty.."] hp "..tostring(st.hp).."/"..tostring(st.maxHp).." row "..tostring(st.map and st.map.floor).." {"..tostring(details).."}")
-        queueWebhook(summaryLine(string.format("Entered room **%s** (%s) • HP %s/%s",tostring(idx),tostring(ty),tostring(st.hp),tostring(st.maxHp))))
     elseif st.mode=="battle" and b then
         if b.playerTurn==false or b.partyTurnReady==true then S.last="Waiting for turn / party."; return end
         local req=b.pendingCardRequirement
@@ -1335,7 +1369,7 @@ if okW and type(WindUI)=="table" then
     end) end
     pcall(function()
         tab:Section({Title="Discord webhook reporting",Opened=true})
-        tab:Input({Title="Discord webhook URL",Desc="Paste a Discord channel webhook URL. Reports new runs, entered rooms and battle results. Config is saved locally. Leave empty to disable.",Placeholder="https://discord.com/api/webhooks/…",Value=tostring(C.webhookURL or ""),Callback=function(v) setWebhookURL(v) end})
+        tab:Input({Title="Discord webhook URL",Desc="Paste a Discord channel webhook URL. Every 3 completed battles sends a full update (HP, Tix, floor, deck, relics, combat stats), then starts counting again. Death sends an immediate final report. Config is saved locally. Leave empty to disable.",Placeholder="https://discord.com/api/webhooks/…",Value=tostring(C.webhookURL or ""),Callback=function(v) setWebhookURL(v) end})
         tab:Button({Title="Save + test webhook",Desc="Validate the current URL and send a connection test message.",Callback=function() if (C.webhookURL or "")~="" then setWebhookURL(C.webhookURL) else S.webhookStatus="No webhook URL — paste one in the field above" end end})
         tab:Button({Title="Clear webhook URL",Desc="Disable reporting and remove the stored URL.",Callback=function() setWebhookURL("") end})
         S.pHook=tab:Paragraph({Title="Webhook status",Desc=S.webhookStatus})
@@ -1358,7 +1392,7 @@ local dashOk,dashErr=pcall(function()
     local function lab(name,text,size,color,font,height)
         ord=ord+1; local l=Instance.new("TextLabel"); l.Name="RD_"..name; l.LayoutOrder=ord; l.Size=UDim2.new(1,0,0,height or 22); l.AutomaticSize=Enum.AutomaticSize.Y; l.RichText=false; l.BackgroundTransparency=1; l.TextWrapped=true; l.TextXAlignment=Enum.TextXAlignment.Left; l.TextYAlignment=Enum.TextYAlignment.Top; l.Font=font or Enum.Font.Gotham; l.TextSize=size; l.TextColor3=color or Color3.fromRGB(225,231,244); l.Text=text; l.Parent=frame; S.dash[name]=l; return l
     end
-    lab("Heading","RENPŌ  /  STRATEGY MONITOR  /  v0.4.0",13,Color3.fromRGB(130,224,201),Enum.Font.GothamBold,20)
+    lab("Heading","RENPŌ  /  STRATEGY MONITOR  /  v0.4.1",13,Color3.fromRGB(130,224,201),Enum.Font.GothamBold,20)
     lab("Status","RUNNING   •   Starting…",16,Color3.fromRGB(241,245,255),Enum.Font.GothamBold,24)
     lab("Stats","Loading run state…",14,Color3.fromRGB(174,188,212),Enum.Font.GothamMedium,46)
     lab("CalcTitle","CURRENT CALCULATION",12,Color3.fromRGB(130,224,201),Enum.Font.GothamBold,20)
@@ -1411,11 +1445,11 @@ local thread=task.spawn(function() while S.running do task.wait(0.22); if S.runn
 local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pStatus then pcall(function()
     S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nStrategy: %s  •  Turn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,tostring(C.strategy),S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
     S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n"))
-    if S.pHook then S.pHook:SetDesc(tostring(S.webhookStatus)..(C.webhookURL~="" and " • URL saved" or " • URL empty: reporting disabled")) end
+    if S.pHook then S.pHook:SetDesc(tostring(S.webhookStatus)..(C.webhookURL~="" and (" • URL saved • next update in "..tostring(3-(S.webhookBattleCounter or 0)).." battle(s)") or " • URL empty: reporting disabled")) end
     end) end end end)
 local dashThread=task.spawn(function() while S.running do task.wait(0.2); pcall(function()
     if not S.dashHeading then return end
-    S.dashHeading.Text="RENPŌ  /  STRATEGY MONITOR  /  v"..tostring(getgenv().RenpoAuto and getgenv().RenpoAuto.version or "0.4.0")
+    S.dashHeading.Text="RENPŌ  /  STRATEGY MONITOR  /  v"..tostring(getgenv().RenpoAuto and getgenv().RenpoAuto.version or "0.4.1")
     S.dashStatus.Text=(C.enabled and "RUNNING" or "PAUSED").."   •   "..(C.strategy=="void" and "VOID EXECUTION" or "BALANCED")..(S.errors>0 and ("   •   Errors: "..tostring(S.errors)) or "")
     S.dashStats.Text=string.format("Mode %s  •  Act %s  •  Floor %s  •  Gold %s\nHP %s/%s  •  Energy %s  •  Hand %s  •  Predicted incoming: %s",tostring(S.mode),tostring(S.act or "?"),tostring(S.floor),tostring(S.gold),tostring(S.hp),tostring(S.maxHp),tostring(S.energy),tostring(S.hand),tostring(S.incoming))
     local c=S.calc
@@ -1440,4 +1474,4 @@ local dashThread=task.spawn(function() while S.running do task.wait(0.2); pcall(
     if S.dashRestoreButton then S.dashRestoreButton.Text="RENPO  >  "..(C.enabled and "RUNNING" or "PAUSED").."\nDrag to move  •  Click to restore" end
 end) end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); pcall(task.cancel,dashThread); if S.window then pcall(function() S.window:Destroy() end) end; if S.dashboardGui then pcall(function() S.dashboardGui:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.4.0",setStrategy=setStrategy,setWebhookURL=setWebhookURL,_debug={send=send,queueWebhook=queueWebhook,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,voidIntentValue=voidIntentValue,activeSummoners=activeSummoners,isSummonedUnit=isSummonedUnit,nextRoomIsBoss=nextRoomIsBoss,chooseRestPlan=chooseRestPlan,cardUpgradeCost=cardUpgradeCost,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.4.1",setStrategy=setStrategy,setWebhookURL=setWebhookURL,_debug={send=send,queueWebhook=queueWebhook,runSnapshot=runSnapshot,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,voidIntentValue=voidIntentValue,activeSummoners=activeSummoners,isSummonedUnit=isSummonedUnit,nextRoomIsBoss=nextRoomIsBoss,chooseRestPlan=chooseRestPlan,cardUpgradeCost=cardUpgradeCost,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
