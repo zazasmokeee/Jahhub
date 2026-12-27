@@ -2,14 +2,16 @@
 -- Eleons Helper Hub (ForestArea first). Uses the game's own legal battle choices.
 -- Client-side only. No Robux, gift, trade, purchase or admin actions.
 local Players=game:GetService("Players"); local LP=Players.LocalPlayer
-local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace")
+local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService")
+local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
-local C={Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,Wanted={}}
-local S={running=true,version="0.1.0",attached=game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0}
+local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,Wanted={}}
+local S={running=true,version="0.2.3",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
-local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end end) end
+local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
 loadCfg()
+save()
 local function note(msg) S.last=os.utime and msg or msg; local line=os.date("%H:%M:%S").." "..msg; table.insert(S.history,1,line); while #S.history>50 do table.remove(S.history) end; if not pcall(appendfile,LOG,line.."\n") then local old=""; local ok,p=pcall(readfile,LOG); if ok and type(p)=="string" then old=p end; pcall(writefile,LOG,old..line.."\n") end end
 local okSession,SessionMod=pcall(require,RS.Client.Systems.Battle.Session.ClientBattleSession)
 local okSheets,Sheets=pcall(require,RS.Framework.BattleSheets)
@@ -230,7 +232,7 @@ local function submit(session,view,legal)
         if ok and a then S.accepted=S.accepted+1; note("Accepted: "..tostring(reason)) else S.refused=S.refused+1; note("Refused: "..tostring(reason).." ("..tostring(b or c or a)..")") end
     end)
 end
-task.spawn(function()
+S.threads[#S.threads+1]=task.spawn(function()
     while S.running do
         local ok,err=pcall(function()
             local s=current(); local v=s and s:LatestView(); S.session=s; S.view=v
@@ -245,50 +247,128 @@ task.spawn(function()
     end
 end)
 
--- ---------- Read-only refresh for advisory tabs ----------
-task.spawn(function()
-    while S.running do
-        if S.pCompare then pcall(function() S.pCompare:SetDesc(compareText()) end) end
-        if S.pInventory then pcall(function() S.pInventory:SetDesc(inventoryText()) end) end
-        if S.pAstral then pcall(function() S.pAstral:SetDesc(astralText()) end) end
-        if S.pUtility then pcall(function() S.pUtility:SetDesc(utilityText()) end) end
-        if S.pBattle then pcall(function() S.pBattle:SetDesc((S.battleText or "No active battle").."\nDecision: "..tostring(S.decision or "—").."\nEnabled "..tostring(C.Enabled).." | AutoBattle "..tostring(C.AutoBattle).." | catch goal "..tostring(C.CatchThreshold).."% | wanted "..(#C.Wanted==0 and "ANY" or table.concat(C.Wanted,", "))) end) end
-        if S.pWanted then pcall(function() S.pWanted:SetDesc("Wanted species: "..(#C.Wanted==0 and "ANY (catch everything)" or table.concat(C.Wanted,", ")).."\nCatch readiness goal: "..tostring(C.CatchThreshold).."% • Auto Run Undesired: "..tostring(C.AutoRunUndesired)) end) end
-        if S.pLog then pcall(function() S.pLog:SetDesc("Accepted "..S.accepted.." | refused "..S.refused.."\n"..table.concat(S.history,"\n")) end) end
-        task.wait(0.6)
-    end
-end)
+-- WindUI's paragraph SetDesc did not update reliably for multiline content.
+-- Write directly to the existing description TextLabels instead: no rebuilt
+-- windows, no duplicated GUI instances and no per-tick rendering loop.
+-- The refresh is deliberately one second and only touches labels when text
+-- actually changed. This is the UI thread only; battle logic is independent.
+S.uiLast={}
+local function putUi(labelKey,text)
+    local labels=S.descLabels; local last=S.uiLast
+    if not labels or not labels[labelKey] or last[labelKey]==text then return end
+    last[labelKey]=text; labels[labelKey].Text=text
+end
+local function refreshUi()
+    if not S.descLabels then return end
+    putUi("Owned Eleons",compareText())
+    putUi("Snapshot",inventoryText())
+    putUi("Astral progress",astralText())
+    putUi("Advisor snapshot",utilityText())
+    putUi("Wanted species","Wanted: "..(#C.Wanted==0 and "ANY species" or table.concat(C.Wanted,", ")).." | readiness goal "..tostring(C.CatchThreshold).."% | run undesired "..tostring(C.AutoRunUndesired))
+    putUi("Live battle",(S.battleText or "No active battle").." | "..tostring(S.decision or "—").." | master "..tostring(C.Enabled).." auto "..tostring(C.AutoBattle).." catch "..tostring(C.AutoCatch))
+    putUi("Autopilot trail","Accepted "..S.accepted.." | refused "..S.refused.." | "..tostring(S.decision or "—").."\n"..table.concat(S.history,"\n",1,math.min(#S.history,8)))
+end
 
--- ---------- WindUI ----------
-local okW,WindUI=pcall(function() local fn=assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))); return fn() end)
-if okW and type(WindUI)=="table" then
-    local okUI,errUI=pcall(function()
-        local W=WindUI:CreateWindow({Title="Eleons Helper",Folder="EleonsHub",Icon="solar:bolt-bold",IconSize=22,Size=UDim2.fromOffset(610,690),Resizable=true,SideBarWidth=150,HideSearchBar=true,Topbar={Height=44,ButtonsType="Mac"}})
-        S.window=W
-        local battle=W:Tab({Title="Battle",Icon="solar:swords-bold",Border=true}); battle:Section({Title="Smart battle assistant",Opened=true})
-        battle:Toggle({Title="Enable Eleons Helper",Desc="Master switch. Off means diagnostics only.",Value=C.Enabled,Callback=function(v) C.Enabled=v and true or false; save(); note(C.Enabled and "Helper enabled" or "Helper paused") end})
-        battle:Toggle({Title="Auto Battle",Desc="Chooses only entries from the game’s legal choice list and submits through the normal ClientBattleSession.",Value=C.AutoBattle,Callback=function(v) C.AutoBattle=v and true or false; save(); note("AutoBattle "..tostring(C.AutoBattle)) end})
-        battle:Toggle({Title="Auto Catch",Desc="Uses a catch item when the heuristic readiness reaches the goal.",Value=C.AutoCatch,Callback=function(v) C.AutoCatch=v and true or false; save() end})
-        battle:Toggle({Title="Smart Switch",Desc="Only switch when low HP and a healthy bench Eleon has meaningfully better estimated power against the current opponent.",Value=C.SmartSwitch,Callback=function(v) C.SmartSwitch=v and true or false; save() end})
-        battle:Toggle({Title="Boss Mode",Desc="More conservative scoring and no automatic catching in boss battles.",Value=C.BossMode,Callback=function(v) C.BossMode=v and true or false; save() end})
-        battle:Toggle({Title="Auto Heal",Desc="Use the best legal healing item at low HP when available.",Value=C.AutoHeal,Callback=function(v) C.AutoHeal=v and true or false; save() end})
-        S.pBattle=battle:Paragraph({Title="Live battle",Desc="Loading…"})
-        local target=W:Tab({Title="Wanted",Icon="solar:star-bold",Border=true}); target:Section({Title="Encounter preferences",Opened=true})
-        target:Paragraph({Title="How species selection works",Desc="Add species names you want. If the wanted list is empty, Auto Catch accepts any species. Wanted entries persist to EleonsHub_options.json. Catch readiness is a heuristic: (1 - enemy HP fraction) × 100, not an official catch probability."})
-        target:Button({Title="Want current opponent",Desc="Add the species shown in the current battle to the wanted list.",Callback=function() local v=S.view; local s=current(); if not s or not v or not v.Phase or v.Phase=="ended" then note("No active opponent to add") return end; local seen={}; for _,e in pairs(v.Eleons) do local seat=e.Seat; if seat and s.Seat and tostring(seat)~=tostring(s.Seat) and e.Species and not seen[e.Species] then seen[e.Species]=true; addWanted(e.Species) end end end})
-        target:Button({Title="Clear wanted list",Desc="Empty the list so any species becomes a catch target.",Callback=clearWanted})
-        target:Button({Title="Cycle catch readiness goal",Desc="15 → 25 → 35 → 50 → 65 → 15 percent.",Callback=function() local goals={15,25,35,50,65}; local nextGoal=15; for _,g in ipairs(goals) do if g==tonumber(C.CatchThreshold) then nextGoal=goals[(table.find(goals,g)%#goals)+1]; break end end; C.CatchThreshold=nextGoal; save(); note("Catch readiness goal: "..nextGoal.."%") end})
-        target:Toggle({Title="Auto Run Undesired",Desc="If the wanted list is non-empty and the encounter is not wanted and running is legal, choose Run.",Value=C.AutoRunUndesired,Callback=function(v) C.AutoRunUndesired=v and true or false; save() end})
-        target:Toggle({Title="Catch Shiny",Desc="Treat shiny encounters as wanted even when not listed.",Value=C.CatchShiny,Callback=function(v) C.CatchShiny=v and true or false; save() end})
-        S.pWanted=target:Paragraph({Title="Wanted species",Desc="Loading…"})
-        local comp=W:Tab({Title="Team",Icon="solar:ranking-bold",Border=true}); comp:Section({Title="Eleon comparison",Opened=true}); S.pCompare=comp:Paragraph({Title="Owned Eleons",Desc="Loading…"})
-        local inv=W:Tab({Title="Inventory",Icon="solar:bag-smile-bold",Border=true}); inv:Section({Title="Inventory and equipment advisor",Opened=true}); S.pInventory=inv:Paragraph({Title="Snapshot",Desc="Loading…"})
-        local utility=W:Tab({Title="Utilities",Icon="solar:widget-bold",Border=true}); utility:Section({Title="Astral World helper",Opened=true}); S.pAstral=utility:Paragraph({Title="Astral progress",Desc="Loading…"}); utility:Section({Title="Lobby, incubator, crafting and quests",Opened=true}); S.pUtility=utility:Paragraph({Title="Advisor snapshot",Desc="Loading…"})
-        local diag=W:Tab({Title="Diagnostics",Icon="solar:bug-bold",Border=true}); diag:Section({Title="Live diagnostics",Opened=true}); S.pLog=diag:Paragraph({Title="Autopilot trail",Desc="Starting…"}); diag:Paragraph({Title="Scope",Desc="Battle actions are validated through the game’s own legal choices. Advisors are read-only. Real-money purchases, gifts, trades and unverified lobby claims are deliberately excluded."})
-    end)
-    if not okUI then S.uiError=tostring(errUI); note("UI error: "..tostring(errUI)) end
-else note("WindUI could not load; automation and log files still run.") end
+-- ---------- Lightweight native panel (no WindUI download, no heavy Fusion tree) ----------
+-- WindUI was unreliable after hot reloads in this executor and its 1,000+ node
+-- tree contributed to lag. This panel uses ordinary Roblox GUI instances,
+-- initializes once, and never rebuilds itself.
+-- Do not call PlayerData or pcall here: those accesses yielded in Potassium
+-- and forfeited this thread's Instance capability before the panel was built.
+-- Build the complete panel first, then fill it from its Refresh button.
+local initial={
+    battle="Battle status: idle. Use Refresh snapshot on Diagnostics to update this panel after enabling controls.",
+    compare="Open Refresh snapshot on Diagnostics to load the Eleon comparison from live PlayerData.",
+    inventory="Open Refresh snapshot on Diagnostics to load current bag stacks and equipment counts.",
+    astral="Open Refresh snapshot on Diagnostics to load Astral World progress.",
+    utility="Open Refresh snapshot on Diagnostics to load lobby, incubator, crafting and mail counts.",
+    wanted="Wanted list is persisted; open Refresh snapshot on Diagnostics to view current goal and list.",
+    trail="Ready. Accepted: 0. Choose Diagnostic Refresh after playing to read the latest action trail.",
+}
+do
+    local okUi,uiErr=xpcall(function()
+        local gui=Instance.new("ScreenGui")
+        gui.Name="EleonsHelperPanel"; gui.ResetOnSpawn=false; gui.DisplayOrder=50; gui.Parent=UIPARENT; S.window=gui
+        local win=Instance.new("Frame"); win.Name="Window"; win.AnchorPoint=Vector2.new(0.5,0.5); win.Position=UDim2.new(0.77,0,0.5,0); win.Size=UDim2.fromOffset(700,735); win.BackgroundColor3=Color3.fromRGB(22,23,30); win.BackgroundTransparency=0.03; win.BorderSizePixel=0; win.Parent=gui
+        local corner=Instance.new("UICorner"); corner.CornerRadius=UDim.new(0,10); corner.Parent=win
+        local stroke=Instance.new("UIStroke"); stroke.Color=Color3.fromRGB(75,78,96); stroke.Transparency=0.15; stroke.Parent=win
+        local title=Instance.new("TextLabel"); title.BackgroundTransparency=1; title.Position=UDim2.fromOffset(16,8); title.Size=UDim2.new(1,-70,0,36); title.Font=Enum.Font.GothamBold; title.TextSize=18; title.TextXAlignment=Enum.TextXAlignment.Left; title.TextColor3=Color3.fromRGB(242,243,250); title.Text="Eleons Helper  "..S.version.."  ·  "..S.attached; title.Parent=win
+        local close=Instance.new("TextButton"); close.AnchorPoint=Vector2.new(1,0); close.Position=UDim2.new(1,-10,0,8); close.Size=UDim2.fromOffset(32,30); close.BackgroundColor3=Color3.fromRGB(54,35,43); close.TextColor3=Color3.fromRGB(255,170,185); close.Text="×"; close.TextSize=22; close.Font=Enum.Font.GothamBold; close.Parent=win
+        local cc=Instance.new("UICorner"); cc.CornerRadius=UDim.new(0,6); cc.Parent=close
+        close.Activated:Connect(function() S.running=false; if api and api.stop then task.defer(api.stop) end end)
+        local side=Instance.new("Frame"); side.Position=UDim2.fromOffset(10,52); side.Size=UDim2.fromOffset(126,673); side.BackgroundColor3=Color3.fromRGB(29,31,41); side.BorderSizePixel=0; side.Parent=win
+        local sc=Instance.new("UICorner"); sc.CornerRadius=UDim.new(0,8); sc.Parent=side
+        local sl=Instance.new("UIListLayout"); sl.Padding=UDim.new(0,7); sl.Parent=side
+        local sp=Instance.new("UIPadding"); sp.PaddingTop=UDim.new(0,10); sp.PaddingLeft=UDim.new(0,7); sp.PaddingRight=UDim.new(0,7); sp.Parent=side
+        local pages={}; local pageButtons={}; local selectPage
+        local function makePage(name,order)
+            local p=Instance.new("ScrollingFrame"); p.Name=name; p.Position=UDim2.fromOffset(148,52); p.Size=UDim2.new(1,-158,1,-62); p.BackgroundTransparency=1; p.BorderSizePixel=0; p.ScrollBarThickness=5; p.ScrollBarImageColor3=Color3.fromRGB(100,104,130); p.CanvasSize=UDim2.new(0,0,0,0); p.AutomaticCanvasSize=Enum.AutomaticSize.Y; p.Visible=false; p.Parent=win
+            local lay=Instance.new("UIListLayout"); lay.Padding=UDim.new(0,8); lay.SortOrder=Enum.SortOrder.LayoutOrder; lay.Parent=p
+            local pad=Instance.new("UIPadding"); pad.PaddingLeft=UDim.new(0,4); pad.PaddingRight=UDim.new(0,10); pad.PaddingTop=UDim.new(0,4); pad.PaddingBottom=UDim.new(0,20); pad.Parent=p
+            pages[name]=p
+            local b=Instance.new("TextButton"); b.LayoutOrder=order; b.Size=UDim2.new(1,0,0,34); b.BackgroundColor3=Color3.fromRGB(37,40,53); b.TextColor3=Color3.fromRGB(224,227,239); b.Font=Enum.Font.GothamMedium; b.TextSize=14; b.Text=name; b.Parent=side
+            local bc=Instance.new("UICorner"); bc.CornerRadius=UDim.new(0,6); bc.Parent=b
+            b.Activated:Connect(function() local ok,e=pcall(selectPage,name); if not ok then note("Tab error: "..tostring(e)) end end); pageButtons[name]=b
+        end
+        selectPage=function(name)
+            for n,p in pairs(pages) do p.Visible=(n==name); pageButtons[n].BackgroundColor3=(n==name and Color3.fromRGB(75,105,190) or Color3.fromRGB(37,40,53)) end
+        end
+        local function heading(p,txt) local l=Instance.new("TextLabel"); l.BackgroundTransparency=1; l.Size=UDim2.new(1,-8,0,25); l.Font=Enum.Font.GothamBold; l.TextSize=16; l.TextXAlignment=Enum.TextXAlignment.Left; l.TextColor3=Color3.fromRGB(187,205,255); l.Text=txt; l.LayoutOrder=#p:GetChildren()+1; l.Parent=p; return l end
+        local function para(p,txt,color) local l=Instance.new("TextLabel"); l.BackgroundTransparency=1; l.Size=UDim2.new(1,-8,0,0); l.AutomaticSize=Enum.AutomaticSize.Y; l.TextWrapped=true; l.Font=Enum.Font.Gotham; l.TextSize=14; l.TextXAlignment=Enum.TextXAlignment.Left; l.TextYAlignment=Enum.TextYAlignment.Top; l.TextColor3=color or Color3.fromRGB(215,219,234); l.Text=txt; l.LayoutOrder=#p:GetChildren()+1; l.Parent=p; return l end
+        local function toggleButton(p,key,txt)
+            local b=Instance.new("TextButton"); b.Size=UDim2.new(1,-8,0,32); b.Font=Enum.Font.GothamMedium; b.TextSize=14; b.TextXAlignment=Enum.TextXAlignment.Left; b.LayoutOrder=#p:GetChildren()+1; b.Parent=p
+            local function paint() b.Text=(C[key] and "  [ ON ]   " or "  [ OFF ]  ")..txt; b.BackgroundColor3=C[key] and Color3.fromRGB(36,95,78) or Color3.fromRGB(45,47,60); b.TextColor3=C[key] and Color3.fromRGB(195,255,224) or Color3.fromRGB(205,209,226) end
+            b.Activated:Connect(function() C[key]=not C[key]; save(); note(txt.." "..tostring(C[key])); local pok,pe=pcall(paint); if not pok then note("Toggle paint failed: "..tostring(pe)) end; S.refreshRequested=true end); paint(); return b
+        end
+        local function actionButton(p,txt,callback)
+            local b=Instance.new("TextButton"); b.Size=UDim2.new(1,-8,0,32); b.BackgroundColor3=Color3.fromRGB(50,57,82); b.TextColor3=Color3.fromRGB(221,228,255); b.Font=Enum.Font.GothamMedium; b.TextSize=14; b.Text=txt; b.LayoutOrder=#p:GetChildren()+1; b.Parent=p
+            b.Activated:Connect(function() local ok,e=pcall(callback); if not ok then note("UI action failed: "..tostring(e)) end; S.refreshRequested=true end); return b
+        end
+        makePage("Battle",1); makePage("Wanted",2); makePage("Team",3); makePage("Inventory",4); makePage("Utilities",5); makePage("Diagnostics",6)
+        local bp=pages.Battle; heading(bp,"Smart battle controls"); heading(bp,"Fast settings")
+        toggleButton(bp,"Enabled","Enable Eleons Helper (master)"); toggleButton(bp,"AutoBattle","Auto Battle — legal choices only"); toggleButton(bp,"AutoCatch","Auto Catch — by readiness goal"); toggleButton(bp,"SmartSwitch","Smart Switch — strongest bench matchup"); toggleButton(bp,"AutoHeal","Auto Heal — legal healing item"); toggleButton(bp,"BossMode","Boss Mode — conservative")
+        para(bp,"Battle action uses only the game's current legal choice. Auto Battle does nothing unless ENABLE is ON and AUTO BATTLE is ON.",Color3.fromRGB(150,157,181))
+        S.uiBattle=para(bp,initial.battle or initial.all)
+        local wp=pages.Wanted; heading(wp,"Encounter preferences")
+        para(wp,"Wanted controls the catch goal. Empty list = any species. Catch readiness shown is (1 - enemy HP fraction) × 100, a heuristic goal — not official catch odds. Perks: shiny preference. Running uses only the game's legal Run choice.")
+        toggleButton(wp,"AutoRunUndesired","Auto Run Undesired"); toggleButton(wp,"CatchShiny","Catch Shiny")
+        actionButton(wp,"Add current opponent to wanted",function() local s=S.session or current(); local v=s and s.LatestView(); if not s or not v or not v.Phase or v.Phase=="ended" then note("No active opponent to add") return end; local seen={}; for _,e in pairs(v.Eleons) do if e.Seat and s.Seat and tostring(e.Seat)~=tostring(s.Seat) and e.Species and not seen[e.Species] then seen[e.Species]=true; addWanted(e.Species) end end end)
+        actionButton(wp,"Clear wanted list (make all wanted)",clearWanted)
+        actionButton(wp,"Cycle catch readiness goal",function() local goals={15,25,35,50,65}; local n=15; for _,g in ipairs(goals) do if g==tonumber(C.CatchThreshold) then n=goals[(table.find(goals,g)%#goals)+1]; break end end; C.CatchThreshold=n; save(); note("Catch readiness goal: "..n.."%") end)
+        S.uiWanted=para(wp,initial.wanted or initial.all)
+        local tp=pages.Team; heading(tp,"Eleon comparison — read-only"); S.uiCompare=para(tp,initial.compare or initial.all)
+        local ip=pages.Inventory; heading(ip,"Inventory and equipment advisor — read-only"); S.uiInventory=para(ip,initial.inventory or initial.all)
+        local up=pages.Utilities; heading(up,"Astral World helper"); S.uiAstral=para(up,initial.astral or initial.all); heading(up,"Lobby · incubator · crafting · quests"); S.uiUtility=para(up,initial.utility or initial.all)
+        local dp=pages.Diagnostics; heading(dp,"Diagnostic trail (updated when you press Refresh)"); S.uiLog=para(dp,initial.trail or initial.all)
+        actionButton(dp,"Refresh diagnostic snapshot",function() S.uiBattle.Text=(S.battleText or "No active battle").." | "..tostring(S.decision or "—").." | master "..tostring(C.Enabled).." auto "..tostring(C.AutoBattle).." catch "..tostring(C.AutoCatch); S.uiWanted.Text="Wanted: "..(#C.Wanted==0 and "ANY species" or table.concat(C.Wanted,", ")).." | goal "..tostring(C.CatchThreshold).."%"; S.uiCompare.Text=compareText(); S.uiInventory.Text=inventoryText(); S.uiAstral.Text=astralText(); S.uiUtility.Text=utilityText(); S.uiLog.Text="Accepted "..S.accepted.." | refused "..S.refused.." | "..tostring(S.decision or "—").."\n"..table.concat(S.history,"\n",1,math.min(#S.history,10)) end)
+        para(dp,"Scope: automatic battle actions use the game's legal choice list and normal session submission. Advisors are read-only. Real-money purchases, gifts, trades and unverified lobby claims are deliberately excluded. This lightweight panel replaces the heavy WindUI window to fix lag.",Color3.fromRGB(150,157,181))
+        S.uiLabels={Battle=S.uiBattle,Wanted=S.uiWanted,Compare=S.uiCompare,Inventory=S.uiInventory,Astral=S.uiAstral,Utility=S.uiUtility,Log=S.uiLog}
+        selectPage("Battle")
+    end,function(e) return tostring(e).."\n"..debug.traceback("",2) end)
+    if not okUi then S.uiError=tostring(uiErr); note("UI error: "..tostring(uiErr)); if S.window then pcall(function() S.window:Destroy() end); S.window=nil end end
+end
 
-local api={running=true,config=C,state=S,stop=function() S.running=false; if S.window then pcall(function() S.window:Destroy() end) end; if getgenv().EleonsHub==api then getgenv().EleonsHub=nil end end,_debug={buildInput=buildInput,decideSlot=decideSlot,wanted=wanted,addWanted=addWanted,compareText=compareText,inventoryText=inventoryText,astralText=astralText,utilityText=utilityText,typesOf=typesOf,effectiveness=effectiveness,skillPotential=skillPotential}}
+if not S.window then
+    S.running=false
+    for _,t in ipairs(S.threads) do pcall(task.cancel,t) end
+    S.threads={}
+    getgenv().EleonsHubLastError=S.uiError or "Native panel was not created"
+    getgenv().EleonsHub=nil
+    return
+end
+
+local api
+api={running=true,config=C,state=S,stop=function()
+    S.running=false
+    for _,t in ipairs(S.threads) do pcall(task.cancel,t) end
+    S.threads={}
+    if S.uiThread and S.uiThread~=coroutine.running() then pcall(task.cancel,S.uiThread) end
+    if S.window then pcall(function() S.window:Destroy() end) end
+    local g=getgenv()
+    if type(g.EleonsHub)=="table" and (g.EleonsHub==api or g.EleonsHub.state==S) then g.EleonsHub=nil end
+end,_debug={buildInput=buildInput,decideSlot=decideSlot,wanted=wanted,addWanted=addWanted,compareText=compareText,inventoryText=inventoryText,astralText=astralText,utilityText=utilityText,typesOf=typesOf,effectiveness=effectiveness,skillPotential=skillPotential}}
 getgenv().EleonsHub=api
 note("Eleons Helper v"..S.version.." loaded in "..S.attached.." — master switch "..tostring(C.Enabled))
+-- Advisor descriptions are initialised once on this executor thread. The
+-- lightweight battle worker only submits legal actions and appends its trail
+-- to EleonsHub_trail.log; no per-frame GUI rendering or window rebuilding.
