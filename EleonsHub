@@ -6,7 +6,7 @@ local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpSer
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,Wanted={}}
-local S={running=true,version="0.3.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.4.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -302,12 +302,43 @@ end
 -- Do not call PlayerData or pcall here: those accesses yielded in Potassium
 -- and forfeited this thread's Instance capability before the panel was built.
 -- Build the complete panel first, then fill it from its Refresh button.
+-- Read the game's own visible quest HUD (not a guessed quest remote).
+local function captureQuestText()
+    local ok,res=pcall(function()
+        local pg=game.Players.LocalPlayer:FindFirstChild("PlayerGui")
+        local hud=pg and pg:FindFirstChild("MainHud")
+        local tracker=hud and hud:FindFirstChild("MainHudRoot",true)
+        tracker=tracker and tracker:FindFirstChild("QuestTracker",true)
+        local sections=tracker and tracker:FindFirstChild("Sections")
+        if not sections then return "Quest tracker: HUD is not currently visible." end
+        local out={}
+        for _,section in ipairs(sections:GetChildren()) do
+            local slide=section:FindFirstChild("Slide")
+            local titleLabel=slide and slide:FindFirstChild("Title")
+            local category=titleLabel and tostring(titleLabel.Text) or tostring(section.Name)
+            local lines={}; local seen={[category]=true}
+            if slide then
+                for _,d in ipairs(slide:GetDescendants()) do
+                    if d:IsA("TextLabel") and d.Visible and (d.Name=="Title" or d.Name=="Line" or d.Name=="HintText" or (d.Name=="Text" and d.Parent and d.Parent.Name=="Line")) then
+                        local t=tostring(d.Text):gsub("<[^>]+>",""):gsub("%s+"," "):gsub("^%s+",""):gsub("%s+$","")
+                        if #t>0 and not seen[t] then seen[t]=true; lines[#lines+1]=t end
+                    end
+                end
+            end
+            if #lines>0 then out[#out+1]=category.."\n  "..table.concat(lines,"\n  ") end
+        end
+        if #out==0 then return "Quest tracker: no active visible quests." end
+        return "Quest tracker (live HUD, read-only):\n"..table.concat(out,"\n")
+    end)
+    return ok and res or ("Quest tracker unavailable: "..tostring(res))
+end
+S.questText=captureQuestText()
 local initial={
     battle="Master "..tostring(C.Enabled).." | AutoBattle "..tostring(C.AutoBattle).." | AutoCatch "..tostring(C.AutoCatch).." | goal "..tostring(C.CatchThreshold).."%",
     compare=(S.cache and S.cache.compare) or "Advisor snapshot not ready. Press Refresh snapshot on Diagnostics.",
     inventory=(S.cache and S.cache.inventory) or "Inventory snapshot not ready. Press Refresh snapshot on Diagnostics.",
     astral=(S.cache and S.cache.astral) or "Astral snapshot not ready. Press Refresh snapshot on Diagnostics.",
-    utility=(S.cache and S.cache.utility) or "Utility snapshot not ready. Press Refresh snapshot on Diagnostics.",
+    utility=((S.cache and S.cache.utility) or "Utility snapshot not ready. Press Refresh snapshot on Diagnostics.").."\n\n"..S.questText,
     wanted="Wanted: "..(#C.Wanted==0 and "ANY species" or table.concat(C.Wanted,", ")).." | readiness goal "..tostring(C.CatchThreshold).."% | run undesired "..tostring(C.AutoRunUndesired),
     trail="Accepted "..S.accepted.." | refused "..S.refused.."\n"..table.concat(S.history,"\n",1,math.min(#S.history,8)),
 }
@@ -400,7 +431,8 @@ do
             if cache.compare then S.uiCompare.Text=cache.compare end
             if cache.inventory then S.uiInventory.Text=cache.inventory end
             if cache.astral then S.uiAstral.Text=cache.astral end
-            if cache.utility then S.uiUtility.Text=cache.utility end
+            S.questText=captureQuestText()
+            if cache.utility then S.uiUtility.Text=cache.utility.."\n\n"..S.questText end
             S.uiLog.Text="Accepted "..S.accepted.." | refused "..S.refused.." | "..tostring(S.decision or "—").."\n"..table.concat(S.history,"\n",1,math.min(#S.history,10))
         end
         S.refreshSnapshot=refreshSnapshotText
