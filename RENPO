@@ -11,7 +11,7 @@ local HttpService=game:GetService("HttpService")
 local OPTIONS="RenpoAuto_options.json"; local C={enabled=true,fastCombat=true,payDirtCredit=true,strategy="void",webhookURL=""}
 local TRAIL_FILE="RenpoAuto_trail.log"
 pcall(function() local d=game:GetService("HttpService"):JSONDecode(readfile(OPTIONS)); if type(d)=="table" then for k in pairs(C) do if type(d[k])==type(C[k]) then C[k]=d[k] end end end end)
-local S={running=true,last="Starting…",actions=0,plays=0,endTurns=0,rooms=0,rewards=0,errors=0,seq=0,mode="?",floor=0,hp=0,maxHp=0,gold=0,turn=0,energy=0,hand=0,incoming=0,lastActAt=0,history={},webhookStatus="Webhook off",calc=nil,plan="Waiting for battle…",webhookBattleCounter=0,webhookTotalBattles=0}
+local S={running=true,last="Starting…",actions=0,plays=0,endTurns=0,rooms=0,rewards=0,errors=0,seq=0,mode="?",floor=0,hp=0,maxHp=0,gold=0,turn=0,energy=0,hand=0,incoming=0,lastActAt=0,history={},webhookStatus="Webhook off",calc=nil,plan="Waiting for battle…",webhookBattleCounter=0,webhookTotalBattles=0,watchSig=nil,watchSince=nil,stuckActive=false,stuckAlertSig=nil}
 local SESSION=tostring(LP.UserId).."-auto-"..tostring(os.time())
 local PlayerGui=LP:WaitForChild("PlayerGui")
 if type(C.autoLobby)~="boolean" then C.autoLobby=true end
@@ -93,6 +93,34 @@ local function runSnapshot(st,title,completedInCycle)
     }
     if type(st.runId)=="string" and st.runId~="" then lines[#lines+1]="-# Run `"..st.runId:sub(1,54).."`" end
     return table.concat(lines,"\n")
+end
+local STUCK_SECONDS=14
+local function progressSignature(st)
+    local parts={tostring(st.mode or "?"),tostring(st.floor or "?"),tostring(st.hp or "?"),tostring(st.gold or "?"),tostring(st.act or "?")}
+    local b=type(st.battle)=="table" and st.battle or nil
+    if b then
+        parts[#parts+1]="turn="..tostring(b.turn).." energy="..tostring(b.energy).." playerTurn="..tostring(b.playerTurn)
+        parts[#parts+1]="hand="
+        for _,c in ipairs(b.hand or {}) do parts[#parts+1]=tostring(c.instanceId or c.name or "?").."," end
+        parts[#parts+1]="enemies="
+        for _,e in ipairs(b.enemies or {}) do parts[#parts+1]=tostring(e.index)..":"..tostring(e.hp)..":"..tostring(e.block)..":"..tostring(type(e.status)=="table" and e.status.void or 0).."," end
+    else
+        -- Non-battle screens (events, rewards, lobby transitions) use the
+        -- server's revision plus the pending screen's own identifiers.
+        parts[#parts+1]="rev="..tostring(st.serverRevision or "?")..":"..tostring(st.event and st.event.id or "")..":"..tostring(st.event and st.event.nodeId or "")..":"..tostring(st.reward and st.reward.source or "")
+    end
+    return table.concat(parts,"|")
+end
+local function reportStuck(st,reason)
+    if not C.enabled or S.stuckActive then return end
+    if type(C.webhookURL)~="string" or C.webhookURL=="" then return end
+    S.stuckActive=true; S.stuckAlertSig=tostring(st.mode).."|"..tostring(reason)
+    local content=runSnapshot(st,"⚠ AUTOPILOT STUCK — ACTION NEEDED",S.webhookBattleCounter or 0)
+        .."\n**Reason:** "..tostring(reason)
+        .."\n**Blocking mode:** `"..tostring(st.mode or "?").."`   •   **Last action:** "..tostring(S.last)
+        .."\n**Recovery:** autopilot is still enabled and retrying. If this is a screen or prompt with no handler yet, it needs to be added before the bot can continue."
+    queueWebhook(content)
+    note("STUCK webhook queued: "..tostring(reason))
 end
 if type(C.webhookURL)=="string" and C.webhookURL~="" then S.webhookStatus="Configured — ready" end
 local function clone(t) if type(t)~="table" then return t end local r={}; for k,v in pairs(t) do r[k]=clone(v) end return r end
@@ -1079,7 +1107,10 @@ local function chooseRestPlan(st)
 end
 
 local function step()
-    if not C.enabled then S.last="Paused by toggle."; return end
+    if not C.enabled then
+        S.last="Paused by toggle."; S.watchSig=nil; S.watchSince=os.clock(); S.stuckActive=false; S.stuckAlertSig=nil
+        return
+    end
     local st=R.GetState:InvokeServer(); if type(st)~="table" then return end
     local prevMode,prevHp=S.mode,S.hp
     S.mode=tostring(st.mode); S.floor=tonumber(st.floor) or 0; S.act=st.act or S.act; S.hp=tonumber(st.hp) or 0; S.maxHp=tonumber(st.maxHp) or 0; S.gold=tonumber(st.gold) or 0
@@ -1107,6 +1138,14 @@ local function step()
     if prevMode=="setup" and S.mode=="map" then
         S.webhookBattleCounter=0; S.webhookTotalBattles=0
         queueWebhook(runSnapshot(st,"NEW RUN STARTED",0))
+    end
+    -- Webhook watchdog: detect a missing screen handler or an action loop that
+    -- sends requests but never changes the server's gameplay state.
+    local now=os.clock(); local sig=progressSignature(st)
+    if S.watchSig~=sig then
+        S.watchSig=sig; S.watchSince=now; S.stuckActive=false; S.stuckAlertSig=nil
+    elseif now-(S.watchSince or now)>=STUCK_SECONDS then
+        reportStuck(st,string.format("No meaningful state progress for %d seconds while autopilot is enabled.",STUCK_SECONDS))
     end
     if os.clock()-S.lastActAt<0.85 then return end
     if S.lastUiAt and os.clock()-S.lastUiAt<3 then return end
@@ -1334,7 +1373,10 @@ local function step()
         elseif type(rz)=="table" and rz.pending==true and rzPaid then
             send("ResurrectionChoice",{runId=rz.runId,offerId=rz.offerId,choice="decline"}); note("Game over: refuse paid resurrection ("..tostring(rz.label)..")")
         else send("RetryRun",{}); note("Run ended at floor "..tostring(st.floor).." — RetryRun") end
-    else S.last="Mode '"..tostring(st.mode).."' needs handler." end
+    else
+        S.last="Mode '"..tostring(st.mode).."' needs handler."
+        reportStuck(st,"Unsupported mode '"..tostring(st.mode).."' — no action handler is implemented for this screen.")
+    end
 end
 
 local function setStrategy(v)
@@ -1392,7 +1434,7 @@ local dashOk,dashErr=pcall(function()
     local function lab(name,text,size,color,font,height)
         ord=ord+1; local l=Instance.new("TextLabel"); l.Name="RD_"..name; l.LayoutOrder=ord; l.Size=UDim2.new(1,0,0,height or 22); l.AutomaticSize=Enum.AutomaticSize.Y; l.RichText=false; l.BackgroundTransparency=1; l.TextWrapped=true; l.TextXAlignment=Enum.TextXAlignment.Left; l.TextYAlignment=Enum.TextYAlignment.Top; l.Font=font or Enum.Font.Gotham; l.TextSize=size; l.TextColor3=color or Color3.fromRGB(225,231,244); l.Text=text; l.Parent=frame; S.dash[name]=l; return l
     end
-    lab("Heading","RENPŌ  /  STRATEGY MONITOR  /  v0.4.1",13,Color3.fromRGB(130,224,201),Enum.Font.GothamBold,20)
+    lab("Heading","RENPŌ  /  STRATEGY MONITOR  /  v0.4.2",13,Color3.fromRGB(130,224,201),Enum.Font.GothamBold,20)
     lab("Status","RUNNING   •   Starting…",16,Color3.fromRGB(241,245,255),Enum.Font.GothamBold,24)
     lab("Stats","Loading run state…",14,Color3.fromRGB(174,188,212),Enum.Font.GothamMedium,46)
     lab("CalcTitle","CURRENT CALCULATION",12,Color3.fromRGB(130,224,201),Enum.Font.GothamBold,20)
@@ -1449,7 +1491,7 @@ local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pSt
     end) end end end)
 local dashThread=task.spawn(function() while S.running do task.wait(0.2); pcall(function()
     if not S.dashHeading then return end
-    S.dashHeading.Text="RENPŌ  /  STRATEGY MONITOR  /  v"..tostring(getgenv().RenpoAuto and getgenv().RenpoAuto.version or "0.4.1")
+    S.dashHeading.Text="RENPŌ  /  STRATEGY MONITOR  /  v"..tostring(getgenv().RenpoAuto and getgenv().RenpoAuto.version or "0.4.2")
     S.dashStatus.Text=(C.enabled and "RUNNING" or "PAUSED").."   •   "..(C.strategy=="void" and "VOID EXECUTION" or "BALANCED")..(S.errors>0 and ("   •   Errors: "..tostring(S.errors)) or "")
     S.dashStats.Text=string.format("Mode %s  •  Act %s  •  Floor %s  •  Gold %s\nHP %s/%s  •  Energy %s  •  Hand %s  •  Predicted incoming: %s",tostring(S.mode),tostring(S.act or "?"),tostring(S.floor),tostring(S.gold),tostring(S.hp),tostring(S.maxHp),tostring(S.energy),tostring(S.hand),tostring(S.incoming))
     local c=S.calc
@@ -1474,4 +1516,4 @@ local dashThread=task.spawn(function() while S.running do task.wait(0.2); pcall(
     if S.dashRestoreButton then S.dashRestoreButton.Text="RENPO  >  "..(C.enabled and "RUNNING" or "PAUSED").."\nDrag to move  •  Click to restore" end
 end) end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); pcall(task.cancel,dashThread); if S.window then pcall(function() S.window:Destroy() end) end; if S.dashboardGui then pcall(function() S.dashboardGui:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.4.1",setStrategy=setStrategy,setWebhookURL=setWebhookURL,_debug={send=send,queueWebhook=queueWebhook,runSnapshot=runSnapshot,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,voidIntentValue=voidIntentValue,activeSummoners=activeSummoners,isSummonedUnit=isSummonedUnit,nextRoomIsBoss=nextRoomIsBoss,chooseRestPlan=chooseRestPlan,cardUpgradeCost=cardUpgradeCost,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.4.2",setStrategy=setStrategy,setWebhookURL=setWebhookURL,_debug={send=send,queueWebhook=queueWebhook,runSnapshot=runSnapshot,progressSignature=progressSignature,reportStuck=reportStuck,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,voidIntentValue=voidIntentValue,activeSummoners=activeSummoners,isSummonedUnit=isSummonedUnit,nextRoomIsBoss=nextRoomIsBoss,chooseRestPlan=chooseRestPlan,cardUpgradeCost=cardUpgradeCost,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
