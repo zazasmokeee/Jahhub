@@ -105,9 +105,18 @@ local function progressSignature(st)
         parts[#parts+1]="enemies="
         for _,e in ipairs(b.enemies or {}) do parts[#parts+1]=tostring(e.index)..":"..tostring(e.hp)..":"..tostring(e.block)..":"..tostring(type(e.status)=="table" and e.status.void or 0).."," end
     else
-        -- Non-battle screens (events, rewards, lobby transitions) use the
-        -- server's revision plus the pending screen's own identifiers.
-        parts[#parts+1]="rev="..tostring(st.serverRevision or "?")..":"..tostring(st.event and st.event.id or "")..":"..tostring(st.event and st.event.nodeId or "")..":"..tostring(st.reward and st.reward.source or "")
+        -- Non-battle progress: use screen content, not serverRevision alone.
+        -- Rejected actions can bump the revision, which made a spam loop look
+        -- like progress and prevented the stuck watchdog from firing.
+        local ev=type(st.event)=="table" and st.event or {}
+        local rw=type(st.reward)=="table" and st.reward or {}
+        local rs=type(st.restSite)=="table" and st.restSite or {}
+        local used={}; for k,v in pairs(rs.usedActions or {}) do if v then used[#used+1]=tostring(k) end end; table.sort(used)
+        local avail={}; for k,v in pairs((type(st.map)=="table" and st.map.available) or {}) do avail[#avail+1]=tostring(v or k) end; table.sort(avail)
+        parts[#parts+1]="deck="..#(st.deck or {}).." relics="..#(st.relics or {}).." gear="..#(st.inventoryGear or {})
+        parts[#parts+1]="event="..tostring(ev.id or "")..":"..tostring(ev.nodeId or "")..":"..tostring(ev.chosen or "")..":"..tostring(ev.resultText or "")..":"..tostring(ev.conveyorGrabs or "")..":"..tostring(type(ev.conveyorDish)=="table" and tostring(ev.conveyorDish[1] or "") or "")
+        parts[#parts+1]="reward="..tostring(rw.takenCard or "")..":"..tostring(rw.takenGold or "")..":"..tostring(rw.takenRelic or "")..":"..tostring(rw.source or "")
+        parts[#parts+1]="rest="..table.concat(used,",").." map="..tostring(type(st.map)=="table" and st.map.floor or "").."["..table.concat(avail,",").."]"
     end
     return table.concat(parts,"|")
 end
@@ -1144,7 +1153,7 @@ local function step()
     local now=os.clock(); local sig=progressSignature(st)
     if S.watchSig~=sig then
         S.watchSig=sig; S.watchSince=now; S.stuckActive=false; S.stuckAlertSig=nil
-    elseif now-(S.watchSince or now)>=STUCK_SECONDS then
+    elseif S.mode~="setup" and now-(S.watchSince or now)>=STUCK_SECONDS then
         reportStuck(st,string.format("No meaningful state progress for %d seconds while autopilot is enabled.",STUCK_SECONDS))
     end
     if os.clock()-S.lastActAt<0.85 then return end
@@ -1319,8 +1328,11 @@ local function step()
             if ev.chosen~=nil then send("LeaveEvent",{}); note("Event resolved ("..tostring(ev.chosen or ev.title)..") → proceed")
             else S.last="Event has no selectable choices." end
         else
-            local bestI,bestV=1,-1e9
+            local bestI,bestV=nil,-1e9
             for i,c in ipairs(choices) do
+                local cost=tonumber(c.cost or c.price or c.tixCost or c.goldCost)
+                local unavailable=c.locked==true or c.disabled==true or c.available==false or c.enabled==false or c.selectable==false or (c.lockedReason~=nil and tostring(c.lockedReason)~="") or (cost~=nil and cost>(tonumber(st.gold) or 0))
+                if not unavailable then
                 local txt=string.lower(tostring(c.label or "").." "..tostring(c.desc or "").." "..tostring(c.text or "")); local sc=0
                 -- Value collectible/quest eggs and seeds over consuming them.
                 -- Drakegg: "Take the Egg" must win instead of "Eat the Egg".
@@ -1336,8 +1348,21 @@ local function step()
                 if txt:find("lose") or txt:find("damage") or txt:find("curse") or txt:find("fight") or txt:find("enemy") then sc=sc-4 end
                 if c.effect=="max_hp" then sc=sc+12 end
                 if sc>bestV then bestV=sc; bestI=i end
+                end
             end
-            send("EventOption",{index=bestI}); note("Event "..tostring(ev.id)..": choose #"..bestI.." "..tostring(choices[bestI] and choices[bestI].label or ""))
+            if not bestI then
+                -- If every scored option is locked/unaffordable, prefer an explicit leave option.
+                for i,c in ipairs(choices) do
+                    local label=string.lower(tostring(c.label or ""))
+                    if c.effect=="leave_event" or label:find("leave",1,true) or label:find("back out",1,true) then bestI=i; break end
+                end
+            end
+            if bestI then
+                send("EventOption",{index=bestI}); note("Event "..tostring(ev.id)..": choose #"..bestI.." "..tostring(choices[bestI] and choices[bestI].label or "")..(bestV==-1e9 and " (locked/unaffordable options skipped)" or ""))
+            else
+                S.last="Event '"..tostring(ev.id).."' has no selectable choice in node '"..tostring(ev.nodeId).."'."
+                reportStuck(st,"Event '"..tostring(ev.id).."' has no unlocked, affordable choice and no leave option.")
+            end
         end
     elseif st.mode=="setup" then
         local ss=st.saveSummary or {}
@@ -1434,7 +1459,7 @@ local dashOk,dashErr=pcall(function()
     local function lab(name,text,size,color,font,height)
         ord=ord+1; local l=Instance.new("TextLabel"); l.Name="RD_"..name; l.LayoutOrder=ord; l.Size=UDim2.new(1,0,0,height or 22); l.AutomaticSize=Enum.AutomaticSize.Y; l.RichText=false; l.BackgroundTransparency=1; l.TextWrapped=true; l.TextXAlignment=Enum.TextXAlignment.Left; l.TextYAlignment=Enum.TextYAlignment.Top; l.Font=font or Enum.Font.Gotham; l.TextSize=size; l.TextColor3=color or Color3.fromRGB(225,231,244); l.Text=text; l.Parent=frame; S.dash[name]=l; return l
     end
-    lab("Heading","RENPŌ  /  STRATEGY MONITOR  /  v0.4.2",13,Color3.fromRGB(130,224,201),Enum.Font.GothamBold,20)
+    lab("Heading","RENPŌ  /  STRATEGY MONITOR  /  v0.4.3",13,Color3.fromRGB(130,224,201),Enum.Font.GothamBold,20)
     lab("Status","RUNNING   •   Starting…",16,Color3.fromRGB(241,245,255),Enum.Font.GothamBold,24)
     lab("Stats","Loading run state…",14,Color3.fromRGB(174,188,212),Enum.Font.GothamMedium,46)
     lab("CalcTitle","CURRENT CALCULATION",12,Color3.fromRGB(130,224,201),Enum.Font.GothamBold,20)
@@ -1491,7 +1516,7 @@ local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pSt
     end) end end end)
 local dashThread=task.spawn(function() while S.running do task.wait(0.2); pcall(function()
     if not S.dashHeading then return end
-    S.dashHeading.Text="RENPŌ  /  STRATEGY MONITOR  /  v"..tostring(getgenv().RenpoAuto and getgenv().RenpoAuto.version or "0.4.2")
+    S.dashHeading.Text="RENPŌ  /  STRATEGY MONITOR  /  v"..tostring(getgenv().RenpoAuto and getgenv().RenpoAuto.version or "0.4.3")
     S.dashStatus.Text=(C.enabled and "RUNNING" or "PAUSED").."   •   "..(C.strategy=="void" and "VOID EXECUTION" or "BALANCED")..(S.errors>0 and ("   •   Errors: "..tostring(S.errors)) or "")
     S.dashStats.Text=string.format("Mode %s  •  Act %s  •  Floor %s  •  Gold %s\nHP %s/%s  •  Energy %s  •  Hand %s  •  Predicted incoming: %s",tostring(S.mode),tostring(S.act or "?"),tostring(S.floor),tostring(S.gold),tostring(S.hp),tostring(S.maxHp),tostring(S.energy),tostring(S.hand),tostring(S.incoming))
     local c=S.calc
@@ -1516,4 +1541,4 @@ local dashThread=task.spawn(function() while S.running do task.wait(0.2); pcall(
     if S.dashRestoreButton then S.dashRestoreButton.Text="RENPO  >  "..(C.enabled and "RUNNING" or "PAUSED").."\nDrag to move  •  Click to restore" end
 end) end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); pcall(task.cancel,dashThread); if S.window then pcall(function() S.window:Destroy() end) end; if S.dashboardGui then pcall(function() S.dashboardGui:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.4.2",setStrategy=setStrategy,setWebhookURL=setWebhookURL,_debug={send=send,queueWebhook=queueWebhook,runSnapshot=runSnapshot,progressSignature=progressSignature,reportStuck=reportStuck,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,voidIntentValue=voidIntentValue,activeSummoners=activeSummoners,isSummonedUnit=isSummonedUnit,nextRoomIsBoss=nextRoomIsBoss,chooseRestPlan=chooseRestPlan,cardUpgradeCost=cardUpgradeCost,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.4.3",setStrategy=setStrategy,setWebhookURL=setWebhookURL,_debug={send=send,queueWebhook=queueWebhook,runSnapshot=runSnapshot,progressSignature=progressSignature,reportStuck=reportStuck,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,voidIntentValue=voidIntentValue,activeSummoners=activeSummoners,isSummonedUnit=isSummonedUnit,nextRoomIsBoss=nextRoomIsBoss,chooseRestPlan=chooseRestPlan,cardUpgradeCost=cardUpgradeCost,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
