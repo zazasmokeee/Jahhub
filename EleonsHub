@@ -6,7 +6,7 @@ local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpSer
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,Wanted={}}
-local S={running=true,version="0.2.9",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.3.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -65,10 +65,23 @@ local function utilityText()
     local d=data(); if not d then return "PlayerData not loaded." end
     local slots=count(d.hatchSlots); local instant=tonumber(d.instantHatches) or 0
     local mail=count(d.itemMail); local recipes=count(d.trackedRecipes)
-    local out={"Lobby status snapshot:","Incubator: "..slots.." occupied hatch slot(s); instant hatch items: "..instant..". Uncollected mail: "..mail.."."
+    local ready=0; local details={}; local now=os.time()
+    for index,slot in d.hatchSlots do
+        if type(slot)=="table" then
+            local nom=tonumber(index); if nom and nom>0 then
+                local at=tonumber(slot.readyAt) or 0; local egg=tostring(slot.egg or "egg")
+                if slot.unavailable then details[#details+1]="Slot "..nom..": unavailable egg/charm record"
+                elseif at>0 and at<=now then ready=ready+1; details[#details+1]="Slot "..nom..": "..egg.." READY to collect"
+                elseif at>now then details[#details+1]=string.format("Slot %d: %s ready in %ds",nom,egg,math.max(0,math.ceil(at-now)))
+                else details[#details+1]="Slot "..nom..": "..egg.." (no ready time)" end
+            end
+        end
+    end
+    local out={"Lobby status snapshot:","Incubator: "..slots.." occupied slot(s), "..ready.." ready now; instant-hatch credits: "..instant..". Uncollected mail: "..mail.."."
     ,"Crafting tracked recipes: "..recipes..". Crafting/shop recommendations need the in-game crafting screen visible; no purchase is made automatically."
     ,"Quest tracker: this build displays tracked progress from live quest screens when present; no quest state was in the PlayerData snapshot."
     ,"Lobby claim/incubator automation is intentionally not firing unverified purchases or claims in this test build."}
+    for i=1,math.min(#details,6) do out[#out+1]=details[i] end
     return table.concat(out,"\n")
 end
 
