@@ -5,6 +5,8 @@ if getgenv().RenpoAuto and type(getgenv().RenpoAuto.stop)=="function" then pcall
 local Players=game:GetService("Players"); local RS=game:GetService("ReplicatedStorage")
 local LP=Players.LocalPlayer; local R=RS.PraxDeckbuilder.Remotes
 local PS=LP.PlayerScripts; local APC=require(PS.ActionPayloadControls)
+local REST_HEAL_PERCENT=0.30
+pcall(function() local v=tonumber(require(RS.PraxDeckbuilder.Shared.Config).RestHealPercent); if v and v>0 then REST_HEAL_PERCENT=v end end)
 local OPTIONS="RenpoAuto_options.json"; local C={enabled=true,fastCombat=true,payDirtCredit=true,strategy="void"}
 local TRAIL_FILE="RenpoAuto_trail.log"
 pcall(function() local d=game:GetService("HttpService"):JSONDecode(readfile(OPTIONS)); if type(d)=="table" then for k in pairs(C) do if type(d[k])==type(C[k]) then C[k]=d[k] end end end end)
@@ -248,7 +250,46 @@ local function voidCardInfo(c)
     end
     local heal=0
     for n in desc:gmatch("heal%s+(%d+)") do heal=heal+(tonumber(n) or 0) end
-    return {cost=cost,dmg=dmg,block=block,equal=equal,flat=flat,heal=heal,draw=desc:find("draw",1,true)~=nil}
+    local channelN,channelType=0,nil
+    for n,kind in desc:gmatch("channel%s+(%d+)%s+(%a+)") do channelN=channelN+(tonumber(n) or 0); channelType=kind end
+    local evokeNext=0
+    if desc:find("evoke your next orb",1,true) or desc:find("evoke next orb",1,true) then
+        evokeNext=tonumber(desc:match("evoke your next orb%s*x%s*(%d+)")) or tonumber(desc:match("evoke your next orb%s+(%d+)")) or 1
+    end
+    return {cost=cost,dmg=dmg,block=block,equal=equal,flat=flat,heal=heal,draw=desc:find("draw",1,true)~=nil,channelN=channelN,channelType=channelType,evokeNext=evokeNext}
+end
+-- Dark orbs deal Void at end of turn (passive 4) and when evoked (8).
+-- Channeling into a full row evokes the oldest orb first. Simulate the orb
+-- queue for each ordering of the orb cards in a candidate hand subset.
+local function orbBaseState(b)
+    local root=type(b.orbs)=="table" and b.orbs or {}
+    local list={}
+    for _,o in ipairs(root.orbs or {}) do
+        if type(o)=="table" then list[#list+1]={id=tostring(o.id or o.name or ""):lower(),passive=tonumber(o.passive) or (o.id=="dark" and 4 or 0),evoke=tonumber(o.evoke) or (o.id=="dark" and 8 or 0)} end
+    end
+    local cap=tonumber(root.capacity) or #list; if cap<1 then cap=1 end
+    return list,cap
+end
+local function simulateOrbVoid(base,capacity,infos,order)
+    local list={}; for i,o in ipairs(base) do list[i]={id=o.id,passive=o.passive,evoke=o.evoke} end
+    local gained=0; local cap=math.max(1,capacity)
+    local function evokeFirst()
+        if #list>0 then local o=table.remove(list,1); if o.id=="dark" then gained=gained+(tonumber(o.evoke) or 8) end end
+    end
+    for _,idx in ipairs(order) do
+        local z=infos[idx]
+        for _=1,z.channelN or 0 do
+            while #list>=cap do evokeFirst() end
+            local kind=z.channelType or "dark"
+            list[#list+1]={id=kind,passive=(kind=="dark" and 4 or 0),evoke=(kind=="dark" and 8 or 0)}
+        end
+        if (z.evokeNext or 0)>0 and #list>0 then
+            local o=table.remove(list,1)
+            if o.id=="dark" then gained=gained+(tonumber(o.evoke) or 8)*z.evokeNext end
+        end
+    end
+    for _,o in ipairs(list) do if o.id=="dark" then gained=gained+(tonumber(o.passive) or 4) end end
+    return gained
 end
 local function voidTargetPlan(st,b,target)
     local rawHp=tonumber(target.hp) or 0; local startHp=math.max(0,rawHp)
@@ -264,9 +305,13 @@ local function voidTargetPlan(st,b,target)
     local n=#cards; local best={score=-math.huge,indices={},all=false}
     local alreadyDoomed=startVoid>=startHp and startHp>0
     local lowHp=hp<=maxHp*0.4
+    local baseOrbs,orbCapacity=orbBaseState(b)
+    local aliveTargets=0; for _,e in ipairs(b.enemies or {}) do if alive(e) then aliveTargets=aliveTargets+1 end end
+    aliveTargets=math.max(1,aliveTargets)
     local maskCount=1; for _=1,n do maskCount=maskCount*2 end
     for mask=0,maskCount-1 do
         local cost,dmg,eqRaw,flat,block,heal,count=0,0,0,0,0,0,0
+        local picked={}
         local ok=true
         local bit=1
         for i=1,n do
@@ -274,14 +319,24 @@ local function voidTargetPlan(st,b,target)
                 local z=infos[i]; cost=cost+z.cost
                 if cost>energy then ok=false; break end
                 dmg=dmg+z.dmg; if z.equal then eqRaw=eqRaw+z.dmg end
-                flat=flat+z.flat; block=block+z.block; heal=heal+z.heal; count=count+1
+                flat=flat+z.flat; block=block+z.block; heal=heal+z.heal; count=count+1; picked[#picked+1]=i
             end
             bit=bit*2
         end
         if ok then
+            local orbIds={}; for _,i in ipairs(picked) do local z=infos[i]; if (z.channelN or 0)>0 or (z.evokeNext or 0)>0 then orbIds[#orbIds+1]=i end end
+            local orbVoid=-math.huge; local orbOrder={}
+            if #orbIds<=6 then
+                local function evaluateOrders(at)
+                    if at>#orbIds then local v=simulateOrbVoid(baseOrbs,orbCapacity,infos,orbIds); if v>orbVoid then orbVoid=v; orbOrder=table.clone(orbIds) end; return end
+                    for p=at,#orbIds do orbIds[at],orbIds[p]=orbIds[p],orbIds[at]; evaluateOrders(at+1); orbIds[at],orbIds[p]=orbIds[p],orbIds[at] end
+                end
+                evaluateOrders(1)
+            else orbVoid=simulateOrbVoid(baseOrbs,orbCapacity,infos,orbIds) end
+            local orbExpected=(orbVoid or 0)/aliveTargets
             local dealt=math.max(0,dmg-enemyBlock)
             local hpAfter=math.max(0,startHp-dealt)
-            local voidAfter=startVoid+math.min(dealt,eqRaw)+flat
+            local voidAfter=startVoid+math.min(dealt,eqRaw)+flat+orbExpected
             local eliminated=alreadyDoomed or hpAfter<=0 or voidAfter>=hpAfter
             local voidKill=not alreadyDoomed and hpAfter>0 and voidAfter>=hpAfter
             local playerHp=math.min(maxHp,hp+heal)-math.max(0,incoming-curBlock-block)
@@ -304,7 +359,7 @@ local function voidTargetPlan(st,b,target)
             end
             if score>best.score then
                 local ids={}; local pickBit=1; for i=1,n do if math.floor(mask/pickBit)%2==1 then ids[#ids+1]=i end; pickBit=pickBit*2 end
-                best={score=score,indices=ids,all=eliminated,hpAfter=hpAfter,voidAfter=voidAfter,playerHp=playerHp,survive=survive,progress=progress,lowHp=lowHp,incoming=incoming}
+                best={score=score,indices=ids,all=eliminated,hpAfter=hpAfter,voidAfter=voidAfter,playerHp=playerHp,survive=survive,progress=progress,lowHp=lowHp,incoming=incoming,orbOrder=orbOrder,orbVoid=orbExpected,orbTotal=orbVoid}
             end
         end
     end
@@ -320,19 +375,22 @@ local function chooseVoidCard(st,b)
     end
     if not best then return nil end
     local p=best.plan; local ids=table.clone(p.indices)
+    local orbRank={}; for pos,idx in ipairs(p.orbOrder or {}) do orbRank[idx]=pos end
     local initialVoid=tonumber(type(best.target.status)=="table" and best.target.status.void or 0) or 0
     local incoming=predictedIncoming(b); local curBlock=tonumber(b.playerBlock) or 0
     local needDefense=p.survive and (tonumber(st.hp) or 0)-math.max(0,incoming-curBlock)>0 and p.playerHp<=math.max(1,tonumber(st.hp) or 0)+2
     table.sort(ids,function(a,z)
         local x,y=best.infos[a],best.infos[z]
         if needDefense then if (x.block>0)~=(y.block>0) then return x.block>0 end end
+        local xr,xz=orbRank[a],orbRank[z]
+        if xr~=nil or xz~=nil then if xr==nil then return false elseif xz==nil then return true elseif xr~=xz then return xr<xz end end
         local xv=x.equal and 1 or (x.flat>0 and 1 or 0); local yv=y.equal and 1 or (y.flat>0 and 1 or 0)
         if xv~=yv then return xv>yv end
         if x.dmg~=y.dmg then return x.dmg>y.dmg end
         return x.block>y.block
     end)
     local chosen=best.cards[ids[1]]; local info=best.infos[ids[1]]
-    S.plan=string.format("%s target=%s void %d→%d hp %d→%d | incoming %d→hp %d | %s%s",tostring(chosen.name),tostring(best.target.name),initialVoid,p.voidAfter or initialVoid,tonumber(best.target.hp) or 0,p.hpAfter or 0,incoming,p.playerHp or 0,p.indices and p.all and "lethal planned" or "stacking Void",p.lowHp and " • low-HP defense" or "")
+    S.plan=string.format("%s target=%s void %d→%.1f hp %d→%d | orbs +%.1f | incoming %d→hp %d | %s%s",tostring(chosen.name),tostring(best.target.name),initialVoid,p.voidAfter or initialVoid,tonumber(best.target.hp) or 0,p.hpAfter or 0,p.orbVoid or 0,incoming,p.playerHp or 0,p.indices and p.all and "lethal planned" or "stacking Void",p.lowHp and " • low-HP defense" or "")
     note("Void plan: "..S.plan)
     return chosen,best.target,p
 end
@@ -449,9 +507,11 @@ local function chooseRoomIndex(st)
     local hp=tonumber(st.hp) or 0; local mx=tonumber(st.maxHp) or 100; local fl=tonumber(st.map and st.map.floor) or tonumber(st.floor) or 0
     local total=tonumber(st.totalFloor) or (((tonumber(st.act) or 1)-1)*16+fl)
     local ratio=hp/math.max(1,mx); local dangerous=total>=20; local needRest=ratio<0.55 or (dangerous and ratio<0.70)
+    local hasUpgrade=false
+    for _,card in ipairs(st.deck or {}) do if not card.upgraded and card.upgradeable~=false then hasUpgrade=true; break end end
     local best=choices[1]; local bs=-1e9; local details={}
     for _,idx in ipairs(choices) do local ty=roomType(st,idx); local sc=0
-        if ty=="rest" then sc=needRest and 180 or ((ratio<0.78) and 28 or 20)
+        if ty=="rest" then sc=needRest and 180 or (hasUpgrade and ((ratio<0.78) and 70 or 62) or ((ratio<0.78) and 28 or 20))
         elseif ty=="treasure" then sc=80
         elseif ty=="shop" then sc=((tonumber(st.gold) or 0)>=50) and 55 or 10
         elseif ty=="event" then sc=40
@@ -752,6 +812,34 @@ local function payDirtDescription(tool,center,score,n)
     return string.format("%s at (%d,%d) · score %.2f",tool,center%n,math.floor(center/n),score)
 end
 
+local function chooseRestPlan(st)
+    local hp=math.max(0,tonumber(st.hp) or 0); local maxHp=math.max(hp,tonumber(st.maxHp) or hp)
+    local missing=math.max(0,maxHp-hp)
+    local healAmount=math.max(1,math.floor(maxHp*REST_HEAL_PERCENT))
+    local bi,bs,bname=nil,-1e9,nil
+    for _,card in ipairs(st.deck or {}) do
+        if not card.upgraded and card.upgradeable~=false and card.index then
+            local sc=rewardCardScore(card)
+            if C.strategy=="void" then
+                local z=voidCardInfo(card)
+                if z.equal or z.flat>0 or (z.channelN or 0)>0 or (z.evokeNext or 0)>0 then sc=sc+250 end
+            end
+            if sc>bs then bi,bs,bname=tonumber(card.index),sc,tostring(card.name or "card") end
+        end
+    end
+    if missing<=0 then
+        if bi then return {action="upgrade",deckIndex=bi,kind="upgrade",note="Rest: HP full ("..hp.."/"..maxHp..") → upgrade "..tostring(bname).." instead of overhealing"} end
+        return {action="leave",kind="leave",note="Leave rest site: full HP and no upgradeable cards"}
+    end
+    if missing>=healAmount then
+        return {action="heal",kind="heal",note=string.format("Rest: heal HP %d/%d missing %d ≥ estimated heal %d → no overheal",hp,maxHp,missing,healAmount)}
+    end
+    if bi then
+        return {action="upgrade",deckIndex=bi,kind="upgrade",note=string.format("Rest: HP %d/%d missing %d < estimated heal %d (would overheal by %d) → upgrade %s instead",hp,maxHp,missing,healAmount,healAmount-missing,tostring(bname))}
+    end
+    return {action="heal",kind="heal",note=string.format("Rest: HP %d/%d missing %d < estimated heal %d but no upgradeable card → heal anyway",hp,maxHp,missing,healAmount)}
+end
+
 local function step()
     if not C.enabled then S.last="Paused by toggle."; return end
     local st=R.GetState:InvokeServer(); if type(st)~="table" then return end
@@ -885,11 +973,12 @@ local function step()
         -- over optional healing/upgrades so the mystery reward is not wasted.
         if not anyUsed and rs.hatchEggName and tostring(rs.hatchEggName)~="" and used.hatch~=true then send("RestAction",{action="hatch"}); note("Rest: hatch "..tostring(rs.hatchEggName).." → "..tostring(rs.hatchCardName or "reward"))
         elseif anyUsed and rs.multiAction~=true then send("RestAction",{action="leave"}); note("Leave rest site")
-        elseif not anyUsed and (tonumber(st.hp) or 0)<(tonumber(st.maxHp) or 0) then send("RestAction",{action="heal"}); note("Rest: heal")
         elseif not anyUsed then
-            local bi,bs=nil,-1e9
-            for _,card in ipairs(st.deck or {}) do if not card.upgraded and card.upgradeable~=false and card.index then local sc=rewardCardScore(card); if sc>bs then bi,bs=tonumber(card.index),sc end end end
-            if bi then send("RestAction",{action="upgrade",deckIndex=bi}); note("Rest: upgrade "..tostring(bi)) else send("RestAction",{action="leave"}); note("Leave rest site") end
+            local plan=chooseRestPlan(st)
+            if plan.kind=="upgrade" then send("RestAction",{action="upgrade",deckIndex=plan.deckIndex})
+            elseif plan.kind=="heal" then send("RestAction",{action="heal"})
+            else send("RestAction",{action="leave"}) end
+            note(plan.note)
         else send("RestAction",{action="leave"}); note("Leave rest site") end
     elseif st.mode=="event" and type(st.event)=="table" then
         local ev=st.event
@@ -997,7 +1086,7 @@ if okW and type(WindUI)=="table" then
     tab:Section({Title="Full-run automation",Opened=true})
     tab:Toggle({Title="Enable RENPŌ Autopilot",Desc="Automatically chooses map rooms, plays legitimate playable cards, targets enemies and ends turn. Stops on reward/shop/rest/event screens until their handlers are verified.",Value=C.enabled,Callback=function(v) C.enabled=v and true or false; save(); note(C.enabled and "Autopilot enabled" or "Autopilot paused") end})
     tab:Toggle({Title="Auto lobby: start/retry runs and reveal unlocks",Desc="After death declines paid revives, retries, clicks Solo + Start in lobby, continues intro, and reveals pending card unlocks. Never buys Robux offers.",Value=C.autoLobby,Callback=function(v) C.autoLobby=v and true or false; save(); note(C.autoLobby and "Auto lobby enabled" or "Auto lobby disabled") end})
-    local strategyDesc="Void Execution: plans combinations of cards, applies Void, damages toward Void >= HP, and values DEF more at low HP using the enemy's next intent. Balanced: previous greedy damage/block behavior."
+    local strategyDesc="Void Execution: plans card combinations, applies Void directly or through Dark orb channel/evoke/turn-end passives, damages toward Void >= HP, and values DEF more at low HP. Campfires upgrade instead of wasting a heal on overheal. Balanced: previous greedy damage/block behavior."
     local okDD=pcall(function()
         tab:Dropdown({Title="Battle Strategy",Desc=strategyDesc,Values={"void","balanced"},Value=C.strategy,Callback=setStrategy})
     end)
@@ -1013,4 +1102,4 @@ local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pSt
     S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nStrategy: %s  •  Turn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,tostring(C.strategy),S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
     S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n")) end) end end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); if S.window then pcall(function() S.window:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.3.0",setStrategy=setStrategy,_debug={send=send,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.3.1",setStrategy=setStrategy,_debug={send=send,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,chooseRestPlan=chooseRestPlan,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
