@@ -2,11 +2,11 @@
 -- Eleons Helper Hub (ForestArea first). Uses the game's own legal battle choices.
 -- Client-side only. No Robux, gift, trade, purchase or admin actions.
 local Players=game:GetService("Players"); local LP=Players.LocalPlayer
-local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService")
+local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService"); local UIS=game:GetService("UserInputService")
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,Wanted={}}
-local S={running=true,version="0.2.4",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.2.6",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -293,20 +293,32 @@ do
         local corner=Instance.new("UICorner"); corner.CornerRadius=UDim.new(0,10); corner.Parent=win
         local stroke=Instance.new("UIStroke"); stroke.Color=Color3.fromRGB(75,78,96); stroke.Transparency=0.15; stroke.Parent=win
         local title=Instance.new("TextLabel"); title.BackgroundTransparency=1; title.Position=UDim2.fromOffset(16,8); title.Size=UDim2.new(1,-70,0,36); title.Font=Enum.Font.GothamBold; title.TextSize=18; title.TextXAlignment=Enum.TextXAlignment.Left; title.TextColor3=Color3.fromRGB(242,243,250); title.Text="Eleons Helper  "..S.version.."  ·  "..S.attached; title.Parent=win
-        -- Drag the panel by its title bar. Support both mouse and touch input.
+        -- Smooth drag: accumulate pointer movement, then position once per rendered frame.
         title.Text="Eleons Helper  "..S.version.."  ·  "..S.attached.."   (drag title bar to move)"
         title.Active=true
-        local dragging=false; local dragInput=nil; local dragStart=nil; local dragOrigin=nil
+        local dragging=false; local activeDragInput=nil; local dragTarget=Vector2.zero; local previousPointer=Vector2.zero; local dragSize=Vector2.zero
+        local viewportSize=(workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1920,1080)
         title.InputBegan:Connect(function(input)
             if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
-            dragging=true; dragInput=input; dragStart=input.Position; dragOrigin=win.Position
-            input.Changed:Connect(function()
-                if dragging and dragInput==input then
-                    local d=input.Position-dragStart
-                    win.Position=UDim2.new(dragOrigin.X.Scale,dragOrigin.X.Offset+d.X,dragOrigin.Y.Scale,dragOrigin.Y.Offset+d.Y)
-                end
-            end)
-            input.Ended:Connect(function() if dragInput==input then dragging=false; dragInput=nil end end)
+            activeDragInput=input; dragging=true
+            local p=input.Position; previousPointer=Vector2.new(p.X,p.Y)
+            local a=win.AbsolutePosition; dragTarget=Vector2.new(a.X,a.Y); dragSize=win.AbsoluteSize
+        end)
+        title.InputEnded:Connect(function(input) if activeDragInput==input then dragging=false; activeDragInput=nil end end)
+        -- A title-only Ended event can be skipped or lost when the pointer
+        -- leaves it. Always end on the global mouse/touch release too.
+        S.dragEndConnection=UIS.InputEnded:Connect(function(input)
+            if activeDragInput~=nil and (input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch) then dragging=false; activeDragInput=nil end
+        end)
+        S.dragConnection=RunService.RenderStepped:Connect(function()
+            if not dragging or activeDragInput==nil then return end
+            if activeDragInput.UserInputType==Enum.UserInputType.MouseButton1 and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then dragging=false; activeDragInput=nil; return end
+            if activeDragInput.UserInputState==Enum.UserInputState.End or activeDragInput.UserInputState==Enum.UserInputState.Cancel then dragging=false; activeDragInput=nil; return end
+            local p=activeDragInput.Position; local pointer=Vector2.new(p.X,p.Y)
+            dragTarget=dragTarget+(pointer-previousPointer); previousPointer=pointer
+            local maxX=math.max(0,viewportSize.X-dragSize.X); local maxY=math.max(0,viewportSize.Y-dragSize.Y)
+            local nx=math.clamp(dragTarget.X,0,maxX); local ny=math.clamp(dragTarget.Y,0,maxY)
+            win.Position=UDim2.new(0,nx,0,ny); S.dragFrames=(S.dragFrames or 0)+1
         end)
         local close=Instance.new("TextButton"); close.AnchorPoint=Vector2.new(1,0); close.Position=UDim2.new(1,-10,0,8); close.Size=UDim2.fromOffset(32,30); close.BackgroundColor3=Color3.fromRGB(54,35,43); close.TextColor3=Color3.fromRGB(255,170,185); close.Text="×"; close.TextSize=22; close.Font=Enum.Font.GothamBold; close.Parent=win
         local cc=Instance.new("UICorner"); cc.CornerRadius=UDim.new(0,6); cc.Parent=close
@@ -378,6 +390,8 @@ api={running=true,config=C,state=S,stop=function()
     for _,t in ipairs(S.threads) do pcall(task.cancel,t) end
     S.threads={}
     if S.uiThread and S.uiThread~=coroutine.running() then pcall(task.cancel,S.uiThread) end
+    if S.dragConnection then pcall(function() S.dragConnection:Disconnect() end); S.dragConnection=nil end
+    if S.dragEndConnection then pcall(function() S.dragEndConnection:Disconnect() end); S.dragEndConnection=nil end
     if S.window then pcall(function() S.window:Destroy() end) end
     local g=getgenv()
     if type(g.EleonsHub)=="table" and (g.EleonsHub==api or g.EleonsHub.state==S) then g.EleonsHub=nil end
