@@ -5,8 +5,8 @@ local Players=game:GetService("Players"); local LP=Players.LocalPlayer
 local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService"); local UIS=game:GetService("UserInputService")
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
-local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,Wanted={}}
-local S={running=true,version="0.9.9",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,StopOnDesiredCatch=false,AdvanceWhenAreaComplete=false,Wanted={}}
+local S={running=true,version="0.10.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -136,6 +136,27 @@ local function pressContinue()
     if ok then S.lastContinue=os.clock(); note("Auto pressed Continue on battle result popup") end
     return ok and true or err
 end
+local function setToggleOff(key)
+    if not C[key] then return true end
+    local button=S.toggleButtons and S.toggleButtons[key]
+    if button then local ok=pcall(function() firesignal(button.Activated) end); if ok and not C[key] then return true end end
+    C[key]=false; save(); return true
+end
+local function grassAreaProgress(spawnId)
+    if not okGrass or not GrassData then return nil end
+    local spawn=GrassData.findGrassSpawn(tostring(spawnId or "")); if not spawn then return nil end
+    local d=data(); if not d then return nil end
+    local owned={}; for _,e in d.eleons do if type(e)=="table" then local o=ownOf(e); local name=tostring(o.Name or e.Species or ""); if name~="" then owned[name]=true end end end
+    local seen={}; local total,caught=0; local missing={}
+    local function add(list) for _,c in ipairs(list or {}) do local n=tostring(c.Name); if not seen[n] then seen[n]=true; total=total+1; if owned[n] then caught=caught+1 else missing[#missing+1]=n end end end end
+    add(spawn.eleonChances); if spawn.eleonChancesNight then add(spawn.eleonChancesNight) end
+    return total,caught,missing
+end
+local function grassAreaIdOf(part)
+    local node=part
+    while node and node~=workspace do local id=node:GetAttribute("GrassSpawnId"); if type(id)=="string" and id~="" then return id end; node=node.Parent end
+    return nil
+end
 local function farmTick()
     local character=LP.Character; local hum=character and character:FindFirstChildOfClass("Humanoid"); local root=character and character:FindFirstChild("HumanoidRootPart")
     if not hum or not root or hum.Health<=0 then S.farmStatus="Paused — no living character"; return end
@@ -145,9 +166,13 @@ local function farmTick()
     local now=os.clock(); local active
     local ok=pcall(function() active=Shaking.update(now,root.Position,nil,nil) end)
     if not ok or type(active)~="table" then S.farmStatus="Paused — could not read active shaking grass"; return end
-    local valid={}; local here=Vector2.new(root.Position.X,root.Position.Z)
+    local valid={}; local here=Vector2.new(root.Position.X,root.Position.Z); local areaInfo={}
     for _,part in ipairs(active) do
-        if typeof(part)=="Instance" and part:IsA("BasePart") and part.Parent then local p=part.Position; valid[part]={x=p.X,y=p.Y,z=p.Z,dist=(Vector2.new(p.X,p.Z)-here).Magnitude} end
+        if typeof(part)=="Instance" and part:IsA("BasePart") and part.Parent then
+            local p=part.Position; local aid=C.AdvanceWhenAreaComplete and grassAreaIdOf(part) or nil; local prog=nil; local complete=false
+            if aid then prog=areaInfo[aid]; if not prog then local total,caught=grassAreaProgress(aid); prog={total=total or 0,caught=caught or 0}; areaInfo[aid]=prog end; complete=prog.total>0 and prog.caught>=prog.total end
+            valid[part]={x=p.X,y=p.Y,z=p.Z,dist=(Vector2.new(p.X,p.Z)-here).Magnitude,area=aid,areaProg=prog,complete=complete}
+        end
     end
     S.farmMove=hum.MoveDirection.Magnitude
     if okHitbox then
@@ -166,6 +191,10 @@ local function farmTick()
     -- through to the opposite side, reverse, and repeat while it is shaking.
     local target=S.farmActiveTarget
     if target and not valid[target] then target=nil; S.farmOrbitTarget=nil; S.farmOrbitDir=nil end
+    if target and valid[target].complete then
+        pcall(function() note("Grass area complete: "..tostring(valid[target].area).." ("..tostring(valid[target].areaProg.caught).."/"..tostring(valid[target].areaProg.total)..") — advancing") end)
+        target=nil; S.farmActiveTarget=nil; S.farmOrbitTarget=nil; S.farmOrbitDir=nil; S.farmStall=0
+    end
     if target and S.farmOrbitTarget~=target then S.farmOrbitTarget=target; S.farmOrbitDir=nil end
     if target then
         if step<0.10 and S.farmTarget then S.farmStall=(S.farmStall or 0)+1 else S.farmStall=0 end
@@ -178,11 +207,16 @@ local function farmTick()
     end
     if not target then
         local bestD=1e18
-        for part,info in pairs(valid) do if info.dist>0.15 and info.dist<bestD and part~=S.farmActiveTarget and now>=(S.farmAvoid and S.farmAvoid[part] or 0) then bestD=info.dist;target=part end end
-        if not target then for part,info in pairs(valid) do if info.dist<bestD and part~=S.farmActiveTarget then bestD=info.dist;target=part end end end
-        if not target then S.farmStatus="Watching for shaking grass markers…"; return end
+        for part,info in pairs(valid) do if not info.complete and info.dist>0.15 and info.dist<bestD and part~=S.farmActiveTarget and now>=(S.farmAvoid and S.farmAvoid[part] or 0) then bestD=info.dist;target=part end end
+        if not target then for part,info in pairs(valid) do if not info.complete and info.dist<bestD and part~=S.farmActiveTarget then bestD=info.dist;target=part end end end
+        if not target then
+            local allComplete=true; for _,info in pairs(valid) do if not info.complete then allComplete=false end end
+            if C.AdvanceWhenAreaComplete and allComplete then S.farmStatus="All active grass areas complete — waiting for a new area" else S.farmStatus="Watching for shaking grass markers…" end
+            return
+        end
         S.farmActiveTarget=target; S.farmCooldownUntil=nil; S.farmStall=0; S.farmOrbitTarget=target; S.farmOrbitDir=nil
-        pcall(function() note("Grass farm: running to active shaking tuft at "..string.format("%.0f, %.0f",valid[target].x,valid[target].z)) end)
+        local progress=""; if C.AdvanceWhenAreaComplete then local a=valid[target].areaProg; progress=a and (" area "..tostring(valid[target].area).." caught "..tostring(a.caught).."/"..tostring(a.total)) or "" end
+        pcall(function() note("Grass farm: running to active shaking tuft at "..string.format("%.0f, %.0f",valid[target].x,valid[target].z)..progress) end)
     end
     local info=valid[target]
     if not info then S.farmActiveTarget=nil; S.farmStatus="Shaking grass moved; recalculating…"; return end
@@ -324,9 +358,11 @@ local function clearWanted() C.Wanted={}; save(); note("Wanted list cleared — 
 
 local function chooseReplacement(session,view,legal)
     local picks={}; local used={}
+    local enemy=nil
+    for _,field in pairs(view.FieldSlots or {}) do local e=view.Eleons[field.Occupant]; if type(e)=="table" and tostring(e.Seat)~=tostring(session.Seat) and not e.Fainted then enemy=e end end
     for _,need in ipairs(legal.Needs or {}) do
-        local bestId,bestV=nil,-1e9; local enemy=enemyOf(view,{}) -- no usable target here; rank by general score
-        for _,id in ipairs(need.Options or {}) do local e=view.Eleons[id]; if type(e)=="table" and not used[id] then local v=eleonScore(e)+skillPotential(e,nil); if v>bestV then bestV=v;bestId=id end end end
+        local bestId,bestV=nil,-1e9
+        for _,id in ipairs(need.Options or {}) do local e=view.Eleons[id]; if type(e)=="table" and not used[id] then local v=skillPotential(e,enemy)+eleonScore(e)*0.15+hpRatio(e)*10; if v>bestV then bestV=v;bestId=id end end end
         if bestId then used[bestId]=true; table.insert(picks,{FieldSlot=need.FieldSlot,Incoming=bestId}) else return nil,"No legal replacement option" end
     end
     return {Kind="Replacement",Seat=legal.Seat,Window=legal.Window,Picks=picks}
@@ -361,17 +397,23 @@ local function decideSlot(session,view,legal,slot)
     local sk,sm=bestSkill(slot,view,own,enemy,enemyId)
     local activeHp=hpRatio(own); local threshold=math.clamp(tonumber(C.SwitchHp) or 30,0,100)/100
     if C.BossMode and isBoss then threshold=threshold+0.08 end
-    -- Healing takes priority when injured and the legal item list offers it.
-    if C.AutoHeal and activeHp<=math.max(0.38,threshold) then
-        for _,it in ipairs(slot.Items or {}) do local n=string.lower(tostring(it.Kind)); if (tonumber(it.Count) or 0)>0 and (n:find("heal") or n:find("potion")) and not n:find("energy") then local tid=(it.Targets and it.Targets[1]) or slot.Occupant; return {Kind="Item",FieldSlot=slot.FieldSlot,Item=it.Kind,Target=tid},"Use "..tostring(it.Kind).." at "..math.floor(activeHp*100).."% HP" end end
-    end
-    -- A guaranteed KO beats switching.
+    -- A guaranteed KO beats switching. Otherwise switch when low on health OR
+    -- when the current moves are badly outclassed by a healthy bench option.
     local lethal=sm and sm.lethal
-    if C.SmartSwitch and not lethal and activeHp<=threshold then
+    if C.SmartSwitch and not lethal then
         local curPower=skillPotential(own,enemy)
         local bestId,bestPow,bestScore=nil,-1,-1e9
         for _,id in ipairs(slot.Swaps or {}) do local e=view.Eleons[id]; if type(e)=="table" and not e.Fainted then local p=skillPotential(e,enemy); local value=p+eleonScore(e)*0.1+hpRatio(e)*8; if p>bestPow+0.5 and value>bestScore then bestScore=value;bestPow=p;bestId=id end end end
-        if bestId and bestPow>math.max(curPower*1.18,curPower+4) then local e=view.Eleons[bestId]; return {Kind="Swap",FieldSlot=slot.FieldSlot,Incoming=bestId},string.format("Smart switch %s → %s: best power %.1f vs active %.1f",displayName(own),displayName(e),bestPow,curPower) end
+        if bestId then
+            local lowHealth=activeHp<=threshold
+            local outclassed=curPower<=0.1 or bestPow>=curPower*1.55+8
+            local materiallyBetter=bestPow>math.max(curPower*1.18,curPower+4)
+            if (lowHealth or outclassed) and materiallyBetter then local e=view.Eleons[bestId]; return {Kind="Swap",FieldSlot=slot.FieldSlot,Incoming=bestId},string.format("Smart switch %s → %s: best power %.1f vs active %.1f (%s)",displayName(own),displayName(e),bestPow,curPower,lowHealth and "low HP" or "better matchup") end
+        end
+    end
+    -- Heal only when switching is not the better play.
+    if C.AutoHeal and activeHp<=math.max(0.38,threshold) then
+        for _,it in ipairs(slot.Items or {}) do local n=string.lower(tostring(it.Kind)); if (tonumber(it.Count) or 0)>0 and (n:find("heal") or n:find("potion")) and not n:find("energy") then local tid=(it.Targets and it.Targets[1]) or slot.Occupant; return {Kind="Item",FieldSlot=slot.FieldSlot,Item=it.Kind,Target=tid},"Use "..tostring(it.Kind).." at "..math.floor(activeHp*100).."% HP" end end
     end
     if sk then
         local target=sm.target
@@ -436,12 +478,25 @@ S.threads[#S.threads+1]=task.spawn(function()
             local s=current(); local v=s and s:LatestView(); S.session=s; S.view=v
             if s and v then
                 S.phase=tostring(v.Phase); S.turn=tonumber(v.Turn) or 0; S.battleId=tostring(s.BattleId); S.boss=s.IsBoss==true
-                if C.Enabled and C.AutoBattle and v.Phase=="selection" then local legal=s.Choices:Get(); if legal then submit(s,v,legal) elseif not S.busy then S.decision="Waiting for server menu…" end end
+                if C.Enabled and C.AutoBattle and (v.Phase=="selection" or v.Phase=="replacement" or v.Phase=="skillLearn") then local legal=s.Choices:Get(); if legal then submit(s,v,legal) elseif not S.busy then S.decision="Waiting for server menu…" end end
                 if v.Phase=="ended" then S.decision="Battle ended: "..tostring(v.Outcome).." ("..tostring(v.EndReason)..")" end
             else S.phase="exploration"; S.battleId=""; S.battleText="No active battle"; S.decision=C.Enabled and "Watching for battle…" or "Master switch off" end
             local inBattle=s and v and v.Phase~="ended"
             local resultPresent=false
             if s and v and v.Phase=="ended" then
+                if v.Outcome=="Capture" and S.lastCaptureHandled~=s.BattleId then
+                    S.lastCaptureHandled=s.BattleId
+                    if C.StopOnDesiredCatch and #C.Wanted>0 then
+                        local captured=nil
+                        for _,cap in ipairs(v.Captures or {}) do if type(cap)=="table" and cap.Species and wanted(cap.Species) then captured=tostring(cap.Species) end end
+                        if captured then
+                            S.stopReason="Caught desired Eleon "..captured.." — hunting switches turned OFF"
+                            note("STOP ON TARGET: "..S.stopReason)
+                            setToggleOff("AutoFarmGrass"); setToggleOff("AutoBattle"); setToggleOff("AutoCatch")
+                            S.decision=S.stopReason
+                        end
+                    end
+                end
                 resultPresent=findContinueButton()~=nil
                 if resultPresent and C.AutoContinue and os.clock()>=(S.nextContinueTry or 0) then
                     S.nextContinueTry=os.clock()+0.8
@@ -599,6 +654,7 @@ do
         local function para(p,txt,color) local l=Instance.new("TextLabel"); l.BackgroundTransparency=1; l.Size=UDim2.new(1,-8,0,0); l.AutomaticSize=Enum.AutomaticSize.Y; l.TextWrapped=true; l.Font=Enum.Font.Gotham; l.TextSize=14; l.TextXAlignment=Enum.TextXAlignment.Left; l.TextYAlignment=Enum.TextYAlignment.Top; l.TextColor3=color or Color3.fromRGB(215,219,234); l.Text=txt; l.LayoutOrder=#p:GetChildren()+1; l.Parent=p; return l end
         local function toggleButton(p,key,txt,after)
             local b=Instance.new("TextButton"); b.Size=UDim2.new(1,-8,0,32); b.Font=Enum.Font.GothamMedium; b.TextSize=14; b.TextXAlignment=Enum.TextXAlignment.Left; b.LayoutOrder=#p:GetChildren()+1; b.Parent=p
+            S.toggleButtons=S.toggleButtons or {}; S.toggleButtons[key]=b
             local function paint() b.Text=(C[key] and "  [ ON ]   " or "  [ OFF ]  ")..txt; b.BackgroundColor3=C[key] and Color3.fromRGB(36,95,78) or Color3.fromRGB(45,47,60); b.TextColor3=C[key] and Color3.fromRGB(195,255,224) or Color3.fromRGB(205,209,226) end
             b.Activated:Connect(function() C[key]=not C[key]; save(); note(txt.." "..tostring(C[key])); local pok,pe=pcall(paint); if not pok then note("Toggle paint failed: "..tostring(pe)) end; if after then local aok,aerr=pcall(after,C[key]); if not aok then note("Toggle action failed: "..tostring(aerr)) end end; S.refreshRequested=true end); paint(); return b
         end
@@ -618,21 +674,28 @@ do
         local catalogBySpecies={}; for _,entry in ipairs(Catalog) do if type(entry)=="table" and entry.speciesName then catalogBySpecies[entry.speciesName]=entry end end
         local function friendlySpecies(id) local e=catalogBySpecies[id]; return e and tostring(e.displayName or id) or tostring(id) end
         local huntButton=Instance.new("TextButton"); huntButton.Size=UDim2.new(1,-8,0,36); huntButton.LayoutOrder=#wp:GetChildren()+1; huntButton.BackgroundColor3=Color3.fromRGB(50,57,82); huntButton.TextColor3=Color3.fromRGB(225,231,255); huntButton.Font=Enum.Font.GothamBold; huntButton.TextSize=15; huntButton.TextXAlignment=Enum.TextXAlignment.Left; huntButton.Parent=wp
+        local optionButtons={}
+        local function isSelected(id) for _,n in ipairs(C.Wanted) do if n==id then return true end end return false end
         local function updateHuntButton()
             local show={}; for _,id in ipairs(C.Wanted) do show[#show+1]=friendlySpecies(id) end
-            huntButton.Text=(#show==0 and "  Hunt target: Any Eleon" or "  Hunt target: "..table.concat(show,", ")).."    ▼"
+            huntButton.Text=(#show==0 and "  Hunt targets: Any Eleon" or ("  Hunt targets ("..#show.."): "..table.concat(show,", "))).."    ▼"
+            for id,opt in pairs(optionButtons) do local on=isSelected(id); opt.btn.Text=(on and "  [x] " or "  [ ] ")..opt.label; opt.btn.TextColor3=on and Color3.fromRGB(190,255,218) or Color3.fromRGB(220,225,242); opt.btn.BackgroundColor3=on and Color3.fromRGB(35,80,67) or Color3.fromRGB(35,38,50) end
         end
         updateHuntButton(); S.updateHuntButton=updateHuntButton
         local huntList=Instance.new("ScrollingFrame"); huntList.Size=UDim2.new(1,-8,0,225); huntList.LayoutOrder=#wp:GetChildren()+1; huntList.BackgroundColor3=Color3.fromRGB(29,32,44); huntList.BorderSizePixel=0; huntList.ScrollBarThickness=5; huntList.CanvasSize=UDim2.new(0,0,0,0); huntList.AutomaticCanvasSize=Enum.AutomaticSize.Y; huntList.Visible=false; huntList.Parent=wp
         local hl=Instance.new("UIListLayout"); hl.Padding=UDim.new(0,3); hl.SortOrder=Enum.SortOrder.LayoutOrder; hl.Parent=huntList
         local hpad=Instance.new("UIPadding"); hpad.PaddingTop=UDim.new(0,5); hpad.PaddingBottom=UDim.new(0,5); hpad.PaddingLeft=UDim.new(0,4); hpad.PaddingRight=UDim.new(0,4); hpad.Parent=huntList
         local search=Instance.new("TextBox"); search.Size=UDim2.new(1,-8,0,30); search.LayoutOrder=1; search.BackgroundColor3=Color3.fromRGB(44,48,64); search.TextColor3=Color3.fromRGB(235,238,250); search.PlaceholderColor3=Color3.fromRGB(150,156,180); search.PlaceholderText="Search Eleons by name…"; search.Text=""; search.ClearTextOnFocus=false; search.Font=Enum.Font.GothamMedium; search.TextSize=14; search.Parent=huntList
-        local optionButtons={}
         local function chooseHunt(id)
-            if id==nil then C.Wanted={} else C.Wanted={id} end
-            save(); huntList.Visible=false
-            local label=(id==nil and "ANY (catch everything)" or (friendlySpecies(id).." ["..tostring(id).."]"))
-            note("Hunt target: "..label)
+            if id==nil then C.Wanted={}; huntList.Visible=false
+            else
+                local found=false
+                for i,n in ipairs(C.Wanted) do if n==id then table.remove(C.Wanted,i); found=true; break end end
+                if not found then table.insert(C.Wanted,id) end
+            end
+            save()
+            local labels={}; for _,n in ipairs(C.Wanted) do labels[#labels+1]=friendlySpecies(n) end
+            note("Hunt targets: "..(#labels==0 and "ANY (catch everything)" or table.concat(labels,", ")))
             if S.uiWanted then S.uiWanted.Text="Wanted: "..(#C.Wanted==0 and "ANY species" or table.concat(C.Wanted,", ")).." | readiness goal "..tostring(C.CatchThreshold).."% | run undesired "..tostring(C.AutoRunUndesired) end
             updateHuntButton()
         end
@@ -642,13 +705,16 @@ do
         for _,entry in ipairs(Catalog) do
             if type(entry)=="table" and entry.speciesName then
                 order=order+1
-                local id=tostring(entry.speciesName); local btn=Instance.new("TextButton"); btn.Size=UDim2.new(1,-8,0,28); btn.LayoutOrder=order; btn.BackgroundColor3=Color3.fromRGB(35,38,50); btn.TextColor3=Color3.fromRGB(220,225,242); btn.Font=Enum.Font.Gotham; btn.TextSize=14; btn.TextXAlignment=Enum.TextXAlignment.Left; btn.Text="  "..tostring(entry.dexLabel or "").."  "..tostring(entry.displayName or id); btn.Parent=huntList; optionButtons[id]=btn
+                local id=tostring(entry.speciesName); local btn=Instance.new("TextButton"); btn.Size=UDim2.new(1,-8,0,28); btn.LayoutOrder=order; btn.BackgroundColor3=Color3.fromRGB(35,38,50); btn.TextColor3=Color3.fromRGB(220,225,242); btn.Font=Enum.Font.Gotham; btn.TextSize=14; btn.TextXAlignment=Enum.TextXAlignment.Left; btn.Text="  "..tostring(entry.dexLabel or "").."  "..tostring(entry.displayName or id); btn.Parent=huntList; optionButtons[id]={btn=btn,label=tostring(entry.dexLabel or "").."  "..tostring(entry.displayName or id)}
                 btn.Activated:Connect(function() local ok,e=pcall(chooseHunt,id); if not ok then note("Hunt selection failed: "..tostring(e)) end end)
             end
         end
-        search:GetPropertyChangedSignal("Text"):Connect(function() local q=string.lower(search.Text); for _,btn in pairs(optionButtons) do btn.Visible=(q=="" or string.find(string.lower(btn.Text),q,1,true)~=nil) end end)
+        updateHuntButton()
+        search:GetPropertyChangedSignal("Text"):Connect(function() local q=string.lower(search.Text); for _,opt in pairs(optionButtons) do local btn=opt.btn; btn.Visible=(q=="" or string.find(string.lower(btn.Text),q,1,true)~=nil) end end)
         huntButton.Activated:Connect(function() huntList.Visible=not huntList.Visible end)
-        toggleButton(wp,"AutoRunUndesired","Auto Run Undesired"); toggleButton(wp,"CatchShiny","Catch Shiny")
+        toggleButton(wp,"AutoRunUndesired","Auto Run Undesired"); toggleButton(wp,"CatchShiny","Catch shinies even when not on the hunt list")
+        toggleButton(wp,"StopOnDesiredCatch","Stop hunting after catching a hunt target (turns Auto Grass, Auto Battle & Auto Catch OFF)")
+        toggleButton(wp,"AdvanceWhenAreaComplete","Advance to the next grass area after catching every Eleon in the current area")
         toggleButton(wp,"GrassHud","Show spawn chances above each grass patch (official GrassSpawns weights)",function(v) for _,overlay in ipairs(S.grassOverlays or {}) do pcall(function() overlay.Enabled=v end) end end)
         toggleButton(wp,"AutoFarmGrass","Auto run around grass to seek encounters (moves your character; pauses in battle)")
         actionButton(wp,"Add current opponent to wanted",function() local s=S.session or current(); local v=s and s.LatestView(); if not s or not v or not v.Phase or v.Phase=="ended" then note("No active opponent to add") return end; local seen={}; for _,e in pairs(v.Eleons) do if e.Seat and s.Seat and tostring(e.Seat)~=tostring(s.Seat) and e.Species and not seen[e.Species] then seen[e.Species]=true; addWanted(e.Species) end end; if S.updateHuntButton then S.updateHuntButton() end end)
