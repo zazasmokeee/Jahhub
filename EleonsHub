@@ -6,7 +6,7 @@ local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpSer
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,Wanted={}}
-local S={running=true,version="0.9.5",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.9.9",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -19,6 +19,8 @@ local okTypes,TypeChart=pcall(require,RS.Shared.GameData.EleonTypeChart)
 local okPD,PD=pcall(require,RS.Shared.PlayerData)
 local okInc,IncRemote=pcall(require,RS.Client.Systems.Incubator.IncubatorRemote)
 local okGrass,GrassData=pcall(require,RS.Shared.Modules.Eleons.GrassSpawnData)
+local okShaking,Shaking=pcall(require,RS.Client.Systems.Eleons.WildEncounters.ShakingGrass)
+local okHitbox,HitboxUtil=pcall(require,RS.Shared.Modules.Eleons.WildEncounterHitboxes)
 local okCatalog,Catalog=pcall(function() return require(RS.Shared.Modules.Eleons.Pedia).getCatalog() end)
 if not okCatalog or type(Catalog)~="table" then Catalog={} end
 local CAT_BY_SPECIES={}
@@ -137,64 +139,79 @@ end
 local function farmTick()
     local character=LP.Character; local hum=character and character:FindFirstChildOfClass("Humanoid"); local root=character and character:FindFirstChild("HumanoidRootPart")
     if not hum or not root or hum.Health<=0 then S.farmStatus="Paused — no living character"; return end
-    local overlays=S.grassOverlays; if not overlays or #overlays==0 then S.farmStatus="Paused — grass zones still loading"; return end
-    -- Cache real grass-blade hitboxes once. A model's bounding-box centre is
-    -- mostly empty ground; continuous movement must pass through these tufts.
-    if not S.farmHitParts then
-        S.farmHitParts={}
-        for _,entry in ipairs(overlays) do
-            local model=entry.Adornee; local hb=model and model:FindFirstChild("Hitbox",true); local parts={}
-            if hb then for _,p in ipairs(hb:GetDescendants()) do if p:IsA("BasePart") then parts[#parts+1]={p=p,x=p.Position.X,z=p.Position.Z} end end end
-            if #parts>0 then S.farmHitParts[#S.farmHitParts+1]={name=model.Name,model=model,parts=parts} end
+    if not okShaking then S.farmStatus="Paused — shaking-grass module unavailable"; return end
+    -- The game exposes the actual active shaking tufts (the animated markers in
+    -- the grass). Only these count for encounter detection — not every blade.
+    local now=os.clock(); local active
+    local ok=pcall(function() active=Shaking.update(now,root.Position,nil,nil) end)
+    if not ok or type(active)~="table" then S.farmStatus="Paused — could not read active shaking grass"; return end
+    local valid={}; local here=Vector2.new(root.Position.X,root.Position.Z)
+    for _,part in ipairs(active) do
+        if typeof(part)=="Instance" and part:IsA("BasePart") and part.Parent then local p=part.Position; valid[part]={x=p.X,y=p.Y,z=p.Z,dist=(Vector2.new(p.X,p.Z)-here).Magnitude} end
+    end
+    S.farmMove=hum.MoveDirection.Magnitude
+    if okHitbox then
+        local okOv,overlap=pcall(HitboxUtil.isRootInGrass,root,active,hum.FloorMaterial~=Enum.Material.Air and 0 or hum.HipHeight+hum.JumpHeight)
+        S.farmLastOverlap=okOv and overlap==true or false
+        if S.farmLastOverlap then S.farmOverlaps=(S.farmOverlaps or 0)+1 end
+    end
+    if #valid==0 then
+        local n=0; for _ in pairs(valid) do n=n+1 end
+        if n==0 then S.farmActiveTarget=nil; S.farmTarget=nil; S.farmStatus="Watching for shaking grass markers to appear…"; return end
+    end
+    local step=S.farmLastPos and (here-S.farmLastPos).Magnitude or 0
+    if S.farmLastPos and step<25 then S.farmDistance=(S.farmDistance or 0)+step end
+    S.farmLastPos=here
+    -- Chase the real active marker. On arrival do not stop on it: run straight
+    -- through to the opposite side, reverse, and repeat while it is shaking.
+    local target=S.farmActiveTarget
+    if target and not valid[target] then target=nil; S.farmOrbitTarget=nil; S.farmOrbitDir=nil end
+    if target and S.farmOrbitTarget~=target then S.farmOrbitTarget=target; S.farmOrbitDir=nil end
+    if target then
+        if step<0.10 and S.farmTarget then S.farmStall=(S.farmStall or 0)+1 else S.farmStall=0 end
+        if S.farmStall>=2 then pcall(function() hum.Jump=true end) end
+        if S.farmStall>=14 then
+            S.farmAvoid=S.farmAvoid or {}; S.farmAvoid[target]=now+10; S.farmStall=0; S.farmOrbitTarget=nil; S.farmOrbitDir=nil
+            pcall(function() note("Grass farm: marker blocked; choosing another shaking tuft") end)
+            target=nil
         end
     end
-    if #S.farmHitParts==0 then S.farmStatus="Paused — no grass hitboxes found"; return end
-    local now=os.clock(); local px=root.Position.X; local pz=root.Position.Z; local here=Vector2.new(px,pz)
-    local nearestGroup,bestPart,bestD=nil,nil,1e18
-    for _,group in ipairs(S.farmHitParts) do
-        for _,part in ipairs(group.parts) do local d=(Vector2.new(part.x,part.z)-here).Magnitude; if d<bestD then bestD=d;bestPart=part;nearestGroup=group end end
+    if not target then
+        local bestD=1e18
+        for part,info in pairs(valid) do if info.dist>0.15 and info.dist<bestD and part~=S.farmActiveTarget and now>=(S.farmAvoid and S.farmAvoid[part] or 0) then bestD=info.dist;target=part end end
+        if not target then for part,info in pairs(valid) do if info.dist<bestD and part~=S.farmActiveTarget then bestD=info.dist;target=part end end end
+        if not target then S.farmStatus="Watching for shaking grass markers…"; return end
+        S.farmActiveTarget=target; S.farmCooldownUntil=nil; S.farmStall=0; S.farmOrbitTarget=target; S.farmOrbitDir=nil
+        pcall(function() note("Grass farm: running to active shaking tuft at "..string.format("%.0f, %.0f",valid[target].x,valid[target].z)) end)
     end
-    if not nearestGroup or not bestPart then S.farmStatus="Paused — no reachable grass hitbox"; return end
-    -- Build a long, continuous patrol between two far-apart real tuft centers
-    -- in this patch. Turn around before reaching the endpoint (never stop at it).
-    if not S.farmPatrol or S.farmPatrol.group~=nearestGroup then
-        local pts=nearestGroup.parts
-        local sx,sz=0,0; local minx,maxx=pts[1].x,pts[1].x; local minz,maxz=pts[1].z,pts[1].z
-        for _,part in ipairs(pts) do sx+=part.x; sz+=part.z; minx=math.min(minx,part.x);maxx=math.max(maxx,part.x);minz=math.min(minz,part.z);maxz=math.max(maxz,part.z) end
-        local n=#pts; local center=Vector2.new(sx/n,sz/n); local wideX=(maxx-minx)>=(maxz-minz); local span=wideX and (maxx-minx) or (maxz-minz)
-        local half=math.clamp(span*0.30,6,22)
-        local function nearestTo(v)
-            local best,bd=nil,1e18
-            for _,part in ipairs(pts) do local v2=Vector2.new(part.x,part.z); local d=(v2-v).Magnitude; if d<bd then bd=d;best=v2 end end
-            return best
+    local info=valid[target]
+    if not info then S.farmActiveTarget=nil; S.farmStatus="Shaking grass moved; recalculating…"; return end
+    local p=target.Position; local mx,mz=p.X,p.Z
+    local toMarker=Vector2.new(mx-here.X,mz-here.Y)
+    local goal
+    if info.dist>4.2 then
+        goal=Vector2.new(mx,mz); S.farmMode="approach shaking marker"
+    else
+        if not S.farmOrbitDir then
+            local d=toMarker.Magnitude
+            S.farmOrbitDir=d>0.05 and toMarker/d or Vector2.new(1,0)
         end
-        -- Pick the central dense corridor, not the sparse outer perimeter.
-        local a=nearestTo(wideX and Vector2.new(center.X-half,center.Y) or Vector2.new(center.X,center.Y-half))
-        local b=nearestTo(wideX and Vector2.new(center.X+half,center.Y) or Vector2.new(center.X,center.Y+half))
-        if (a-b).Magnitude<4 then b=pts[#pts] and Vector2.new(pts[#pts].x,pts[#pts].z) or b end
-        S.farmPatrol={group=nearestGroup,a=a,b=b,heading=0}
-        S.farmLastPos=here; S.farmStuck=0; S.farmNextStuckCheck=now+1
-        S.farmStatus="Roaming "..nearestGroup.name.." — starting full patrol"
+        local dir=S.farmOrbitDir
+        goal=Vector2.new(mx,mz)+dir*2.4
+        -- Once through the marker and close to the far-side goal, reverse.
+        if (goal-here).Magnitude<1.15 or toMarker:Dot(dir)<-1.5 then
+            S.farmOrbitDir=-dir; dir=S.farmOrbitDir; goal=Vector2.new(mx,mz)+dir*2.4
+        end
+        S.farmMode="running through shaking marker"
     end
-    local patrol=S.farmPatrol
-    local target=patrol.heading==0 and patrol.a or patrol.b
-    local dist=(target-here).Magnitude
-    if dist<4 then
-        patrol.heading=1-patrol.heading
-        target=patrol.heading==0 and patrol.a or patrol.b
-        dist=(target-here).Magnitude
+    S.farmActiveGoal=goal
+    local okMove,moveErr=pcall(function() hum:MoveTo(Vector3.new(goal.X,root.Position.Y,goal.Y)) end)
+    if not okMove then S.farmActiveTarget=nil; S.farmStatus="Paused — Humanoid movement unavailable: "..tostring(moveErr); return end
+    if S.farmLastOverlap and hum.MoveDirection.Magnitude<0.05 then
+        pcall(function() local d=Vector3.new(goal.X-root.Position.X,0,goal.Y-root.Position.Z); if d.Magnitude>0.02 then hum:Move(d.Unit,false) end end)
     end
-    local moveOk,moveErr=pcall(function() hum:MoveTo(Vector3.new(target.X,root.Position.Y,target.Y)) end)
-    if not moveOk then S.farmStatus="Paused — Humanoid movement unavailable: "..tostring(moveErr); return end
-    S.farmTarget=Vector3.new(target.X,root.Position.Y,target.Y); S.farmMode=(patrol.heading==0 and "toward end A" or "toward end B")
-    S.farmStatus=string.format("Running %s — %s — %.1f studs to turn",nearestGroup.name,S.farmMode,dist)
-    -- Progress watchdog: if blocked, turn around and request a normal jump.
-    if now>=(S.farmNextStuckCheck or 0) then
-        local travelled=(here-S.farmLastPos).Magnitude; S.farmDistance=(S.farmDistance or 0)+travelled
-        if travelled<0.35 then S.farmStuck=(S.farmStuck or 0)+1 else S.farmStuck=0 end
-        S.farmLastPos=here; S.farmNextStuckCheck=now+1
-        if S.farmStuck>=2 then patrol.heading=1-patrol.heading; S.farmStuck=0; pcall(function() hum.Jump=true end); S.farmStatus="Running "..nearestGroup.name.." — turned around after obstacle" end
-    end
+    S.farmTarget=Vector3.new(goal.X,root.Position.Y,goal.Y)
+    S.farmStatus=string.format("%s — %.1f studs from active shaking tuft",S.farmMode,info.dist)
 end
 
 -- ---------- Battle analysis ----------
