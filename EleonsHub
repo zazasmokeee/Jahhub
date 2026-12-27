@@ -6,7 +6,7 @@ local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpSer
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,Wanted={}}
-local S={running=true,version="0.2.7",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.2.8",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -372,7 +372,14 @@ do
         local ip=pages.Inventory; heading(ip,"Inventory and equipment advisor — read-only"); S.uiInventory=para(ip,initial.inventory or initial.all)
         local up=pages.Utilities; heading(up,"Astral World helper"); S.uiAstral=para(up,initial.astral or initial.all); heading(up,"Lobby · incubator · crafting · quests"); S.uiUtility=para(up,initial.utility or initial.all)
         local dp=pages.Diagnostics; heading(dp,"Diagnostic trail (updated when you press Refresh)"); S.uiLog=para(dp,initial.trail or initial.all)
-        actionButton(dp,"Refresh diagnostic snapshot",function() S.uiBattle.Text=(S.battleText or "No active battle").." | "..tostring(S.decision or "—").." | master "..tostring(C.Enabled).." auto "..tostring(C.AutoBattle).." catch "..tostring(C.AutoCatch); S.uiWanted.Text="Wanted: "..(#C.Wanted==0 and "ANY species" or table.concat(C.Wanted,", ")).." | goal "..tostring(C.CatchThreshold).."%"; S.uiCompare.Text=compareText(); S.uiInventory.Text=inventoryText(); S.uiAstral.Text=astralText(); S.uiUtility.Text=utilityText(); S.uiLog.Text="Accepted "..S.accepted.." | refused "..S.refused.." | "..tostring(S.decision or "—").."\n"..table.concat(S.history,"\n",1,math.min(#S.history,10)) end)
+        local function refreshSnapshotText()
+            S.uiBattle.Text=(S.battleText or "No active battle").." | "..tostring(S.decision or "—").." | master "..tostring(C.Enabled).." auto "..tostring(C.AutoBattle).." catch "..tostring(C.AutoCatch)
+            S.uiWanted.Text="Wanted: "..(#C.Wanted==0 and "ANY species" or table.concat(C.Wanted,", ")).." | goal "..tostring(C.CatchThreshold).."% | run undesired "..tostring(C.AutoRunUndesired)
+            S.uiCompare.Text=compareText(); S.uiInventory.Text=inventoryText(); S.uiAstral.Text=astralText(); S.uiUtility.Text=utilityText()
+            S.uiLog.Text="Accepted "..S.accepted.." | refused "..S.refused.." | "..tostring(S.decision or "—").."\n"..table.concat(S.history,"\n",1,math.min(#S.history,10))
+        end
+        S.refreshSnapshot=refreshSnapshotText
+        actionButton(dp,"Refresh diagnostic snapshot",refreshSnapshotText)
         para(dp,"Scope: automatic battle actions use the game's legal choice list and normal session submission. Advisors are read-only. Real-money purchases, gifts, trades and unverified lobby claims are deliberately excluded. This lightweight panel replaces the heavy WindUI window to fix lag.",Color3.fromRGB(150,157,181))
         S.uiLabels={Battle=S.uiBattle,Wanted=S.uiWanted,Compare=S.uiCompare,Inventory=S.uiInventory,Astral=S.uiAstral,Utility=S.uiUtility,Log=S.uiLog}
         selectPage("Battle")
