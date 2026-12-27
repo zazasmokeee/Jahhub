@@ -6,7 +6,7 @@ local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpSer
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchMaxAttempts=2,CatchShiny=true,CatchNewWhenEmpty=true,AutoStoreCaught=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,FastBattle=true,AutoCraftSelected=false,CraftRecipeCategory="",CraftRecipeName="",StopOnDesiredCatch=false,AdvanceWhenAreaComplete=false,WebhookURL="",Wanted={}}
-local S={running=true,version="0.12.1",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.12.2",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -348,6 +348,9 @@ local function enemyOf(view,slot)
 end
 local function scoreSkill(legal,view,own,enemy,enemyId)
     local m=metaFor(legal.Name); local power=tonumber(m.Power) or 0; local acc=(tonumber(m.Accuracy) or 100)/100; local cat=tostring(m.Category or "Status"); local desc=string.lower(tostring(m.Description or "")); local eff=effectiveness(m.Type,enemy and enemy.Species); local score=0; local lethal=false
+    -- Never treat an immune damaging move as a usable attack, even when it is
+    -- the only legal move left. Status moves and switching will be considered.
+    if power>0 and eff<=0 then return -math.huge,false,eff end
     if power>0 then
         local dmg=power*acc*eff
         score=dmg - math.max(0,dmg-(tonumber(enemy and enemy.Health) or 9999))*0.12
@@ -465,6 +468,7 @@ local function decideSlot(session,view,legal,slot)
                 if legalSkill.Usable==true and (tonumber(legalSkill.Uses) or 0)>0 then
                     local meta=SKILLS[tostring(legalSkill.Name or "")] or {}; local power=tonumber(meta.Power) or 0
                     if power>0 then
+                        if effectiveness(meta.Type,enemy.Species)<=0 then continue end
                         local est=estimateAttackDamage(meta,own,enemy); local upper=est*1.35
                         if upper<wDmg then wDmg=upper; weakest=legalSkill end
                         if upper<=current-reserve and est>bestSafeDmg then local targetId=(legalSkill.RequiresTarget and legalSkill.Targets and legalSkill.Targets[1]) or nil; bestSafe=legalSkill; bestSafeDmg=est; bestSafeName=targetId end
