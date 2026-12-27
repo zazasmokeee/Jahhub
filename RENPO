@@ -5,7 +5,7 @@ if getgenv().RenpoAuto and type(getgenv().RenpoAuto.stop)=="function" then pcall
 local Players=game:GetService("Players"); local RS=game:GetService("ReplicatedStorage")
 local LP=Players.LocalPlayer; local R=RS.PraxDeckbuilder.Remotes
 local PS=LP.PlayerScripts; local APC=require(PS.ActionPayloadControls)
-local OPTIONS="RenpoAuto_options.json"; local C={enabled=true,fastCombat=true,payDirtCredit=true}
+local OPTIONS="RenpoAuto_options.json"; local C={enabled=true,fastCombat=true,payDirtCredit=true,strategy="void"}
 local TRAIL_FILE="RenpoAuto_trail.log"
 pcall(function() local d=game:GetService("HttpService"):JSONDecode(readfile(OPTIONS)); if type(d)=="table" then for k in pairs(C) do if type(d[k])==type(C[k]) then C[k]=d[k] end end end end)
 local S={running=true,last="Starting…",actions=0,plays=0,endTurns=0,rooms=0,rewards=0,errors=0,seq=0,mode="?",floor=0,hp=0,maxHp=0,gold=0,turn=0,energy=0,hand=0,incoming=0,lastActAt=0,history={}}
@@ -153,7 +153,22 @@ local function send(action,payload)
 end
 local function alive(e) return type(e)=="table" and not e.dead and not e.escaped and not e.reviving and not e.untargetable and (tonumber(e.hp) or 0)>0 end
 local function enemyScore(e) local hp=tonumber(e.hp) or 999; local intent=tostring(e.statusText or ""); local th=0; if intent~="" then th=th+10 end; if e.partyWideIntent then th=th+15 end; return th - hp*0.02, hp end
-local function bestTarget(b) local best,bs=nil,-1e9; for i,e in ipairs(b.enemies or {}) do if alive(e) then local sc=select(1,enemyScore(e)); if sc>bs then best,bs=e,sc end end end; return best end
+local function bestTarget(b)
+    local best,bs=nil,-1e9
+    for i,e in ipairs(b.enemies or {}) do
+        if alive(e) then
+            local sc=select(1,enemyScore(e))
+            if C.strategy=="void" then
+                local hp=math.max(1,tonumber(e.hp) or 1)
+                local void=tonumber(type(e.status)=="table" and e.status.void or 0) or 0
+                -- Finish the enemy closest to the Void execution threshold.
+                sc=void/hp*1000-hp*0.01+(void>=hp and 100000 or 0)
+            end
+            if sc>bs then best,bs=e,sc end
+        end
+    end
+    return best
+end
 local function cardValue(c,b)
     local cost=tonumber(c.cost) or 0; local dmg=(tonumber(c.base_damage) or 0)*(tonumber(c.hits) or 1)
     local blk=tonumber(c.base_block) or 0; local incoming=tonumber(b.incomingHpLoss) or 0
@@ -182,7 +197,7 @@ local function cardUsable(c,b)
     end
     return true
 end
-local function chooseCard(b)
+local function chooseBalancedCard(b)
     local best,bv=nil,-1e9
     for pos,c in ipairs(b.hand or {}) do
         if cardUsable(c,b) then
@@ -196,6 +211,135 @@ local function chooseCard(b)
         end
     end
     return best
+end
+-- Void strategy: estimate the whole hand, not just the next card. Void only
+-- executes at the end of the enemy turn when Void >= current HP, so direct
+-- damage, Void application and DEF all have to be considered together.
+local function voidIntentValue(e)
+    local t=e.intent; if type(t)~="table" then return 0 end
+    local n=0
+    if type(t.previewHitDamages)=="table" then
+        for _,x in ipairs(t.previewHitDamages) do n=n+(tonumber(x) or 0) end
+    end
+    if n<=0 and (t.val~=nil or t.val_a9~=nil) and (t.type=="attack" or t.label~=nil) then
+        n=math.max(tonumber(t.val) or 0,tonumber(t.val_a9) or 0)
+    end
+    return math.max(0,n)
+end
+local function predictedIncoming(b)
+    local listed=tonumber(b.incomingHpLoss) or 0
+    local preview=0
+    for _,e in ipairs(b.enemies or {}) do if alive(e) then preview=preview+voidIntentValue(e) end end
+    return math.max(listed,preview)
+end
+local function voidCardInfo(c)
+    local desc=string.lower(tostring(c.desc or c.printed_desc or "")):gsub("<[^>]->","")
+    local hits=math.max(1,tonumber(c.hits) or 1)
+    local cost=math.max(0,tonumber(c.cost) or 0)
+    if c.xCost then cost=0 end
+    local dmg=math.max(0,tonumber(c.base_damage) or 0)*hits
+    if dmg<=0 then dmg=(tonumber(desc:match("deal%s+(%d+)%s+dmg")) or 0)*hits end
+    local block=math.max(0,tonumber(c.base_block) or 0)
+    if block<=0 then block=tonumber(desc:match("gain%s+(%d+)%s+def")) or 0 end
+    local equal=false; local flat=math.max(0,tonumber(c.apply_void) or 0)
+    if desc:find("void",1,true) then
+        if desc:find("equal to",1,true) and (desc:find("deal",1,true) or desc:find("dmg",1,true)) then equal=true end
+        for n in desc:gmatch("apply%s+(%d+)%s+void") do flat=flat+(tonumber(n) or 0) end
+    end
+    local heal=0
+    for n in desc:gmatch("heal%s+(%d+)") do heal=heal+(tonumber(n) or 0) end
+    return {cost=cost,dmg=dmg,block=block,equal=equal,flat=flat,heal=heal,draw=desc:find("draw",1,true)~=nil}
+end
+local function voidTargetPlan(st,b,target)
+    local rawHp=tonumber(target.hp) or 0; local startHp=math.max(0,rawHp)
+    local startVoid=tonumber(type(target.status)=="table" and target.status.void or 0) or 0
+    local enemyBlock=math.max(0,tonumber(target.block) or 0)
+    local hp=math.max(0,tonumber(st.hp) or 0); local maxHp=math.max(hp,tonumber(st.maxHp) or hp)
+    local incoming=predictedIncoming(b); local curBlock=math.max(0,tonumber(b.playerBlock) or 0)
+    local energy=math.max(0,tonumber(b.energy) or 0)
+    local cards,infos={},{}
+    for _,c in ipairs(b.hand or {}) do
+        if #cards<12 and cardUsable(c,b) then cards[#cards+1]=c; infos[#infos+1]=voidCardInfo(c) end
+    end
+    local n=#cards; local best={score=-math.huge,indices={},all=false}
+    local alreadyDoomed=startVoid>=startHp and startHp>0
+    local lowHp=hp<=maxHp*0.4
+    local maskCount=1; for _=1,n do maskCount=maskCount*2 end
+    for mask=0,maskCount-1 do
+        local cost,dmg,eqRaw,flat,block,heal,count=0,0,0,0,0,0,0
+        local ok=true
+        local bit=1
+        for i=1,n do
+            if math.floor(mask/bit)%2==1 then
+                local z=infos[i]; cost=cost+z.cost
+                if cost>energy then ok=false; break end
+                dmg=dmg+z.dmg; if z.equal then eqRaw=eqRaw+z.dmg end
+                flat=flat+z.flat; block=block+z.block; heal=heal+z.heal; count=count+1
+            end
+            bit=bit*2
+        end
+        if ok then
+            local dealt=math.max(0,dmg-enemyBlock)
+            local hpAfter=math.max(0,startHp-dealt)
+            local voidAfter=startVoid+math.min(dealt,eqRaw)+flat
+            local eliminated=alreadyDoomed or hpAfter<=0 or voidAfter>=hpAfter
+            local voidKill=not alreadyDoomed and hpAfter>0 and voidAfter>=hpAfter
+            local playerHp=math.min(maxHp,hp+heal)-math.max(0,incoming-curBlock-block)
+            local survive=playerHp>0
+            local progress=(startHp-hpAfter)+math.max(0,voidAfter-startVoid)
+            local score
+            if eliminated and survive then
+                -- Prefer enough DEF to live comfortably, then spend less energy.
+                score=1000000+math.min(playerHp,maxHp)*100-progress*0.001-cost*0.01+(voidKill and 5 or 0)
+            elseif not survive then
+                -- If no line survives, keep the patient alive as long as possible
+                -- before gambling on damage or completing Void.
+                score=-1000000+playerHp*1000+progress*5+(eliminated and 2000 or 0)
+            else
+                -- Nonlethal turn: progress toward the Void threshold, but value
+                -- remaining HP much more when already low.
+                local safetyWeight=lowHp and 300 or ((incoming>0) and 55 or 20)
+                score=progress*100+playerHp*safetyWeight-cost*0.01
+                if alreadyDoomed then score=playerHp*safetyWeight+5000 end
+            end
+            if score>best.score then
+                local ids={}; local pickBit=1; for i=1,n do if math.floor(mask/pickBit)%2==1 then ids[#ids+1]=i end; pickBit=pickBit*2 end
+                best={score=score,indices=ids,all=eliminated,hpAfter=hpAfter,voidAfter=voidAfter,playerHp=playerHp,survive=survive,progress=progress,lowHp=lowHp,incoming=incoming}
+            end
+        end
+    end
+    return best,cards,infos
+end
+local function chooseVoidCard(st,b)
+    local best=nil
+    for _,e in ipairs(b.enemies or {}) do
+        if alive(e) then
+            local plan,cards,infos=voidTargetPlan(st,b,e)
+            if #plan.indices>0 and (not best or plan.score>best.plan.score) then best={plan=plan,cards=cards,infos=infos,target=e} end
+        end
+    end
+    if not best then return nil end
+    local p=best.plan; local ids=table.clone(p.indices)
+    local initialVoid=tonumber(type(best.target.status)=="table" and best.target.status.void or 0) or 0
+    local incoming=predictedIncoming(b); local curBlock=tonumber(b.playerBlock) or 0
+    local needDefense=p.survive and (tonumber(st.hp) or 0)-math.max(0,incoming-curBlock)>0 and p.playerHp<=math.max(1,tonumber(st.hp) or 0)+2
+    table.sort(ids,function(a,z)
+        local x,y=best.infos[a],best.infos[z]
+        if needDefense then if (x.block>0)~=(y.block>0) then return x.block>0 end end
+        local xv=x.equal and 1 or (x.flat>0 and 1 or 0); local yv=y.equal and 1 or (y.flat>0 and 1 or 0)
+        if xv~=yv then return xv>yv end
+        if x.dmg~=y.dmg then return x.dmg>y.dmg end
+        return x.block>y.block
+    end)
+    local chosen=best.cards[ids[1]]; local info=best.infos[ids[1]]
+    S.plan=string.format("%s target=%s void %d→%d hp %d→%d | incoming %d→hp %d | %s%s",tostring(chosen.name),tostring(best.target.name),initialVoid,p.voidAfter or initialVoid,tonumber(best.target.hp) or 0,p.hpAfter or 0,incoming,p.playerHp or 0,p.indices and p.all and "lethal planned" or "stacking Void",p.lowHp and " • low-HP defense" or "")
+    note("Void plan: "..S.plan)
+    return chosen,best.target,p
+end
+local function chooseCard(st,b)
+    if b==nil then b=st; st=nil end
+    if C.strategy=="void" then return chooseVoidCard(st or {},b) end
+    return chooseBalancedCard(b)
 end
 local function chooseConsumable(st,b)
     if b.playerTurn==false or b.partyTurnReady==true or b.pendingCardRequirement or b.pendingCardChoice then return nil end
@@ -229,8 +373,8 @@ local function endTurn(b)
     local p={confirmed=true,intent=((b.partyTurnReady==true) and "cancel_end_turn" or "end_turn"),turnNumber=math.max(1,math.floor(tonumber(b.turn) or 1))}
     send("EndTurn",p); S.endTurns=S.endTurns+1; note("End turn "..tostring(p.turnNumber))
 end
-local function playCard(b,c)
-    local target=bestTarget(b); local ti=target and (target.index or target.slot or 1) or 1
+local function playCard(b,c,targetArg)
+    local target=targetArg or bestTarget(b); local ti=target and (target.index or target.slot or 1) or 1
     local p={handIndex=tonumber(c.index) or 1,cardInstanceId=c.instanceId,targetIndex=ti}
     send("PlayCard",p); S.plays=S.plays+1; note(string.format("Play %s (%s) cost %s → enemy %s | energy %s→%s",tostring(c.name),tostring(c.typeName),tostring(c.cost),tostring(ti),tostring(b.energy),tostring((tonumber(b.energy) or 0)-(tonumber(c.cost) or 0))))
 end
@@ -719,8 +863,8 @@ local function step()
         -- healing when hurt), instead of only at lethal HP.
         local item,itemTarget=chooseConsumable(st,b)
         if item then send("UseConsumable",{inventoryIndex=item.inventoryIndex,targetIndex=itemTarget}); note("Use item "..tostring(item.name).." — "..tostring(item.desc).." (target "..tostring(itemTarget)..")"); return end
-        local c=chooseCard(b)
-        if c then playCard(b,c)
+        local c,plannedTarget=chooseCard(st,b)
+        if c then playCard(b,c,plannedTarget)
         else endTurn(b) end
     elseif st.mode=="treasure" then
         send("OpenTreasure",{}); note("Open treasure chest")
@@ -842,6 +986,10 @@ local function step()
     else S.last="Mode '"..tostring(st.mode).."' needs handler." end
 end
 
+local function setStrategy(v)
+    if v~="void" and v~="balanced" then v="void" end
+    C.strategy=v; save(); note("Battle strategy: "..(v=="void" and "Void Execution" or "Balanced"))
+end
 local okW,WindUI=pcall(function() local fn=assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))); return fn() end)
 if okW and type(WindUI)=="table" then
     local W=WindUI:CreateWindow({Title="RENPŌ Autopilot",Folder="RenpoAuto",Icon="solar:sword-bold",IconSize=22,Size=UDim2.fromOffset(570,650),Resizable=true,SideBarWidth=150,HideSearchBar=true,Topbar={Height=44,ButtonsType="Mac"}})
@@ -849,13 +997,20 @@ if okW and type(WindUI)=="table" then
     tab:Section({Title="Full-run automation",Opened=true})
     tab:Toggle({Title="Enable RENPŌ Autopilot",Desc="Automatically chooses map rooms, plays legitimate playable cards, targets enemies and ends turn. Stops on reward/shop/rest/event screens until their handlers are verified.",Value=C.enabled,Callback=function(v) C.enabled=v and true or false; save(); note(C.enabled and "Autopilot enabled" or "Autopilot paused") end})
     tab:Toggle({Title="Auto lobby: start/retry runs and reveal unlocks",Desc="After death declines paid revives, retries, clicks Solo + Start in lobby, continues intro, and reveals pending card unlocks. Never buys Robux offers.",Value=C.autoLobby,Callback=function(v) C.autoLobby=v and true or false; save(); note(C.autoLobby and "Auto lobby enabled" or "Auto lobby disabled") end})
+    local strategyDesc="Void Execution: plans combinations of cards, applies Void, damages toward Void >= HP, and values DEF more at low HP using the enemy's next intent. Balanced: previous greedy damage/block behavior."
+    local okDD=pcall(function()
+        tab:Dropdown({Title="Battle Strategy",Desc=strategyDesc,Values={"void","balanced"},Value=C.strategy,Callback=setStrategy})
+    end)
+    if not okDD then pcall(function()
+        tab:Button({Title="Battle Strategy: "..tostring(C.strategy),Desc=strategyDesc,Callback=function() setStrategy(C.strategy=="void" and "balanced" or "void") end})
+    end) end
     S.pStatus=tab:Paragraph({Title="Live run state",Desc="Loading…"})
     S.pAction=tab:Paragraph({Title="Last action / log",Desc="—"})
     tab:Paragraph({Title="Verification",Desc="All commands use ActionPayloadControls.Stamp and the normal Action RemoteEvent with a unique clientActionId. PlayCard, EndTurn and ChooseRoom were first verified individually against the live run before enabling this loop."})
 end
 local thread=task.spawn(function() while S.running do task.wait(0.22); if S.running and C.enabled then local ok,err=pcall(step); if not ok then S.errors=S.errors+1; note("ERROR: "..tostring(err)) end end end end)
 local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pStatus then pcall(function()
-    S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nTurn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
+    S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nStrategy: %s  •  Turn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,tostring(C.strategy),S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
     S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n")) end) end end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); if S.window then pcall(function() S.window:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.2.3",_debug={send=send,chooseCard=chooseCard,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.3.0",setStrategy=setStrategy,_debug={send=send,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
