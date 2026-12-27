@@ -6,7 +6,7 @@ local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpSer
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,Wanted={}}
-local S={running=true,version="0.4.2",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.4.3",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -53,7 +53,7 @@ local function inventoryText()
     local rows={}; local stocks={}
     for _,it in d.bagInventory do if type(it)=="table" then local id=tostring(it.itemId or "?"); local qty=tonumber(it.quantity) or 0; rows[#rows+1]=string.format("%s x%s",id,tostring(qty)); local k=string.lower(id); stocks[k]=(stocks[k] or 0)+qty end end; table.sort(rows)
     local gear=count(d.bagEquipment); local heal=stocks["heal potion"] or 0; local energy=stocks["energy potion"] or 0; local captures=0
-    for k,n in pairs(stocks) do if string.find(k,"plate",1,true) then captures=captures+n end end
+    for k,n in pairs(stocks) do if string.find(k,"plate",1,true) and not string.find(k,"scrap",1,true) then captures=captures+n end end
     local out={"Inventory: "..#rows.." item stacks, "..gear.." equipment entries in bag.","Healing stock: "..heal.." Heal Potion(s), "..energy.." Energy Potion(s). "..(heal<5 and "Low — restock before long boss or Astral runs." or "Healthy reserve for normal fights."),"Capture stock: "..captures.." plate item(s). "..(captures<5 and "Low — save captures for wanted species." or "Use freely on wanted catches; avoid wasting them on full-HP targets."),"Equipment advice: "..(gear==0 and "No equipment in bag; rely on team matchups and keep healing stock." or "Compare equipment effects with your highest-value Eleons before selling.")}
     for i=1,math.min(#rows,15) do out[#out+1]=rows[i] end
     return table.concat(out,"\n")
