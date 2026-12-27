@@ -5,8 +5,8 @@ local Players=game:GetService("Players"); local LP=Players.LocalPlayer
 local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService"); local UIS=game:GetService("UserInputService")
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
-local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,Wanted={}}
-local S={running=true,version="0.7.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,Wanted={}}
+local S={running=true,version="0.8.1",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -18,6 +18,7 @@ local okSheets,Sheets=pcall(require,RS.Framework.BattleSheets)
 local okTypes,TypeChart=pcall(require,RS.Shared.GameData.EleonTypeChart)
 local okPD,PD=pcall(require,RS.Shared.PlayerData)
 local okInc,IncRemote=pcall(require,RS.Client.Systems.Incubator.IncubatorRemote)
+local okGrass,GrassData=pcall(require,RS.Shared.Modules.Eleons.GrassSpawnData)
 local okCatalog,Catalog=pcall(function() return require(RS.Shared.Modules.Eleons.Pedia).getCatalog() end)
 if not okCatalog or type(Catalog)~="table" then Catalog={} end
 local CAT_BY_SPECIES={}
@@ -475,10 +476,10 @@ do
         end
         local function heading(p,txt) local l=Instance.new("TextLabel"); l.BackgroundTransparency=1; l.Size=UDim2.new(1,-8,0,25); l.Font=Enum.Font.GothamBold; l.TextSize=16; l.TextXAlignment=Enum.TextXAlignment.Left; l.TextColor3=Color3.fromRGB(187,205,255); l.Text=txt; l.LayoutOrder=#p:GetChildren()+1; l.Parent=p; return l end
         local function para(p,txt,color) local l=Instance.new("TextLabel"); l.BackgroundTransparency=1; l.Size=UDim2.new(1,-8,0,0); l.AutomaticSize=Enum.AutomaticSize.Y; l.TextWrapped=true; l.Font=Enum.Font.Gotham; l.TextSize=14; l.TextXAlignment=Enum.TextXAlignment.Left; l.TextYAlignment=Enum.TextYAlignment.Top; l.TextColor3=color or Color3.fromRGB(215,219,234); l.Text=txt; l.LayoutOrder=#p:GetChildren()+1; l.Parent=p; return l end
-        local function toggleButton(p,key,txt)
+        local function toggleButton(p,key,txt,after)
             local b=Instance.new("TextButton"); b.Size=UDim2.new(1,-8,0,32); b.Font=Enum.Font.GothamMedium; b.TextSize=14; b.TextXAlignment=Enum.TextXAlignment.Left; b.LayoutOrder=#p:GetChildren()+1; b.Parent=p
             local function paint() b.Text=(C[key] and "  [ ON ]   " or "  [ OFF ]  ")..txt; b.BackgroundColor3=C[key] and Color3.fromRGB(36,95,78) or Color3.fromRGB(45,47,60); b.TextColor3=C[key] and Color3.fromRGB(195,255,224) or Color3.fromRGB(205,209,226) end
-            b.Activated:Connect(function() C[key]=not C[key]; save(); note(txt.." "..tostring(C[key])); local pok,pe=pcall(paint); if not pok then note("Toggle paint failed: "..tostring(pe)) end; S.refreshRequested=true end); paint(); return b
+            b.Activated:Connect(function() C[key]=not C[key]; save(); note(txt.." "..tostring(C[key])); local pok,pe=pcall(paint); if not pok then note("Toggle paint failed: "..tostring(pe)) end; if after then local aok,aerr=pcall(after,C[key]); if not aok then note("Toggle action failed: "..tostring(aerr)) end end; S.refreshRequested=true end); paint(); return b
         end
         local function actionButton(p,txt,callback)
             local b=Instance.new("TextButton"); b.Size=UDim2.new(1,-8,0,32); b.BackgroundColor3=Color3.fromRGB(50,57,82); b.TextColor3=Color3.fromRGB(221,228,255); b.Font=Enum.Font.GothamMedium; b.TextSize=14; b.Text=txt; b.LayoutOrder=#p:GetChildren()+1; b.Parent=p
@@ -526,6 +527,7 @@ do
         search:GetPropertyChangedSignal("Text"):Connect(function() local q=string.lower(search.Text); for _,btn in pairs(optionButtons) do btn.Visible=(q=="" or string.find(string.lower(btn.Text),q,1,true)~=nil) end end)
         huntButton.Activated:Connect(function() huntList.Visible=not huntList.Visible end)
         toggleButton(wp,"AutoRunUndesired","Auto Run Undesired"); toggleButton(wp,"CatchShiny","Catch Shiny")
+        toggleButton(wp,"GrassHud","Show spawn chances above each grass patch (official GrassSpawns weights)",function(v) for _,overlay in ipairs(S.grassOverlays or {}) do pcall(function() overlay.Enabled=v end) end end)
         actionButton(wp,"Add current opponent to wanted",function() local s=S.session or current(); local v=s and s.LatestView(); if not s or not v or not v.Phase or v.Phase=="ended" then note("No active opponent to add") return end; local seen={}; for _,e in pairs(v.Eleons) do if e.Seat and s.Seat and tostring(e.Seat)~=tostring(s.Seat) and e.Species and not seen[e.Species] then seen[e.Species]=true; addWanted(e.Species) end end; if S.updateHuntButton then S.updateHuntButton() end end)
         actionButton(wp,"Clear wanted list (make all wanted)",function() clearWanted(); if S.updateHuntButton then S.updateHuntButton() end end)
         actionButton(wp,"Cycle catch readiness goal",function() local goals={15,25,35,50,65}; local n=15; for _,g in ipairs(goals) do if g==tonumber(C.CatchThreshold) then n=goals[(table.find(goals,g)%#goals)+1]; break end end; C.CatchThreshold=n; save(); note("Catch readiness goal: "..n.."%") end)
@@ -560,6 +562,40 @@ do
         S.refreshSnapshot=refreshSnapshotText
         actionButton(dp,"Refresh diagnostic snapshot",refreshSnapshotText)
         para(dp,"Scope: automatic battle actions use the game's legal choice list and normal session submission. Advisors are read-only. Real-money purchases, gifts, trades and unverified lobby claims are deliberately excluded. This lightweight panel replaces the heavy WindUI window to fix lag.",Color3.fromRGB(150,157,181))
+        -- World-space grass rosters. Each visible patch carries its own official
+        -- GrassSpawns chance table; nearby only (MaxDistance), so the patch you
+        -- are standing in shows its species and normalised percentages above it.
+        if okGrass and GrassData then
+            local folder=Instance.new("Folder"); folder.Name="EleonsHelper_GrassOverlays"; folder.Parent=workspace; S.grassFolder=folder; S.grassOverlays={}
+            local function friendlyName(id) local e=CAT_BY_SPECIES[tostring(id)]; return e and tostring(e.displayName or id) or tostring(id) end
+            local function chanceLine(list)
+                local a={}; local total=0
+                for _,c in ipairs(list or {}) do local n=tonumber(c.Chance) or 0; if n>0 then total=total+n; a[#a+1]={name=tostring(c.Name),chance=n} end end
+                table.sort(a,function(x,y) return x.chance>y.chance end)
+                local out={}; for _,c in ipairs(a) do local pct=c.chance/math.max(total,0.0001)*100; local s=(math.abs(pct-math.floor(pct+0.5))<0.05) and tostring(math.floor(pct+0.5)) or string.format("%.1f",pct); out[#out+1]=friendlyName(c.name).." "..s.."%" end
+                return table.concat(out,"  •  ")
+            end
+            local seen={}
+            for _,d in ipairs(workspace:GetDescendants()) do
+                if d:IsA("Model") then
+                    local id=d:GetAttribute("GrassSpawnId")
+                    if type(id)=="string" and id~="" and not seen[id] then
+                        seen[id]=true
+                        local spawn=GrassData.findGrassSpawn(id)
+                        if spawn then
+                            local day=chanceLine(spawn.eleonChances); local night=spawn.eleonChancesNight and chanceLine(spawn.eleonChancesNight) or day
+                            local text=id.."   ·   Lv"..tostring(spawn.minLevel).."–"..tostring(spawn.maxLevel).."\nDay:   "..day
+                            local hasNight=night~=day; if hasNight then text=text.."\nNight: "..night end
+                            local lines=1+(hasNight and 2 or 1)+((#day>68) and 1 or 0)+((hasNight and #night>66) and 1 or 0)
+                            local bg=Instance.new("BillboardGui"); bg.Name="EleonsGrass_"..id; bg.Adornee=d; bg.Size=UDim2.fromOffset(400,10+19*lines); bg.StudsOffsetWorldSpace=Vector3.new(0,d:GetExtentsSize().Y*0.5+4,0); bg.AlwaysOnTop=true; bg.MaxDistance=45; bg.LightInfluence=0; bg.Enabled=C.GrassHud; bg.Parent=folder
+                            local lab=Instance.new("TextLabel"); lab.Size=UDim2.fromScale(1,1); lab.BackgroundColor3=Color3.fromRGB(18,20,28); lab.BackgroundTransparency=0.12; lab.BorderSizePixel=0; lab.TextColor3=Color3.fromRGB(235,241,255); lab.Font=Enum.Font.GothamMedium; lab.TextSize=14; lab.TextWrapped=true; lab.TextXAlignment=Enum.TextXAlignment.Left; lab.TextYAlignment=Enum.TextYAlignment.Top; lab.Text=text; lab.Parent=bg
+                            local cr=Instance.new("UICorner"); cr.CornerRadius=UDim.new(0,8); cr.Parent=lab
+                            S.grassOverlays[#S.grassOverlays+1]=bg
+                        end
+                    end
+                end
+            end
+        end
         S.uiLabels={Battle=S.uiBattle,Wanted=S.uiWanted,Compare=S.uiCompare,Inventory=S.uiInventory,Astral=S.uiAstral,Utility=S.uiUtility,Log=S.uiLog}
         selectPage("Battle")
     end,function(e) return tostring(e).."\n"..debug.traceback("",2) end)
@@ -583,6 +619,7 @@ api={running=true,config=C,state=S,stop=function()
     if S.uiThread and S.uiThread~=coroutine.running() then pcall(task.cancel,S.uiThread) end
     if S.dragConnection then pcall(function() S.dragConnection:Disconnect() end); S.dragConnection=nil end
     if S.dragEndConnection then pcall(function() S.dragEndConnection:Disconnect() end); S.dragEndConnection=nil end
+    if S.grassFolder then pcall(function() S.grassFolder:Destroy() end); S.grassFolder=nil end
     if S.window then pcall(function() S.window:Destroy() end) end
     local g=getgenv()
     if type(g.EleonsHub)=="table" and (g.EleonsHub==api or g.EleonsHub.state==S) then g.EleonsHub=nil end
