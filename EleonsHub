@@ -5,8 +5,8 @@ local Players=game:GetService("Players"); local LP=Players.LocalPlayer
 local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService"); local UIS=game:GetService("UserInputService")
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
-local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,Wanted={}}
-local S={running=true,version="0.8.1",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,Wanted={}}
+local S={running=true,version="0.9.2",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -114,6 +114,53 @@ local function collectReadyNow()
         else local why=ok and (b or a or "not ready") or a; S.lastCollect="Incubator collection not accepted: "..tostring(why); note(S.lastCollect) end
     end)
     return true,S.lastCollect
+end
+-- Experimental normal-character walking toward the nearest grass patch. It
+-- calls only Humanoid:MoveTo/Move, never teleports or inputs, and pauses in battles.
+local function stopFarmMovement()
+    local character=LP.Character; local hum=character and character:FindFirstChildOfClass("Humanoid"); local root=character and character:FindFirstChild("HumanoidRootPart")
+    if hum then pcall(function() hum:Move(Vector3.zero,false) end); if root then pcall(function() hum:MoveTo(root.Position) end) end end
+end
+local function farmTick()
+    local character=LP.Character; local hum=character and character:FindFirstChildOfClass("Humanoid"); local root=character and character:FindFirstChild("HumanoidRootPart")
+    if not hum or not root or hum.Health<=0 then S.farmStatus="Paused — no living character"; return end
+    local overlays=S.grassOverlays; if not overlays or #overlays==0 then S.farmStatus="Paused — grass zones still loading"; return end
+    -- Cache the real grass-blade hitbox centres once. The model's bounding-box
+    -- centre is mostly empty ground and does not trigger encounters.
+    if not S.farmHitParts then
+        S.farmHitParts={}
+        for _,entry in ipairs(overlays) do
+            local model=entry.Adornee; local hb=model and model:FindFirstChild("Hitbox",true); local parts={}
+            if hb then for _,p in ipairs(hb:GetDescendants()) do if p:IsA("BasePart") then parts[#parts+1]={p=p,x=p.Position.X,z=p.Position.Z} end end end
+            if #parts>0 then S.farmHitParts[#S.farmHitParts+1]={name=model.Name,model=model,parts=parts} end
+        end
+    end
+    if #S.farmHitParts==0 then S.farmStatus="Paused — no grass hitboxes found"; return end
+    local now=os.clock(); local px=root.Position.X; local pz=root.Position.Z
+    local nearestGroup,bestPart,bestD=nil,nil,1e18
+    for _,group in ipairs(S.farmHitParts) do
+        for _,part in ipairs(group.parts) do local d=math.sqrt((part.x-px)^2+(part.z-pz)^2); if d<bestD then bestD=d;bestPart=part;nearestGroup=group end end
+    end
+    if not nearestGroup or not bestPart then S.farmStatus="Paused — no reachable grass hitbox"; return end
+    if S.farmTarget then
+        local tx=S.farmTarget.X-px; local tz=S.farmTarget.Z-pz
+        if tx*tx+tz*tz<1.44 then S.farmTarget=nil end
+    end
+    if not S.farmTarget or now>=(S.farmTargetUntil or 0) then
+        local chosen=bestPart; local chosenD=bestD
+        if bestD<1.5 then
+            -- Already in a tuft: keep moving to another nearby blade so the
+            -- game's MoveDirection check stays nonzero inside grass.
+            local candidates={}; local radius=bestD+14
+            for _,part in ipairs(nearestGroup.parts) do local d=math.sqrt((part.x-px)^2+(part.z-pz)^2); if d>1.6 and d<=radius then candidates[#candidates+1]={part=part,d=d} end end
+            if #candidates==0 then for _,part in ipairs(nearestGroup.parts) do local d=math.sqrt((part.x-px)^2+(part.z-pz)^2); if d>1.6 then candidates[#candidates+1]={part=part,d=d} end end end
+            if #candidates>0 then table.sort(candidates,function(a,b) return a.d<b.d end); local pick=candidates[1]; chosen=pick.part; chosenD=pick.d; S.farmMode="next tuft" else S.farmMode="inside tuft" end
+        elseif bestD<14 then S.farmMode="nearest tuft"
+        else S.farmMode="approach patch" end
+        local p=chosen.p.Position; S.farmTarget=Vector3.new(p.X,root.Position.Y,p.Z); S.farmTargetUntil=now+math.clamp(chosenD/12+0.5,0.8,5)
+    end
+    local t=S.farmTarget; local moveOk,moveErr=pcall(function() hum:MoveTo(Vector3.new(t.X,root.Position.Y,t.Z)) end)
+    if moveOk then S.farmStatus=string.format("Roaming %s — %s — %.1f studs from tuft",tostring(nearestGroup.name),tostring(S.farmMode),bestD) else S.farmStatus="Paused — Humanoid movement unavailable: "..tostring(moveErr) end
 end
 
 -- ---------- Battle analysis ----------
@@ -341,6 +388,19 @@ S.threads[#S.threads+1]=task.spawn(function()
                 if C.Enabled and C.AutoBattle and v.Phase=="selection" then local legal=s.Choices:Get(); if legal then submit(s,v,legal) elseif not S.busy then S.decision="Waiting for server menu…" end end
                 if v.Phase=="ended" then S.decision="Battle ended: "..tostring(v.Outcome).." ("..tostring(v.EndReason)..")" end
             else S.phase="exploration"; S.battleId=""; S.battleText="No active battle"; S.decision=C.Enabled and "Watching for battle…" or "Master switch off" end
+            if C.AutoFarmGrass then
+                S.farmWasEnabled=true
+                local inBattle=s and v and v.Phase~="ended"
+                if inBattle then
+                    if not S.wasInBattle then S.wasInBattle=true; stopFarmMovement(); note("Grass farm paused: battle started") end
+                    S.farmTarget=nil; S.farmStatus="Paused — in battle ("..tostring(v.Phase)..")"
+                else
+                    if S.wasInBattle then S.wasInBattle=false; S.farmTarget=nil; S.farmCooldownUntil=os.clock()+5; note("Grass farm: battle ended; waiting encounter grace") end
+                    if os.clock()<(S.farmCooldownUntil or 0) then S.farmStatus="Waiting encounter grace…" else farmTick() end
+                end
+            elseif S.farmWasEnabled then
+                S.farmWasEnabled=false; S.wasInBattle=false; S.farmTarget=nil; S.farmStatus=nil; stopFarmMovement(); note("Grass farm: stopped")
+            end
         end)
         if not ok then S.lastError=tostring(err) end
         task.wait(0.28)
@@ -528,6 +588,7 @@ do
         huntButton.Activated:Connect(function() huntList.Visible=not huntList.Visible end)
         toggleButton(wp,"AutoRunUndesired","Auto Run Undesired"); toggleButton(wp,"CatchShiny","Catch Shiny")
         toggleButton(wp,"GrassHud","Show spawn chances above each grass patch (official GrassSpawns weights)",function(v) for _,overlay in ipairs(S.grassOverlays or {}) do pcall(function() overlay.Enabled=v end) end end)
+        toggleButton(wp,"AutoFarmGrass","Auto run around grass to seek encounters (moves your character; pauses in battle)")
         actionButton(wp,"Add current opponent to wanted",function() local s=S.session or current(); local v=s and s.LatestView(); if not s or not v or not v.Phase or v.Phase=="ended" then note("No active opponent to add") return end; local seen={}; for _,e in pairs(v.Eleons) do if e.Seat and s.Seat and tostring(e.Seat)~=tostring(s.Seat) and e.Species and not seen[e.Species] then seen[e.Species]=true; addWanted(e.Species) end end; if S.updateHuntButton then S.updateHuntButton() end end)
         actionButton(wp,"Clear wanted list (make all wanted)",function() clearWanted(); if S.updateHuntButton then S.updateHuntButton() end end)
         actionButton(wp,"Cycle catch readiness goal",function() local goals={15,25,35,50,65}; local n=15; for _,g in ipairs(goals) do if g==tonumber(C.CatchThreshold) then n=goals[(table.find(goals,g)%#goals)+1]; break end end; C.CatchThreshold=n; save(); note("Catch readiness goal: "..n.."%") end)
@@ -604,6 +665,7 @@ end
 
 if not S.window then
     S.running=false
+    if S.farmWasEnabled then pcall(stopFarmMovement); S.farmWasEnabled=false end
     for _,t in ipairs(S.threads) do pcall(task.cancel,t) end
     S.threads={}
     getgenv().EleonsHubLastError=S.uiError or "Native panel was not created"
