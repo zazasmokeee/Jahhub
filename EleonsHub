@@ -5,8 +5,8 @@ local Players=game:GetService("Players"); local LP=Players.LocalPlayer
 local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService"); local UIS=game:GetService("UserInputService")
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
-local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchMaxAttempts=2,CatchShiny=true,CatchNewWhenEmpty=true,AutoStoreCaught=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,FastBattle=true,AutoCraftSelected=false,StopOnDesiredCatch=false,AdvanceWhenAreaComplete=false,WebhookURL="",Wanted={}}
-local S={running=true,version="0.11.4",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchMaxAttempts=2,CatchShiny=true,CatchNewWhenEmpty=true,AutoStoreCaught=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,FastBattle=true,AutoCraftSelected=false,CraftRecipeCategory="",CraftRecipeName="",StopOnDesiredCatch=false,AdvanceWhenAreaComplete=false,WebhookURL="",Wanted={}}
+local S={running=true,version="0.12.1",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -26,6 +26,10 @@ local okCatalog,Catalog=pcall(function() return require(RS.Shared.Modules.Eleons
 if not okCatalog or type(Catalog)~="table" then Catalog={} end
 local CAT_BY_SPECIES={}
 for _,entry in ipairs(Catalog) do if type(entry)=="table" and entry.speciesName then CAT_BY_SPECIES[entry.speciesName]=entry end end
+
+-- Live-mapped from the opened Crafting Bench UI in display order.
+local CRAFT_RECIPES={"Burn Antidote", "Frost Antidote", "Heal Potion", "Panic Antidote", "Paralysis Antidote", "Poison Antidote", "Sleeping Antidote", "Ultra Heal Potion", "Energy Potion", "Revival Potion", "Ultra Energy Potion", "Ultra Revival Potion", "Carbon Scarf", "Garden Cowl", "Old Collar", "Snorkel Mask", "Basic Amulet", "Fire Amulet", "Flora Amulet", "Water Amulet", "Accel-core", "Hiking Rope", "Kineti-core", "Potenti-core", "Power Hammer", "Shiv of Overkill", "Air Amulet", "Bug Amulet", "Earth Amulet", "Electric Amulet", "Fairy Amulet", "Frost Amulet", "Martial Amulet", "Metal Amulet", "Mystic Amulet", "Psychic Amulet", "Shadow Amulet", "Soul Amulet", "Toxic Amulet", "Boom-horn", "Drain Fang", "Gym Weight", "Running Watch", "Calm Balm", "Focus Scope", "Fourfold Shard", "Safety Gear", "Alloy Star", "Chitin Star", "Combat Star", "Eclipse Star", "Ember Star", "Foliage Star", "Geo Star", "Glimmer Star", "Gust Star", "Mind Star", "Null Star", "Primal Star", "Shock Star", "Snow Star", "Spirit Star", "Splash Star", "Venom Star", "Amethyst Crown", "Butterfly Comb", "Flower Bouquet", "Luminant Honey", "Neddle Bud", "Brooding Shake", "Centered Shake", "Curious Shake", "Disciplined Shake", "Focused Shake", "Gritty Shake", "Headstrong Shake", "Imaginative Shake", "Inspired Shake", "Nestled Shake", "Patient Shake", "Pensive Shake", "Perceptive Shake", "Realist Shake", "Reserved Shake", "Restless Shake", "Risktaker Shake", "Settled Shake", "Skittish Shake", "Sluggish Shake", "Sprightly Shake", "Stalwart Shake", "Steady Shake", "Stubborn Shake", "Volatile Shake", "Nature Charm", "Shiny Charm", "Hidden Passive Scroll", "Stat Booster Charm", "Ultra Shiny Charm", "Floral Legend Signet", "Gleaming Forest Charmlet", "Petal Omen Amulet", "Sealbearer’s Pendant", "Floral Prism Tailsman", "Forest Legend Ring", "Mythbloom Medallion", "Verdant Relic Ring", "Bottled Air Dreams", "Bottled Basic Dreams", "Bottled Bug Dreams", "Bottled Dark Dreams", "Bottled Earth Dreams", "Bottled Electric Dreams", "Bottled Fairy Dreams", "Bottled Fire Dreams", "Bottled Flora Dreams", "Bottled Frost Dreams", "Bottled Martial Dreams", "Bottled Metal Dreams", "Bottled Mystic Dreams", "Bottled Psychic Dreams", "Bottled Soul Dreams", "Bottled Toxic Dreams", "Bottled Water Dreams", "Evo Star", "Fang Charm", "Omen Plume", "Signet Band", "Hollow Fang", "Medallion Disc", "Relic Band", "Scaled Band", "Cosmetic Capsule", "Emote Capsule", "Profile Capsule"}
+local CRAFT_SECTIONS={{"Potions",1,12},{"Equipment",13,47},{"Evolution Items",48,69},{"Consumables",70,94},{"Charms",95,99},{"Accessories",100,107},{"Materials",108,132},{"Special",133,135}}
 local SKILLS={}
 if okSheets and type(Sheets)=="table" and type(Sheets.get)=="function" then
     pcall(function() local sh=Sheets.get("Eleon"); if type(sh.Skills)=="table" then for _,v in pairs(sh.Skills) do if type(v)=="table" and v.Name then SKILLS[tostring(v.Name)]=v end end end end)
@@ -578,6 +582,41 @@ S.threads[#S.threads+1]=task.spawn(function()
                     end
                 else S.lastCraft="Open the Crafting Bench screen first" end
             end
+            if S.craftRequest then
+                local req=S.craftRequest; local pg=LP:FindFirstChild("PlayerGui"); local craftGui=pg and pg:FindFirstChild("CraftingScreenLive")
+                if not craftGui or not craftGui.Enabled then S.craftStatus="Open the Lobby Crafting Bench first"; S.craftRequest=nil
+                else
+                    local craftingTab=craftGui:FindFirstChild("CraftingTab",true)
+                    if craftingTab then pcall(function() firesignal(craftingTab.Activated) end) end
+                    S.craftPendingSelect={name=req.name,at=os.clock()+0.35}; S.craftRequest=nil
+                    S.craftStatus="Switching to Crafting Bench tab for "..req.name.."…"; note(S.craftStatus)
+                end
+            end
+            if S.craftPendingSelect and os.clock()>=S.craftPendingSelect.at then
+                local req=S.craftPendingSelect; S.craftPendingSelect=nil
+                local pg=LP:FindFirstChild("PlayerGui"); local craftGui=pg and pg:FindFirstChild("CraftingScreenLive")
+                if craftGui and craftGui.Enabled then
+                    local board=craftGui:FindFirstChild("CraftingRight",true); local itemsNode=board and board:FindFirstChild("CraftingBoard",true); itemsNode=itemsNode and itemsNode:FindFirstChild("Items")
+                    local cards={}; if itemsNode then for _,d in ipairs(itemsNode:GetDescendants()) do if d:IsA("ImageButton") and d.Name=="CraftingCard" then cards[#cards+1]=d end end end
+                    local slot=nil; for i,name in ipairs(CRAFT_RECIPES) do if name==req.name then slot=i; break end end
+                    local card=slot and cards[slot]
+                    if card then
+                        pcall(function() firesignal(card.Activated) end)
+                        S.craftPending={name=req.name,at=os.clock()+0.4}; S.craftStatus="Selected "..req.name.." card — verifying selection…"; note("Auto Craft: "..S.craftStatus)
+                    else S.craftStatus="Could not find recipe card for "..tostring(req.name).." ("..#cards.." cards present)"; note("Auto Craft: "..S.craftStatus) end
+                else S.craftStatus="Crafting screen closed before recipe selection"; note(S.craftStatus) end
+            end
+            if S.craftPending and os.clock()>=S.craftPending.at then
+                local req=S.craftPending; S.craftPending=nil
+                local pg=LP:FindFirstChild("PlayerGui"); local craftGui=pg and pg:FindFirstChild("CraftingScreenLive"); local selected=nil
+                if craftGui and craftGui.Enabled then
+                    for _,d in ipairs(craftGui:GetDescendants()) do if d.Name=="ItemName" and d:IsA("TextLabel") then local p=d.AbsolutePosition; if p.X>0 and p.X<850 and #tostring(d.Text)>0 then selected=tostring(d.Text) end end end
+                    if selected==req.name then
+                        local activeBoard=craftGui:FindFirstChild("CraftingRight",true); local btn=activeBoard and activeBoard:FindFirstChild("CraftButton",true)
+                        if btn and btn.Visible and btn.Active~=false then local okPress,pressErr=pcall(function() firesignal(btn.Activated) end); if okPress then S.lastCraft="Auto-selected recipe and pressed Craft for "..req.name; S.craftStatus=S.lastCraft; note("Auto Craft: "..S.lastCraft) else S.craftStatus="Craft press failed: "..tostring(pressErr) end else S.craftStatus="Craft button unavailable for "..req.name end
+                    else S.craftStatus="Selection verification failed: wanted "..req.name..", game selected "..tostring(selected) end
+                else S.craftStatus="Crafting screen closed before craft" end
+            end
             if s and v then
                 S.phase=tostring(v.Phase); S.turn=tonumber(v.Turn) or 0; S.battleId=tostring(s.BattleId); S.boss=s.IsBoss==true
                 if C.Enabled and C.AutoBattle and (v.Phase=="selection" or v.Phase=="replacement" or v.Phase=="skillLearn") then local legal=s.Choices:Get(); if legal then submit(s,v,legal) elseif not S.busy then S.decision="Waiting for server menu…" end end
@@ -782,7 +821,7 @@ do
             local b=Instance.new("TextButton"); b.Size=UDim2.new(1,-8,0,32); b.BackgroundColor3=Color3.fromRGB(50,57,82); b.TextColor3=Color3.fromRGB(221,228,255); b.Font=Enum.Font.GothamMedium; b.TextSize=14; b.Text=txt; b.LayoutOrder=#p:GetChildren()+1; b.Parent=p
             b.Activated:Connect(function() local ok,e=pcall(callback); if not ok then note("UI action failed: "..tostring(e)) end; S.refreshRequested=true end); return b
         end
-        makePage("Battle",1); makePage("Wanted",2); makePage("Team",3); makePage("Inventory",4); makePage("Utilities",5); makePage("Diagnostics",6)
+        makePage("Battle",1); makePage("Wanted",2); makePage("Team",3); makePage("Inventory",4); makePage("Utilities",5); makePage("Crafting",6); makePage("Diagnostics",7)
         local bp=pages.Battle; heading(bp,"Smart battle controls"); heading(bp,"Fast settings")
         toggleButton(bp,"Enabled","Enable Eleons Helper (master)"); toggleButton(bp,"AutoBattle","Auto Battle — legal choices only"); toggleButton(bp,"AutoCatch","Auto Catch — by readiness goal"); toggleButton(bp,"SmartSwitch","Smart Switch — strongest bench matchup"); toggleButton(bp,"AutoHeal","Auto Heal — legal healing item"); toggleButton(bp,"BossMode","Boss Mode — conservative")
         toggleButton(bp,"AutoContinue","Auto press Continue on battle result popups")
@@ -913,6 +952,39 @@ do
                 end
             end
         end
+        local cp=pages.Crafting; heading(cp,"Auto Craft — choose category, then recipe")
+        para(cp,"The recipe list was mapped from the live Crafting Bench. Pick a category and recipe, then press the button below. The helper selects the matching recipe card in the game UI, verifies the selected item name, and only then presses Craft once. It never crafts more than the one requested copy.")
+        S.craftCategory=tostring(C.CraftRecipeCategory or ""); if S.craftCategory=="" then S.craftCategory=nil end
+        local catBtn=Instance.new("TextButton"); catBtn.Size=UDim2.new(1,-8,0,36); catBtn.LayoutOrder=#cp:GetChildren()+1; catBtn.BackgroundColor3=Color3.fromRGB(50,57,82); catBtn.TextColor3=Color3.fromRGB(225,231,255); catBtn.Font=Enum.Font.GothamBold; catBtn.TextSize=15; catBtn.TextXAlignment=Enum.TextXAlignment.Left; catBtn.Parent=cp
+        local recBtn=Instance.new("TextButton"); recBtn.Size=UDim2.new(1,-8,0,36); recBtn.LayoutOrder=#cp:GetChildren()+1; recBtn.BackgroundColor3=Color3.fromRGB(50,57,82); recBtn.TextColor3=Color3.fromRGB(225,231,255); recBtn.Font=Enum.Font.GothamBold; recBtn.TextSize=15; recBtn.TextXAlignment=Enum.TextXAlignment.Left; recBtn.Parent=cp
+        local catList=Instance.new("ScrollingFrame"); catList.Size=UDim2.new(1,-8,0,235); catList.LayoutOrder=#cp:GetChildren()+1; catList.BackgroundColor3=Color3.fromRGB(29,32,44); catList.BorderSizePixel=0; catList.ScrollBarThickness=5; catList.AutomaticCanvasSize=Enum.AutomaticSize.Y; catList.CanvasSize=UDim2.new(0,0,0,0); catList.Visible=false; catList.Parent=cp
+        local cbl=Instance.new("UIListLayout"); cbl.Padding=UDim.new(0,4); cbl.Parent=catList
+        local recList=Instance.new("ScrollingFrame"); recList.Size=UDim2.new(1,-8,0,260); recList.LayoutOrder=#cp:GetChildren()+1; recList.BackgroundColor3=Color3.fromRGB(29,32,44); recList.BorderSizePixel=0; recList.ScrollBarThickness=5; recList.AutomaticCanvasSize=Enum.AutomaticSize.Y; recList.CanvasSize=UDim2.new(0,0,0,0); recList.Visible=false; recList.Parent=cp
+        local rbl=Instance.new("UIListLayout"); rbl.Padding=UDim.new(0,3); rbl.Parent=recList
+        local recOpts={}; local catOpts={}
+        local function refreshCraftChooser()
+            catBtn.Text="  Crafting category: "..tostring(S.craftCategory or "Choose category").."    ▼"
+            recBtn.Text="  Recipe: "..(tostring(C.CraftRecipeName or "")~="" and tostring(C.CraftRecipeName) or (S.craftCategory and "Choose recipe" or "Choose a category first")).."    ▼"
+            for _,o in ipairs(recOpts) do o.btn.Visible=(o.cat==S.craftCategory); o.btn.BackgroundColor3=(o.name==C.CraftRecipeName and Color3.fromRGB(35,80,67) or Color3.fromRGB(35,38,50)); o.btn.TextColor3=(o.name==C.CraftRecipeName and Color3.fromRGB(190,255,218) or Color3.fromRGB(220,225,242)) end
+            for _,o in ipairs(catOpts) do o.btn.BackgroundColor3=(o.name==S.craftCategory and Color3.fromRGB(35,80,67) or Color3.fromRGB(35,38,50)); o.btn.TextColor3=(o.name==S.craftCategory and Color3.fromRGB(190,255,218) or Color3.fromRGB(220,225,242)) end
+        end
+        for i,sec in ipairs(CRAFT_SECTIONS) do
+            local catName=sec[1]; local b=Instance.new("TextButton"); b.Size=UDim2.new(1,-8,0,30); b.LayoutOrder=i; b.BackgroundColor3=Color3.fromRGB(35,38,50); b.TextColor3=Color3.fromRGB(220,225,242); b.Font=Enum.Font.GothamMedium; b.TextSize=15; b.TextXAlignment=Enum.TextXAlignment.Left; b.Text="  "..catName.."  ("..tostring(sec[3]-sec[2]+1).." recipes)"; b.Parent=catList; catOpts[#catOpts+1]={btn=b,name=catName}
+            b.Activated:Connect(function() S.craftCategory=catName; C.CraftRecipeCategory=catName; C.CraftRecipeName=""; save(); catList.Visible=false; recList.Visible=false; refreshCraftChooser(); note("Crafting category: "..catName) end)
+        end
+        local firstOrder=0
+        for i,name in ipairs(CRAFT_RECIPES) do
+            local catName="Unknown"; for _,sec in ipairs(CRAFT_SECTIONS) do if i>=sec[2] and i<=sec[3] then catName=sec[1]; break end end
+            firstOrder=firstOrder+1
+            local b=Instance.new("TextButton"); b.Size=UDim2.new(1,-8,0,28); b.LayoutOrder=i; b.BackgroundColor3=Color3.fromRGB(35,38,50); b.TextColor3=Color3.fromRGB(220,225,242); b.Font=Enum.Font.Gotham; b.TextSize=14; b.TextXAlignment=Enum.TextXAlignment.Left; b.Text="  "..name; b.Parent=recList; recOpts[#recOpts+1]={btn=b,name=name,cat=catName}
+        end
+        for _,o in ipairs(recOpts) do o.btn.Activated:Connect(function() S.craftCategory=o.cat; C.CraftRecipeCategory=o.cat; C.CraftRecipeName=o.name; save(); recList.Visible=false; refreshCraftChooser(); note("Craft recipe chosen: "..o.name) end) end
+        refreshCraftChooser()
+        catBtn.Activated:Connect(function() recList.Visible=false; catList.Visible=not catList.Visible end)
+        recBtn.Activated:Connect(function() if not S.craftCategory then note("Choose a crafting category first") else catList.Visible=false; recList.Visible=not recList.Visible end end)
+        actionButton(cp,"Auto Select + Craft chosen recipe (one craft)",function() if tostring(C.CraftRecipeName or "")=="" then note("Choose a crafting category and recipe first") return end; S.craftRequest={name=C.CraftRecipeName}; S.craftStatus="Queued "..C.CraftRecipeName; note("Auto Craft queued: "..C.CraftRecipeName) end)
+        S.craftStatusPara=nil
+        para(cp,"Status is written to Diagnostics / trail. If the crafting screen is closed, the request is cancelled and you can reopen it and try again.",Color3.fromRGB(150,157,181))
         S.uiLabels={Battle=S.uiBattle,Wanted=S.uiWanted,Compare=S.uiCompare,Inventory=S.uiInventory,Astral=S.uiAstral,Utility=S.uiUtility,Log=S.uiLog}
         selectPage("Battle")
     end,function(e) return tostring(e).."\n"..debug.traceback("",2) end)
