@@ -8,7 +8,7 @@ local HUB_VERSION = "2.1.0-remote"
 local RAW_BASE = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/main/"
 -- Pin RENPO to the commit containing the lobby button fix. Branch raw URLs can
 -- remain on an old GitHub edge cache for several minutes after an upload.
-local RENPO_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/742f0188c776127741d8a17884b816fe09a122ee/"
+local RENPO_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/d29afef9e21495a83e73f48f51b0e62afe6ffdd6/"
 local ELEONS_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/f0e6e61f852c12ff3c7f2329438e01d50fdd96f7/"
 local REGISTRY = {}
 
