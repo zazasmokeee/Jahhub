@@ -6,7 +6,7 @@ local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpSer
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,Wanted={}}
-local S={running=true,version="0.6.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.7.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -20,6 +20,8 @@ local okPD,PD=pcall(require,RS.Shared.PlayerData)
 local okInc,IncRemote=pcall(require,RS.Client.Systems.Incubator.IncubatorRemote)
 local okCatalog,Catalog=pcall(function() return require(RS.Shared.Modules.Eleons.Pedia).getCatalog() end)
 if not okCatalog or type(Catalog)~="table" then Catalog={} end
+local CAT_BY_SPECIES={}
+for _,entry in ipairs(Catalog) do if type(entry)=="table" and entry.speciesName then CAT_BY_SPECIES[entry.speciesName]=entry end end
 local SKILLS={}
 if okSheets and type(Sheets)=="table" and type(Sheets.get)=="function" then
     pcall(function() local sh=Sheets.get("Eleon"); if type(sh.Skills)=="table" then for _,v in pairs(sh.Skills) do if type(v)=="table" and v.Name then SKILLS[tostring(v.Name)]=v end end end end)
@@ -116,7 +118,10 @@ end
 -- ---------- Battle analysis ----------
 local KEYWORDS={Fire={"flame","fire","ember","scorch","burn","cinder","pyro"},Water={"water","aqua","fin","fish","wave","tide","coral"},Flora={"leaf","flora","plant","seed","bloom","flower","moss","vine","caterpillar"},Bug={"bug","cater","bee","mantis","worm","spider"},Earth={"earth","rock","stone","mud","sand","terra"},Metal={"metal","steel","iron","gear","chrome"},Electric={"electric","volt","spark","thunder","shock"},Frost={"frost","ice","snow","glacier"},Dark={"dark","shadow","night","void"},Psychic={"psych","mind","dream"},Mystic={"mystic","rune","arcane"},Sacred={"sacred","holy","angel"},Soul={"soul","ghost","spirit"},Air={"air","wind","sky","cloud"},Martial={"martial","fist","brawl","fight"}}
 local function typesOf(species)
-    local s=string.lower(tostring(species or "")); local r={}
+    local entry=CAT_BY_SPECIES[tostring(species or "")]; local r={}
+    if entry and type(entry.typeNames)=="table" then for _,ty in ipairs(entry.typeNames) do if #r<2 then r[#r+1]=tostring(ty) end end end
+    if #r>0 then return r end
+    local s=string.lower(tostring(species or ""))
     for ty,words in pairs(KEYWORDS) do for _,w in ipairs(words) do if string.find(s,w,1,true) then table.insert(r,ty); break end end end
     if #r==0 then r[1]="Basic" end
     return r
@@ -127,6 +132,39 @@ local function effectiveness(attackType,species)
     return m
 end
 local function metaFor(name) return SKILLS[tostring(name or "")] or {} end
+-- Team Trainer: uses the owned Eleons' real levels, SP, HP and trained moves,
+-- plus official species typeNames from the in-game Pedia catalog.
+local TEAM_MODES={"boss","mythic","farm","sweep","astral"}
+local TEAM_LABELS={boss="Boss battles",mythic="Mythical / rare catching",farm="Wild catch farming",sweep="Fast clearing",astral="Astral World"}
+local function teamAdvice(mode)
+    local d=data(); if not d then return "Team Trainer: PlayerData not loaded." end
+    local rows={}
+    for _,e in d.eleons do
+        if type(e)=="table" then
+            local o=ownOf(e); local lvl=tonumber(o.Level) or 1; local sp=sumSP(o.SP); local hp=tonumber(e.Health) or tonumber(o.Health) or 0
+            local atk=0; local utility=0; local sustain=0; local priority=0; local bestMove="—"
+            for _,sk in o.Skills or {} do
+                local m=metaFor(sk.Name); local power=tonumber(m.Power) or 0; local acc=(tonumber(m.Accuracy) or 100)/100; local cat=tostring(m.Category or "")
+                if power>0 and (tonumber(sk.Uses) or 0)>0 then local val=power*acc; if val>atk then atk=val; bestMove=tostring(sk.Name) end; priority=math.max(priority,tonumber(m.Priority) or 0) end
+                local desc=string.lower(tostring(m.Description or ""))
+                if desc:find("heal") or desc:find("restore") or desc:find("drain") or desc:find("siphon") then sustain=sustain+1 end
+                if cat=="Status" or desc:find("lower") or desc:find("reduce") or desc:find("burn") or desc:find("poison") or desc:find("stun") or desc:find("sleep") or desc:find("paraly") then utility=utility+1 end
+            end
+            local base=eleonScore(e); local bulk=sp*0.6+hp*0.8+lvl*1.5; local score=0; local why=""
+            if mode=="boss" then score=base+atk*0.3+sustain*15+lvl*0.5; why="bulk "..math.floor(bulk)..", offense "..math.floor(atk)..", sustain moves "..sustain
+            elseif mode=="mythic" then score=bulk*0.8+utility*35+math.max(0,55-atk)*0.25+lvl*1.2; why="bulk "..math.floor(bulk)..", control/status moves "..utility..", gentle power "..math.floor(atk)
+            elseif mode=="farm" then score=bulk*0.6+atk*0.2+utility*16+sustain*12; why="staying power "..math.floor(bulk)..", offense "..math.floor(atk)..", utility "..(utility+sustain)
+            elseif mode=="sweep" then score=atk*1.25+base*0.3+priority*12+lvl; why="best power "..math.floor(atk)..", priority "..priority
+            else score=base*0.8+bulk*0.4+sustain*18+utility*14; why="balanced "..math.floor(base+bulk)..", sustain "..sustain..", utility "..utility end
+            table.insert(rows,{name=displayName(e),level=lvl,types=table.concat(typesOf(e.Species or o.Name),"/"),score=score,best=bestMove,why=why,shiny=o.Shiny==true})
+        end
+    end
+    table.sort(rows,function(a,b) return a.score>b.score end)
+    local out={"Team Trainer — "..TEAM_LABELS[mode].." (heuristic ranking, not an official game combat score)"}
+    for i=1,math.min(#rows,6) do local r=rows[i]; out[#out+1]=string.format("%d. %s%s — Lv%d [%s] — score %.1f — best: %s — %s",i,r.name,r.shiny and " ★" or "",r.level,r.types,r.score,r.best,r.why) end
+    out[#out+1]="Suggested use: lead with the highest bully/control option; keep healing items stocked. Rankings recompute from owned Eleons every 5s; press a mode button to switch."
+    return table.concat(out,"\n")
+end
 local function hpRatio(e) if type(e)~="table" then return 1 end return math.clamp((tonumber(e.Health) or 0)/math.max(1,tonumber(e.MaxHealth) or 1),0,1) end
 local function enemyOf(view,slot)
     local best,bestR=nil,2
@@ -277,6 +315,8 @@ S.threads[#S.threads+1]=task.spawn(function()
     S.cache={}
     local cacheOk,cacheErr=pcall(function()
         S.cache.compare=compareText(); S.cache.inventory=inventoryText(); S.cache.astral=astralText(); S.cache.utility=utilityText()
+        S.cache.teams={}
+        for _,mode in ipairs(TEAM_MODES) do S.cache.teams[mode]=teamAdvice(mode) end
     end)
     if not cacheOk then S.cache.error=tostring(cacheErr) end
     local nextAdvisorCache=os.clock()+5
@@ -285,10 +325,11 @@ S.threads[#S.threads+1]=task.spawn(function()
             nextAdvisorCache=os.clock()+5
             local refreshed,refreshErr=pcall(function()
                 S.cache.compare=compareText(); S.cache.inventory=inventoryText(); S.cache.astral=astralText(); S.cache.utility=utilityText()
+                for _,mode in ipairs(TEAM_MODES) do S.cache.teams[mode]=teamAdvice(mode) end
             end)
             if refreshed then S.cache.error=nil else S.cache.error=tostring(refreshErr) end
         end
-        if C.Enabled and C.AutoCollectReady and not S.collectBusy and os.clock()>=(S.nextCollectTry or 0) then
+        if C.AutoCollectReady and not S.collectBusy and os.clock()>=(S.nextCollectTry or 0) then
             local okTry,why=pcall(collectReadyNow)
             if not okTry then S.lastCollect="Incubator helper error: "..tostring(why) end
         end
@@ -365,9 +406,11 @@ local function captureQuestText()
     return ok and res or ("Quest tracker unavailable: "..tostring(res))
 end
 S.questText=captureQuestText()
+S.teamMode=S.teamMode or "boss"
 local initial={
     battle="Master "..tostring(C.Enabled).." | AutoBattle "..tostring(C.AutoBattle).." | AutoCatch "..tostring(C.AutoCatch).." | goal "..tostring(C.CatchThreshold).."%",
     compare=(S.cache and S.cache.compare) or "Advisor snapshot not ready. Press Refresh snapshot on Diagnostics.",
+    team=(S.cache and S.cache.teams and S.cache.teams[S.teamMode]) or "Team Trainer is warming up. Press Refresh snapshot on Diagnostics or tap a mode button.",
     inventory=(S.cache and S.cache.inventory) or "Inventory snapshot not ready. Press Refresh snapshot on Diagnostics.",
     astral=(S.cache and S.cache.astral) or "Astral snapshot not ready. Press Refresh snapshot on Diagnostics.",
     utility=((S.cache and S.cache.utility) or "Utility snapshot not ready. Press Refresh snapshot on Diagnostics.").."\n\n"..S.questText,
@@ -385,17 +428,14 @@ do
         -- Smooth drag: accumulate pointer movement, then position once per rendered frame.
         title.Text="Eleons Helper  "..S.version.."  ·  "..S.attached.."   (drag title bar to move)"
         title.Active=true
-        local dragging=false; local activeDragInput=nil; local dragTarget=Vector2.zero; local previousPointer=Vector2.zero; local dragSize=Vector2.zero
-        local viewportSize=(workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1920,1080)
+        local dragging=false; local activeDragInput=nil; local dragOrigin=nil; local dragDelta=Vector2.zero; local previousPointer=Vector2.zero
         title.InputBegan:Connect(function(input)
             if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
             activeDragInput=input; dragging=true
-            local p=input.Position; previousPointer=Vector2.new(p.X,p.Y)
-            local a=win.AbsolutePosition; dragSize=win.AbsoluteSize
-            -- Position is the anchor pivot, not the top-left. AbsolutePosition
-            -- is top-left, so add half the window size (AnchorPoint is 0.5).
-            local pivot=dragSize*win.AnchorPoint
-            dragTarget=Vector2.new(a.X+pivot.X,a.Y+pivot.Y)
+            -- Keep the existing UDim untouched and apply only relative pointer
+            -- deltas. This avoids any coordinate/anchor/inset conversion jump.
+            dragOrigin=win.Position; dragDelta=Vector2.zero
+            previousPointer=UIS:GetMouseLocation()
         end)
         title.InputEnded:Connect(function(input) if activeDragInput==input then dragging=false; activeDragInput=nil end end)
         -- A title-only Ended event can be skipped or lost when the pointer
@@ -407,12 +447,11 @@ do
             if not dragging or activeDragInput==nil then return end
             if activeDragInput.UserInputType==Enum.UserInputType.MouseButton1 and not UIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then dragging=false; activeDragInput=nil; return end
             if activeDragInput.UserInputState==Enum.UserInputState.End or activeDragInput.UserInputState==Enum.UserInputState.Cancel then dragging=false; activeDragInput=nil; return end
-            local p=activeDragInput.Position; local pointer=Vector2.new(p.X,p.Y)
-            dragTarget=dragTarget+(pointer-previousPointer); previousPointer=pointer
-            local pivot=dragSize*win.AnchorPoint
-            local maxX=math.max(pivot.X,viewportSize.X-dragSize.X+pivot.X); local maxY=math.max(pivot.Y,viewportSize.Y-dragSize.Y+pivot.Y)
-            local nx=math.clamp(dragTarget.X,pivot.X,maxX); local ny=math.clamp(dragTarget.Y,pivot.Y,maxY)
-            win.Position=UDim2.new(0,nx,0,ny); S.dragFrames=(S.dragFrames or 0)+1
+            local pointer=UIS:GetMouseLocation()
+            if activeDragInput.UserInputType==Enum.UserInputType.Touch then local p=activeDragInput.Position; pointer=Vector2.new(p.X,p.Y) end
+            dragDelta=dragDelta+(pointer-previousPointer); previousPointer=pointer
+            win.Position=UDim2.new(dragOrigin.X.Scale,dragOrigin.X.Offset+dragDelta.X,dragOrigin.Y.Scale,dragOrigin.Y.Offset+dragDelta.Y)
+            S.dragFrames=(S.dragFrames or 0)+1
         end)
         local close=Instance.new("TextButton"); close.AnchorPoint=Vector2.new(1,0); close.Position=UDim2.new(1,-10,0,8); close.Size=UDim2.fromOffset(32,30); close.BackgroundColor3=Color3.fromRGB(54,35,43); close.TextColor3=Color3.fromRGB(255,170,185); close.Text="×"; close.TextSize=22; close.Font=Enum.Font.GothamBold; close.Parent=win
         local cc=Instance.new("UICorner"); cc.CornerRadius=UDim.new(0,6); cc.Parent=close
@@ -492,9 +531,17 @@ do
         actionButton(wp,"Cycle catch readiness goal",function() local goals={15,25,35,50,65}; local n=15; for _,g in ipairs(goals) do if g==tonumber(C.CatchThreshold) then n=goals[(table.find(goals,g)%#goals)+1]; break end end; C.CatchThreshold=n; save(); note("Catch readiness goal: "..n.."%") end)
         S.uiWanted=para(wp,initial.wanted or initial.all)
         local tp=pages.Team; heading(tp,"Eleon comparison — read-only"); S.uiCompare=para(tp,initial.compare or initial.all)
+        heading(tp,"Team Trainer — choose what you are preparing for")
+        para(tp,"Looks at your owned Eleons' real levels, SP, HP and trained moves plus official Pedia elemental types. Picks a recommended six for the selected activity. This is a heuristic advisor, not an automatic team mutation and not an official combat formula.",Color3.fromRGB(150,157,181))
+        local function showTeamMode(mode)
+            S.teamMode=mode; local txt=S.cache and S.cache.teams and S.cache.teams[mode]
+            if txt and S.uiTeam then S.uiTeam.Text=txt end; note("Team Trainer mode: "..tostring(TEAM_LABELS[mode]))
+        end
+        for _,mode in ipairs(TEAM_MODES) do actionButton(tp,TEAM_LABELS[mode].." — calculate best six",function() showTeamMode(mode) end) end
+        S.uiTeam=para(tp,initial.team or initial.all)
         local ip=pages.Inventory; heading(ip,"Inventory and equipment advisor — read-only"); S.uiInventory=para(ip,initial.inventory or initial.all)
         local up=pages.Utilities; heading(up,"Astral World helper"); S.uiAstral=para(up,initial.astral or initial.all); heading(up,"Lobby · incubator · crafting · quests")
-        toggleButton(up,"AutoCollectReady","Auto-collect READY eggs (requires master + legal slot timers)")
+        toggleButton(up,"AutoCollectReady","Auto put away READY eggs (works independently of Auto Battle)")
         actionButton(up,"Collect ready eggs now",function() local ok,msg=collectReadyNow(); note(msg) end)
         S.uiUtility=para(up,initial.utility or initial.all)
         local dp=pages.Diagnostics; heading(dp,"Diagnostic trail (updated when you press Refresh)"); S.uiLog=para(dp,initial.trail or initial.all)
@@ -503,6 +550,7 @@ do
             S.uiWanted.Text="Wanted: "..(#C.Wanted==0 and "ANY species" or table.concat(C.Wanted,", ")).." | goal "..tostring(C.CatchThreshold).."% | run undesired "..tostring(C.AutoRunUndesired)
             local cache=S.cache or {}
             if cache.compare then S.uiCompare.Text=cache.compare end
+            if cache.teams and cache.teams[S.teamMode] then S.uiTeam.Text=cache.teams[S.teamMode] end
             if cache.inventory then S.uiInventory.Text=cache.inventory end
             if cache.astral then S.uiAstral.Text=cache.astral end
             S.questText=captureQuestText()
