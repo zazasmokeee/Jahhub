@@ -319,7 +319,12 @@ local function voidTargetPlan(st,b,target)
                 local z=infos[i]; cost=cost+z.cost
                 if cost>energy then ok=false; break end
                 dmg=dmg+z.dmg; if z.equal then eqRaw=eqRaw+z.dmg end
-                flat=flat+z.flat; block=block+z.block; heal=heal+z.heal; count=count+1; picked[#picked+1]=i
+                flat=flat+z.flat; block=block+z.block; heal=heal+z.heal
+                -- Spend leftover energy on modeled, non-harmful cards instead of
+                -- ending the turn with a playable card still in hand. Unknown
+                -- utility/curse cards are deliberately not counted here.
+                if z.dmg>0 or z.block>0 or z.heal>0 or z.equal or z.flat>0 or (z.channelN or 0)>0 or (z.evokeNext or 0)>0 or z.draw then count=count+1 end
+                picked[#picked+1]=i
             end
             bit=bit*2
         end
@@ -345,17 +350,17 @@ local function voidTargetPlan(st,b,target)
             local score
             if eliminated and survive then
                 -- Prefer enough DEF to live comfortably, then spend less energy.
-                score=1000000+math.min(playerHp,maxHp)*100-progress*0.001-cost*0.01+(voidKill and 5 or 0)
+                score=1000000+math.min(playerHp,maxHp)*100-progress*0.001+count*0.1+(voidKill and 5 or 0)
             elseif not survive then
                 -- If no line survives, keep the patient alive as long as possible
                 -- before gambling on damage or completing Void.
-                score=-1000000+playerHp*1000+progress*5+(eliminated and 2000 or 0)
+                score=-1000000+playerHp*1000+progress*5+count*0.1+(eliminated and 2000 or 0)
             else
                 -- Nonlethal turn: progress toward the Void threshold, but value
                 -- remaining HP much more when already low.
                 local safetyWeight=lowHp and 300 or ((incoming>0) and 55 or 20)
-                score=progress*100+playerHp*safetyWeight-cost*0.01
-                if alreadyDoomed then score=playerHp*safetyWeight+5000 end
+                score=progress*100+playerHp*safetyWeight+count*0.1
+                if alreadyDoomed then score=playerHp*safetyWeight+5000+count*0.1 end
             end
             if score>best.score then
                 local ids={}; local pickBit=1; for i=1,n do if math.floor(mask/pickBit)%2==1 then ids[#ids+1]=i end; pickBit=pickBit*2 end
@@ -373,7 +378,18 @@ local function chooseVoidCard(st,b)
             if #plan.indices>0 and (not best or plan.score>best.plan.score) then best={plan=plan,cards=cards,infos=infos,target=e} end
         end
     end
-    if not best then return nil end
+    if not best then
+        -- Never pass while the ordinary playability rules still allow a card.
+        -- This covers utility cards our Void model doesn't estimate (for example
+        -- card-search or affinity effects); play the best available one instead.
+        local fallback=chooseBalancedCard(b)
+        if fallback then
+            S.plan="Void plan: no favorable modeled combination, but "..tostring(fallback.name).." is playable with leftover energy → play it instead of passing"
+            note(S.plan)
+            return fallback,bestTarget(b)
+        end
+        return nil
+    end
     local p=best.plan; local ids=table.clone(p.indices)
     local orbRank={}; for pos,idx in ipairs(p.orbOrder or {}) do orbRank[idx]=pos end
     local initialVoid=tonumber(type(best.target.status)=="table" and best.target.status.void or 0) or 0
@@ -1120,4 +1136,4 @@ local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pSt
     S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nStrategy: %s  •  Turn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,tostring(C.strategy),S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
     S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n")) end) end end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); if S.window then pcall(function() S.window:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.3.2",setStrategy=setStrategy,_debug={send=send,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,chooseRestPlan=chooseRestPlan,cardUpgradeCost=cardUpgradeCost,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.3.3",setStrategy=setStrategy,_debug={send=send,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,chooseRestPlan=chooseRestPlan,cardUpgradeCost=cardUpgradeCost,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
