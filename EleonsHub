@@ -5,8 +5,8 @@ local Players=game:GetService("Players"); local LP=Players.LocalPlayer
 local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService"); local UIS=game:GetService("UserInputService")
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
-local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,StopOnDesiredCatch=false,AdvanceWhenAreaComplete=false,Wanted={}}
-local S={running=true,version="0.10.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchMaxAttempts=2,CatchShiny=true,AutoStoreCaught=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,StopOnDesiredCatch=false,AdvanceWhenAreaComplete=false,WebhookURL="",Wanted={}}
+local S={running=true,version="0.11.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -21,6 +21,7 @@ local okInc,IncRemote=pcall(require,RS.Client.Systems.Incubator.IncubatorRemote)
 local okGrass,GrassData=pcall(require,RS.Shared.Modules.Eleons.GrassSpawnData)
 local okShaking,Shaking=pcall(require,RS.Client.Systems.Eleons.WildEncounters.ShakingGrass)
 local okHitbox,HitboxUtil=pcall(require,RS.Shared.Modules.Eleons.WildEncounterHitboxes)
+local okCapture,CaptureUtils=pcall(require,RS.Shared.Modules.Battle.CaptureUtils)
 local okCatalog,Catalog=pcall(function() return require(RS.Shared.Modules.Eleons.Pedia).getCatalog() end)
 if not okCatalog or type(Catalog)~="table" then Catalog={} end
 local CAT_BY_SPECIES={}
@@ -157,6 +158,19 @@ local function grassAreaIdOf(part)
     while node and node~=workspace do local id=node:GetAttribute("GrassSpawnId"); if type(id)=="string" and id~="" then return id end; node=node.Parent end
     return nil
 end
+local function sendMatchWebhook(session,view,capturedSpecies)
+    local url=tostring(C.WebhookURL or ""):match("^%s*(.-)%s*$")
+    if url=="" or not url:match("^https://") then return end
+    local enemies={}; local seen={}
+    for _,e in pairs(view.Eleons or {}) do if tostring(e.Seat or "")~=tostring(session.Seat or "") and e.Species and not seen[e.Species] then seen[e.Species]=true; enemies[#enemies+1]=tostring(e.Species) end end
+    local outcome=tostring(view.Outcome or "Ended"); local reason=tostring(view.EndReason or "")
+    local lines={"**Eleons match:** "..outcome..(reason~="" and (" — "..reason) or ""),"Opponent: "..(#enemies>0 and table.concat(enemies,", ") or "unknown"),"Turns: "..tostring(view.Turn or "?")}
+    if capturedSpecies and capturedSpecies~="" then lines[#lines+1]="Captured: "..tostring(capturedSpecies) end
+    local body=HS:JSONEncode({username="Eleons Helper",content=table.concat(lines,"\n")})
+    local ok,res=pcall(function() return HS:RequestAsync({Url=url,Method="POST",Headers={["Content-Type"]="application/json"},Body=body}) end)
+    if ok and type(res)=="table" then S.lastWebhook="HTTP "..tostring(res.StatusCode).." | "..outcome.." vs "..table.concat(enemies,", ") else S.lastWebhook="failed — "..outcome.." vs "..table.concat(enemies,", ") end
+    pcall(function() note("Match webhook: "..S.lastWebhook) end)
+end
 local function farmTick()
     local character=LP.Character; local hum=character and character:FindFirstChildOfClass("Humanoid"); local root=character and character:FindFirstChild("HumanoidRootPart")
     if not hum or not root or hum.Health<=0 then S.farmStatus="Paused — no living character"; return end
@@ -265,6 +279,21 @@ local function effectiveness(attackType,species)
     return m
 end
 local function metaFor(name) return SKILLS[tostring(name or "")] or {} end
+local function catchChanceFor(itemKind,enemy)
+    if not okCapture or type(CaptureUtils)=="table" and type(CaptureUtils.previewCatchPercent)~="function" then return nil end
+    local ok,chance=pcall(CaptureUtils.previewCatchPercent,tostring(itemKind),tostring(enemy and enemy.Species or ""),tonumber(enemy and enemy.MaxHealth) or 1,tonumber(enemy and enemy.Health) or 0,nil,nil)
+    if ok and type(chance)=="number" then return math.clamp(chance,0,100) end
+    return nil
+end
+local function estimateAttackDamage(meta,own,enemy)
+    local power=tonumber(meta.Power) or 0; if power<=0 then return 0 end
+    local accuracy=math.clamp((tonumber(meta.Accuracy) or 100)/100,0,1)
+    local effect=effectiveness(meta.Type,enemy and enemy.Species)
+    local level=tonumber(own and own.Own and own.Own.Level) or 1
+    -- Conservative client-side estimate (the authoritative server formula is
+    -- not replicated). Used only for safe chipping and never for catch odds.
+    return power*accuracy*effect*(0.15+0.018*level)
+end
 -- Team Trainer: uses the owned Eleons' real levels, SP, HP and trained moves,
 -- plus official species typeNames from the in-game Pedia catalog.
 local TEAM_MODES={"boss","mythic","farm","sweep","astral"}
@@ -381,20 +410,52 @@ local function decideSlot(session,view,legal,slot)
     if C.AutoRunUndesired and #C.Wanted>0 and not want and slot.AllowRun and not isBoss then
         return {Kind="Run",FieldSlot=slot.FieldSlot},"Run from unwanted "..tostring(species)
     end
-    -- Catch when the heuristic readiness meets the configured goal.
-    if C.AutoCatch and enemy and not isBoss then
-        local ready=(1-hpRatio(enemy))*100
-        local qualified=want and (want==true or #C.Wanted==0 or C.Wanted[1]~=nil)
-        if qualified and ready>=tonumber(C.CatchThreshold or 35) then
-            for _,it in ipairs(slot.CaptureItems or {}) do
-                if (tonumber(it.Count) or 0)>0 and not slot.CaptureBlockedByStorage then
-                    local tid=(it.Targets and it.Targets[1]) or slot.CaptureTarget or enemyId
-                    if tid then S.wantedHits=S.wantedHits+1; return {Kind="Capture",FieldSlot=slot.FieldSlot,Item=it.Kind,Target=tid},string.format("Catch %s — heuristic readiness %d%% >= goal %d%%",species,math.floor(ready+0.5),C.CatchThreshold) end
-                end
+    -- Catch only using the game's own preview odds. Limit failed throws so we
+    -- do not keep consuming plates at an obviously failing HP level.
+    local catchItem=nil; local catchChance=nil
+    if C.AutoCatch and enemy and not isBoss and want then
+        for _,it in ipairs(slot.CaptureItems or {}) do
+            if (tonumber(it.Count) or 0)>0 and not slot.CaptureBlockedByStorage then local ch=catchChanceFor(it.Kind,enemy); if ch and (catchChance==nil or ch>catchChance) then catchChance=ch; catchItem=it end end
+        end
+        local tries=S.catchTries and S.catchTries[species] or 0
+        local maxTries=tonumber(C.CatchMaxAttempts) or 2
+        if catchItem and catchChance and catchChance>=tonumber(C.CatchThreshold or 35) and tries<maxTries then
+            local tid=(catchItem.Targets and catchItem.Targets[1]) or slot.CaptureTarget or enemyId
+            if tid then
+                S.catchTries=S.catchTries or {}; S.catchTries[species]=tries+1; S.wantedHits=S.wantedHits+1
+                return {Kind="Capture",FieldSlot=slot.FieldSlot,Item=catchItem.Kind,Target=tid},string.format("Catch %s — official chance %.1f%% ≥ goal %s%% (attempt %d/%d)",species,catchChance,tostring(C.CatchThreshold),tries+1,maxTries)
             end
         end
     end
     local sk,sm=bestSkill(slot,view,own,enemy,enemyId)
+    -- Safe weakening for a wanted catch: estimate damage, never choose a move
+    -- whose conservative upper bound could KO, and among safe moves pick the
+    -- strongest one that still leaves a reserve of HP.
+    if C.AutoCatch and want and enemy and not isBoss and catchItem then
+        local tries=S.catchTries and S.catchTries[species] or 0; local maxTries=tonumber(C.CatchMaxAttempts) or 2
+        if catchChance and catchChance<tonumber(C.CatchThreshold or 35) and tries<maxTries then
+            local reserve=math.max(1,math.ceil((tonumber(enemy.MaxHealth) or 1)*0.08)); local current=tonumber(enemy.Health) or 0
+            local bestSafe,bestSafeDmg,bestSafeName=nil,-1,nil; local weakest,wDmg=nil,1e18
+            for _,legalSkill in ipairs(slot.Skills or {}) do
+                if legalSkill.Usable==true and (tonumber(legalSkill.Uses) or 0)>0 then
+                    local meta=SKILLS[tostring(legalSkill.Name or "")] or {}; local power=tonumber(meta.Power) or 0
+                    if power>0 then
+                        local est=estimateAttackDamage(meta,own,enemy); local upper=est*1.35
+                        if upper<wDmg then wDmg=upper; weakest=legalSkill end
+                        if upper<=current-reserve and est>bestSafeDmg then local targetId=(legalSkill.RequiresTarget and legalSkill.Targets and legalSkill.Targets[1]) or nil; bestSafe=legalSkill; bestSafeDmg=est; bestSafeName=targetId end
+                    end
+                end
+            end
+            if bestSafe then
+                local tid=bestSafeName
+                return {Kind="Skill",FieldSlot=slot.FieldSlot,Skill=bestSafe.Name,Target=tid},string.format("Safe weaken %s — estimated ~%.1f dmg (upper ~%.1f), target HP %d/%d; official catch chance %.1f%% below %s%% goal",bestSafe.Name,bestSafeDmg,bestSafeDmg*1.35,current,enemy.MaxHealth,catchChance,tostring(C.CatchThreshold))
+            end
+            -- No nonlethal chip available: use the gentlest attack only if its
+            -- conservative bound still leaves HP, otherwise fall through to the
+            -- normal scorer / status options.
+            if weakest and wDmg<(tonumber(enemy.Health) or 0) then local meta=SKILLS[tostring(weakest.Name)] or {}; local est=estimateAttackDamage(meta,own,enemy); local tid=(weakest.RequiresTarget and weakest.Targets and weakest.Targets[1]) or nil; return {Kind="Skill",FieldSlot=slot.FieldSlot,Skill=weakest.Name,Target=tid},string.format("Gentle weaken %s — estimated ~%.1f dmg (upper ~%.1f), keeping target alive",weakest.Name,est,est*1.35) end
+        end
+    end
     local activeHp=hpRatio(own); local threshold=math.clamp(tonumber(C.SwitchHp) or 30,0,100)/100
     if C.BossMode and isBoss then threshold=threshold+0.08 end
     -- A guaranteed KO beats switching. Otherwise switch when low on health OR
@@ -476,6 +537,7 @@ S.threads[#S.threads+1]=task.spawn(function()
         end
         local ok,err=pcall(function()
             local s=current(); local v=s and s:LatestView(); S.session=s; S.view=v
+            if s and S.catchBattleId~=tostring(s.BattleId) then S.catchBattleId=tostring(s.BattleId); S.catchTries={} end
             if s and v then
                 S.phase=tostring(v.Phase); S.turn=tonumber(v.Turn) or 0; S.battleId=tostring(s.BattleId); S.boss=s.IsBoss==true
                 if C.Enabled and C.AutoBattle and (v.Phase=="selection" or v.Phase=="replacement" or v.Phase=="skillLearn") then local legal=s.Choices:Get(); if legal then submit(s,v,legal) elseif not S.busy then S.decision="Waiting for server menu…" end end
@@ -484,19 +546,37 @@ S.threads[#S.threads+1]=task.spawn(function()
             local inBattle=s and v and v.Phase~="ended"
             local resultPresent=false
             if s and v and v.Phase=="ended" then
+                local capturedSpecies,capturedId=nil,nil
                 if v.Outcome=="Capture" and S.lastCaptureHandled~=s.BattleId then
                     S.lastCaptureHandled=s.BattleId
+                    for _,cap in ipairs(v.Captures or {}) do if type(cap)=="table" and cap.Species then capturedSpecies=tostring(cap.Species); capturedId=cap.Captured or cap.Id or cap.Guid end end
+                    if C.AutoStoreCaught and capturedSpecies then
+                        task.spawn(function()
+                            task.wait(0.8)
+                            local d=data(); local slot=nil
+                            if d and capturedId then
+                                for _,team in d.eleonTeams do if type(team)=="table" and tostring(team.Guid)==tostring(d.currentTeam) then for i,id in team.Contents do if tostring(id)==tostring(capturedId) then slot=tonumber(i) end end end end
+                            end
+                            if slot and okInc and type(IncRemote)=="table" and type(IncRemote.moveToBoxAsync)=="function" then
+                                local sok,a,b=pcall(IncRemote.moveToBoxAsync,slot)
+                                if sok and a then S.lastStore="Sent caught "..tostring(capturedSpecies).." from party slot "..slot.." to storage"; note("Auto storage: "..S.lastStore)
+                                else S.lastStore="Could not move caught Eleon from slot "..slot..": "..tostring(sok and (b or a) or a); note("Auto storage: "..S.lastStore) end
+                            elseif slot then S.lastStore="Caught Eleon is in party slot "..slot..", but storage module unavailable"; note("Auto storage: "..S.lastStore)
+                            else S.lastStore="Caught "..tostring(capturedSpecies).." already outside active party (storage)"; note("Auto storage: "..S.lastStore) end
+                        end)
+                    end
                     if C.StopOnDesiredCatch and #C.Wanted>0 then
-                        local captured=nil
-                        for _,cap in ipairs(v.Captures or {}) do if type(cap)=="table" and cap.Species and wanted(cap.Species) then captured=tostring(cap.Species) end end
-                        if captured then
-                            S.stopReason="Caught desired Eleon "..captured.." — hunting switches turned OFF"
+                        if capturedSpecies and wanted(capturedSpecies) then
+                            S.stopReason="Caught desired Eleon "..capturedSpecies.." — hunting switches turned OFF"
                             note("STOP ON TARGET: "..S.stopReason)
                             setToggleOff("AutoFarmGrass"); setToggleOff("AutoBattle"); setToggleOff("AutoCatch")
                             S.decision=S.stopReason
                         end
                     end
                 end
+                if v.Outcome=="Capture" then resultPresent=findContinueButton()~=nil end
+                local hookUrl=tostring(C.WebhookURL or ""):match("^%s*(.-)%s*$")
+                if hookUrl~="" and S.lastWebhookBattleId~=s.BattleId then S.lastWebhookBattleId=s.BattleId; local sessionRef=s; local viewRef=v; local caughtRef=capturedSpecies; task.spawn(function() sendMatchWebhook(sessionRef,viewRef,caughtRef) end) end
                 resultPresent=findContinueButton()~=nil
                 if resultPresent and C.AutoContinue and os.clock()>=(S.nextContinueTry or 0) then
                     S.nextContinueTry=os.clock()+0.8
@@ -669,7 +749,7 @@ do
         para(bp,"Battle action uses only the game's current legal choice. Auto Battle does nothing unless ENABLE is ON and AUTO BATTLE is ON.",Color3.fromRGB(150,157,181))
         S.uiBattle=para(bp,initial.battle or initial.all)
         local wp=pages.Wanted; heading(wp,"Encounter preferences")
-        para(wp,"Wanted controls the catch goal. Empty list = any species. Catch readiness shown is (1 - enemy HP fraction) × 100, a heuristic goal — not official catch odds. Perks: shiny preference. Running uses only the game's legal Run choice.")
+        para(wp,"Empty list = any species. Auto Catch now uses the game's own CaptureUtils.previewCatchPercent formula and throws only at or above the configured real catch-chance goal. It makes at most two attempts per species per battle, then stops wasting plates. If chance is too low, Safe Weakening uses a conservative client-side damage estimate to pick a nonlethal move. Those damage numbers are estimates; catch percentages are official.")
         heading(wp,"Choose an Eleon to hunt")
         local catalogBySpecies={}; for _,entry in ipairs(Catalog) do if type(entry)=="table" and entry.speciesName then catalogBySpecies[entry.speciesName]=entry end end
         local function friendlySpecies(id) local e=catalogBySpecies[id]; return e and tostring(e.displayName or id) or tostring(id) end
@@ -715,11 +795,12 @@ do
         toggleButton(wp,"AutoRunUndesired","Auto Run Undesired"); toggleButton(wp,"CatchShiny","Catch shinies even when not on the hunt list")
         toggleButton(wp,"StopOnDesiredCatch","Stop hunting after catching a hunt target (turns Auto Grass, Auto Battle & Auto Catch OFF)")
         toggleButton(wp,"AdvanceWhenAreaComplete","Advance to the next grass area after catching every Eleon in the current area")
+        toggleButton(wp,"AutoStoreCaught","Auto send newly caught Eleons to storage box")
         toggleButton(wp,"GrassHud","Show spawn chances above each grass patch (official GrassSpawns weights)",function(v) for _,overlay in ipairs(S.grassOverlays or {}) do pcall(function() overlay.Enabled=v end) end end)
         toggleButton(wp,"AutoFarmGrass","Auto run around grass to seek encounters (moves your character; pauses in battle)")
         actionButton(wp,"Add current opponent to wanted",function() local s=S.session or current(); local v=s and s.LatestView(); if not s or not v or not v.Phase or v.Phase=="ended" then note("No active opponent to add") return end; local seen={}; for _,e in pairs(v.Eleons) do if e.Seat and s.Seat and tostring(e.Seat)~=tostring(s.Seat) and e.Species and not seen[e.Species] then seen[e.Species]=true; addWanted(e.Species) end end; if S.updateHuntButton then S.updateHuntButton() end end)
         actionButton(wp,"Clear wanted list (make all wanted)",function() clearWanted(); if S.updateHuntButton then S.updateHuntButton() end end)
-        actionButton(wp,"Cycle catch readiness goal",function() local goals={15,25,35,50,65}; local n=15; for _,g in ipairs(goals) do if g==tonumber(C.CatchThreshold) then n=goals[(table.find(goals,g)%#goals)+1]; break end end; C.CatchThreshold=n; save(); note("Catch readiness goal: "..n.."%") end)
+        actionButton(wp,"Cycle official catch-chance goal",function() local goals={15,25,35,50,65}; local n=15; for _,g in ipairs(goals) do if g==tonumber(C.CatchThreshold) then n=goals[(table.find(goals,g)%#goals)+1]; break end end; C.CatchThreshold=n; save(); note("Official catch-chance goal: "..n.."%") end)
         S.uiWanted=para(wp,initial.wanted or initial.all)
         local tp=pages.Team; heading(tp,"Eleon comparison — read-only"); S.uiCompare=para(tp,initial.compare or initial.all)
         heading(tp,"Team Trainer — choose what you are preparing for")
@@ -750,6 +831,10 @@ do
         end
         S.refreshSnapshot=refreshSnapshotText
         actionButton(dp,"Refresh diagnostic snapshot",refreshSnapshotText)
+        local hookBox=Instance.new("TextBox"); hookBox.Size=UDim2.new(1,-8,0,34); hookBox.LayoutOrder=#dp:GetChildren()+1; hookBox.BackgroundColor3=Color3.fromRGB(44,48,64); hookBox.TextColor3=Color3.fromRGB(235,238,250); hookBox.PlaceholderColor3=Color3.fromRGB(150,156,180); hookBox.PlaceholderText="Discord webhook URL for one message per match (optional)"; hookBox.Text=tostring(C.WebhookURL or ""); hookBox.ClearTextOnFocus=false; hookBox.Font=Enum.Font.GothamMedium; hookBox.TextSize=13; hookBox.Parent=dp
+        actionButton(dp,"Save webhook URL (one summary per battle)",function() C.WebhookURL=(tostring(hookBox.Text or ""):match("^%s*(.-)%s*$")); save(); note(C.WebhookURL~="" and "Match webhook URL saved" or "Match webhook disabled") end)
+        actionButton(dp,"Clear webhook URL",function() C.WebhookURL=""; hookBox.Text=""; save(); note("Match webhook disabled") end)
+        para(dp,"Webhooks: when a URL is saved, one POST summary is sent for each completed battle (outcome, opponent, turns and capture if any). The URL is stored only in EleonsHub_options.json.",Color3.fromRGB(150,157,181))
         para(dp,"Scope: automatic battle actions use the game's legal choice list and normal session submission. Advisors are read-only. Real-money purchases, gifts, trades and unverified lobby claims are deliberately excluded. This lightweight panel replaces the heavy WindUI window to fix lag.",Color3.fromRGB(150,157,181))
         -- World-space grass rosters. Each visible patch carries its own official
         -- GrassSpawns chance table; nearby only (MaxDistance), so the patch you
