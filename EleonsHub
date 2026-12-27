@@ -1,0 +1,294 @@
+--!nocheck
+-- Eleons Helper Hub (ForestArea first). Uses the game's own legal battle choices.
+-- Client-side only. No Robux, gift, trade, purchase or admin actions.
+local Players=game:GetService("Players"); local LP=Players.LocalPlayer
+local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace")
+local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
+local C={Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,Wanted={}}
+local S={running=true,version="0.1.0",attached=game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0}
+local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
+local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
+local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end end) end
+loadCfg()
+local function note(msg) S.last=os.utime and msg or msg; local line=os.date("%H:%M:%S").." "..msg; table.insert(S.history,1,line); while #S.history>50 do table.remove(S.history) end; if not pcall(appendfile,LOG,line.."\n") then local old=""; local ok,p=pcall(readfile,LOG); if ok and type(p)=="string" then old=p end; pcall(writefile,LOG,old..line.."\n") end end
+local okSession,SessionMod=pcall(require,RS.Client.Systems.Battle.Session.ClientBattleSession)
+local okSheets,Sheets=pcall(require,RS.Framework.BattleSheets)
+local okTypes,TypeChart=pcall(require,RS.Shared.GameData.EleonTypeChart)
+local okPD,PD=pcall(require,RS.Shared.PlayerData)
+local SKILLS={}
+if okSheets and type(Sheets)=="table" and type(Sheets.get)=="function" then
+    pcall(function() local sh=Sheets.get("Eleon"); if type(sh.Skills)=="table" then for _,v in pairs(sh.Skills) do if type(v)=="table" and v.Name then SKILLS[tostring(v.Name)]=v end end end end)
+end
+local function has(tbl,value) for k,v in tbl do if v==value or k==value then return true end end return false end
+local current=function() if not okSession or type(SessionMod)~="table" then return nil end local ok,s=pcall(SessionMod.current); if ok then return s end return nil end
+
+-- ---------- PlayerData / advisors ----------
+local function data() if not okPD then return nil end local ok,d=pcall(PD.Find,LP); if ok then return d end return nil end
+local function count(t) local n=0 if type(t)~="table" then return 0 end for _ in t do n=n+1 end return n end
+local function ownOf(e) if type(e)=="table" and type(e.Own)=="table" then return e.Own end return e end
+local function eleonName(v) local s=tostring(v.Species or (ownOf(v).Name) or "unknown"); return s end
+local function displayName(v) local o=ownOf(v); return (tostring(o.Nickname or "")~="" and tostring(o.Nickname)) or tostring(o.Name or v.Species or "?") end
+local function sumSP(sp) local n=0 if type(sp)=="table" then for _,v in sp do local x=tonumber(v); if x then n=n+x end end end return n end
+local function eleonScore(e)
+    local o=ownOf(e); local level=tonumber(o.Level) or 1; local hp=tonumber(e.Health) or tonumber(o.Health) or 0; local mx=math.max(1,tonumber(e.MaxHealth) or hp)
+    return level*4+sumSP(o.SP)*0.12+(tonumber(o.Worthiness) or 0)*0.1+hp/mx*15+(o.Shiny and 30 or 0)
+end
+local function compareText()
+    local d=data(); if not d then return "PlayerData not loaded." end
+    local rows={}
+    for id,e in d.eleons do
+        if type(e)=="table" then local o=ownOf(e); table.insert(rows,{id=id,name=displayName(e),level=tonumber(o.Level) or 0,hp=tonumber(o.Health) or 0,max=tonumber(e.MaxHealth) or 0,score=eleonScore(e),shiny=o.Shiny==true,nature=tostring(o.Nature or "?")}) end
+    end
+    table.sort(rows,function(a,b) return a.score>b.score end)
+    local out={"Owned Eleons: "..#rows.."   (Comparison score is a recommendation, not a game combat formula.)"}
+    for i=1,math.min(#rows,10) do local r=rows[i]; out[#out+1]=string.format("%d. %s  Lv%d  HP %d%s  %s  score %.1f%s",i,r.name,r.level,r.hp,r.max>0 and ("/"..r.max) or "",r.nature,r.score,r.shiny and "  SHINY" or "") end
+    local curName="?"; local teamN=0
+    for _,t in d.eleonTeams do if type(t)=="table" then teamN=teamN+1; if tostring(t.Guid)==tostring(d.currentTeam) then curName=tostring(t.Name or "?"); out[#out+1]="Active team: "..curName; local ids={} for k,v in t.Contents do local n=tonumber(v) or v; ids[#ids+1]=n end; for i,id in ipairs(ids) do local e=d.eleons[id]; if type(e)=="table" then out[#out+1]=string.format("  Slot %d: %s Lv%d",i,displayName(e),tonumber(ownOf(e).Level) or 0) end end end end end
+    return table.concat(out,"\n")
+end
+local function inventoryText()
+    local d=data(); if not d then return "PlayerData not loaded." end
+    local rows={}; for _,it in d.bagInventory do if type(it)=="table" then rows[#rows+1]=string.format("%s x%s",tostring(it.itemId or "?"),tostring(it.quantity or 0)) end end; table.sort(rows)
+    local gear=count(d.bagEquipment); local out={"Inventory: "..#rows.." item stacks, "..gear.." equipped entries.","Advice: keep healing items available; do not sell your last revive or healing stock."}
+    for i=1,math.min(#rows,15) do out[#out+1]=rows[i] end
+    return table.concat(out,"\n")
+end
+local function astralText()
+    local d=data(); if not d then return "PlayerData not loaded." end
+    local a=d.astralWorldProgress or {}; local rows={"Astral progress (read-only):", "Highest floor: "..tostring(a.highestFloor or 0).." | Premium floor: "..tostring(a.highestPremiumFloor or 0), "Normal completions: "..tostring(a.normalCompletions or 0).." | Keys: "..tostring(a.premiumKeys or 0).." premium / "..tostring(a.goldenChestKeys or 0).." golden", "Shards: "..tostring(a.astralShards or 0).." | Stones: "..tostring(a.astralStones or 0).." | Revive credits: "..tostring(a.reviveCredits or 0)}
+    local bag=count(d.astralWorldBag); rows[#rows+1]="Astral bag slots: "..bag..". Advisor: keep a revival item or defensive option for later floors."
+    return table.concat(rows,"\n")
+end
+local function utilityText()
+    local d=data(); if not d then return "PlayerData not loaded." end
+    local slots=count(d.hatchSlots); local instant=tonumber(d.instantHatches) or 0
+    local mail=count(d.itemMail); local recipes=count(d.trackedRecipes)
+    local out={"Lobby status snapshot:","Incubator: "..slots.." occupied hatch slot(s); instant hatch items: "..instant..". Uncollected mail: "..mail.."."
+    ,"Crafting tracked recipes: "..recipes..". Crafting/shop recommendations need the in-game crafting screen visible; no purchase is made automatically."
+    ,"Quest tracker: this build displays tracked progress from live quest screens when present; no quest state was in the PlayerData snapshot."
+    ,"Lobby claim/incubator automation is intentionally not firing unverified purchases or claims in this test build."}
+    return table.concat(out,"\n")
+end
+
+-- ---------- Battle analysis ----------
+local KEYWORDS={Fire={"flame","fire","ember","scorch","burn","cinder","pyro"},Water={"water","aqua","fin","fish","wave","tide","coral"},Flora={"leaf","flora","plant","seed","bloom","flower","moss","vine","caterpillar"},Bug={"bug","cater","bee","mantis","worm","spider"},Earth={"earth","rock","stone","mud","sand","terra"},Metal={"metal","steel","iron","gear","chrome"},Electric={"electric","volt","spark","thunder","shock"},Frost={"frost","ice","snow","glacier"},Dark={"dark","shadow","night","void"},Psychic={"psych","mind","dream"},Mystic={"mystic","rune","arcane"},Sacred={"sacred","holy","angel"},Soul={"soul","ghost","spirit"},Air={"air","wind","sky","cloud"},Martial={"martial","fist","brawl","fight"}}
+local function typesOf(species)
+    local s=string.lower(tostring(species or "")); local r={}
+    for ty,words in pairs(KEYWORDS) do for _,w in ipairs(words) do if string.find(s,w,1,true) then table.insert(r,ty); break end end end
+    if #r==0 then r[1]="Basic" end
+    return r
+end
+local function effectiveness(attackType,species)
+    if not okTypes then return 1 end local row=TypeChart[tostring(attackType or "Basic")]; if not row then return 1 end local m=1
+    for _,t in ipairs(typesOf(species)) do local n=tonumber(row[t]); if n then m=m*n end end
+    return m
+end
+local function metaFor(name) return SKILLS[tostring(name or "")] or {} end
+local function hpRatio(e) if type(e)~="table" then return 1 end return math.clamp((tonumber(e.Health) or 0)/math.max(1,tonumber(e.MaxHealth) or 1),0,1) end
+local function enemyOf(view,slot)
+    local best,bestR=nil,2
+    for _,id in ipairs(slot.CaptureTarget and {slot.CaptureTarget} or {}) do local e=view.Eleons[id]; if e then return e,id end end
+    for _,c in ipairs(slot.Skills or {}) do for _,id in ipairs(c.Targets or {}) do local e=view.Eleons[id]; if type(e)=="table" then local r=hpRatio(e); if r<bestR then bestR=r;best=e end end end end
+    return best
+end
+local function scoreSkill(legal,view,own,enemy,enemyId)
+    local m=metaFor(legal.Name); local power=tonumber(m.Power) or 0; local acc=(tonumber(m.Accuracy) or 100)/100; local cat=tostring(m.Category or "Status"); local desc=string.lower(tostring(m.Description or "")); local eff=effectiveness(m.Type,enemy and enemy.Species); local score=0; local lethal=false
+    if power>0 then
+        local dmg=power*acc*eff
+        score=dmg - math.max(0,dmg-(tonumber(enemy and enemy.Health) or 9999))*0.12
+        if enemy and dmg>=(tonumber(enemy.Health) or 9999) then score=score+10000; lethal=true end
+        if eff<1 then score=score*0.78 elseif eff>1 then score=score*1.14 end
+    else
+        local hurt=hpRatio(own)<0.68
+        if desc:find("heal") or desc:find("restore") then score=hurt and 80*(1-hpRatio(own))+15 or -4
+        elseif desc:find("lower") or desc:find("reduce") or desc:find("decrease") then score=enemy and hpRatio(enemy)>0.55 and 22 or 5
+        elseif desc:find("burn") or desc:find("poison") or desc:find("stun") or desc:find("sleep") or desc:find("paraly") then score=enemy and hpRatio(enemy)>0.45 and 28 or 5
+        elseif desc:find("raise") or desc:find("increase") or desc:find("shield") or desc:find("protect") or desc:find("block") then score=18
+        else score=12 end
+        score=score*acc
+    end
+    score=score+(tonumber(m.Priority) or 0)*0.5
+    if (tonumber(legal.Uses) or 0)<=2 then score=score-1 end
+    if C.BossMode and not lethal then
+        if power>0 then score=score*0.94 elseif desc:find("heal") or desc:find("shield") or desc:find("protect") or desc:find("raise") then score=score+8 else score=score*0.6 end
+    end
+    return score,lethal,eff
+end
+local function bestSkill(slot,view,own,enemy,enemyId)
+    local best,bestScore,bestMeta=nil,-1e9,nil
+    for _,legal in ipairs(slot.Skills or {}) do
+        if legal.Usable==true and (tonumber(legal.Uses) or 0)>0 then
+            local targets=legal.Targets or {}; local target=targets[1]
+            if #targets>1 then local br=2; for _,id in ipairs(targets) do local e=view.Eleons[id]; local r=hpRatio(e); if r<br then br=r;target=id end end end
+            local sc,lethal,eff=scoreSkill(legal,view,own,enemy,target and view.Eleons[target])
+            if not legal.RequiresTarget then target=nil end
+            if sc>bestScore then bestScore=sc; best=legal; bestMeta={target=target,score=sc,lethal=lethal,effectiveness=eff,meta=metaFor(legal.Name)} end
+        end
+    end
+    return best,bestMeta or {score=bestScore}
+end
+local function skillPotential(e,enemy)
+    if type(e)~="table" then return 0 end local best=0; local own=ownOf(e)
+    for _,sk in ipairs(own.Skills or {}) do local m=metaFor(sk.Name); local p=tonumber(m.Power) or 0; if p>0 and (tonumber(sk.Uses) or 0)>0 then local d=p*(tonumber(m.Accuracy) or 100)/100*effectiveness(m.Type,enemy and enemy.Species); if d>best then best=d end end end
+    return best
+end
+local function wanted(species)
+    if #C.Wanted==0 then return true end
+    for _,n in ipairs(C.Wanted) do if string.lower(tostring(n))==string.lower(tostring(species)) then return true end end
+    return false
+end
+local function addWanted(name)
+    name=string.lower(tostring(name)); if not wanted(name) or #C.Wanted==0 then if #C.Wanted==0 then C.Wanted={}; end local exists=false; for _,n in ipairs(C.Wanted) do if string.lower(n)==name then exists=true end end; if not exists then table.insert(C.Wanted,name); save(); note("Wanted list: added "..name) end end
+end
+local function clearWanted() C.Wanted={}; save(); note("Wanted list cleared — catch any species") end
+
+local function chooseReplacement(session,view,legal)
+    local picks={}; local used={}
+    for _,need in ipairs(legal.Needs or {}) do
+        local bestId,bestV=nil,-1e9; local enemy=enemyOf(view,{}) -- no usable target here; rank by general score
+        for _,id in ipairs(need.Options or {}) do local e=view.Eleons[id]; if type(e)=="table" and not used[id] then local v=eleonScore(e)+skillPotential(e,nil); if v>bestV then bestV=v;bestId=id end end end
+        if bestId then used[bestId]=true; table.insert(picks,{FieldSlot=need.FieldSlot,Incoming=bestId}) else return nil,"No legal replacement option" end
+    end
+    return {Kind="Replacement",Seat=legal.Seat,Window=legal.Window,Picks=picks}
+end
+
+local function decideSlot(session,view,legal,slot)
+    local own=view.Eleons[slot.Occupant]; if type(own)~="table" then return nil,"No occupant data" end
+    local enemy,enemyId=enemyOf(view,slot)
+    local isBoss=session.IsBoss==true or view.IsBoss==true
+    local species=enemy and enemy.Species or "?"
+    local shine=enemy and enemy.Seen and enemy.Seen.Shiny==true
+    local want=wanted(species) or (shine and C.CatchShiny)
+    local outText=string.format("Turn %s | %s %d/%d vs %s %d/%d | wanted %s",tostring(view.Turn),displayName(own),tonumber(own.Health) or 0,tonumber(own.MaxHealth) or 0,tostring(species),tonumber(enemy and enemy.Health) or 0,tonumber(enemy and enemy.MaxHealth) or 0,want and "YES" or "no")
+    S.battleText=outText
+    -- Respect species preferences while encounter farming.
+    if C.AutoRunUndesired and #C.Wanted>0 and not want and slot.AllowRun and not isBoss then
+        return {Kind="Run",FieldSlot=slot.FieldSlot},"Run from unwanted "..tostring(species)
+    end
+    -- Catch when the heuristic readiness meets the configured goal.
+    if C.AutoCatch and enemy and not isBoss then
+        local ready=(1-hpRatio(enemy))*100
+        local qualified=want and (want==true or #C.Wanted==0 or C.Wanted[1]~=nil)
+        if qualified and ready>=tonumber(C.CatchThreshold or 35) then
+            for _,it in ipairs(slot.CaptureItems or {}) do
+                if (tonumber(it.Count) or 0)>0 and not slot.CaptureBlockedByStorage then
+                    local tid=(it.Targets and it.Targets[1]) or slot.CaptureTarget or enemyId
+                    if tid then S.wantedHits=S.wantedHits+1; return {Kind="Capture",FieldSlot=slot.FieldSlot,Item=it.Kind,Target=tid},string.format("Catch %s — heuristic readiness %d%% >= goal %d%%",species,math.floor(ready+0.5),C.CatchThreshold) end
+                end
+            end
+        end
+    end
+    local sk,sm=bestSkill(slot,view,own,enemy,enemyId)
+    local activeHp=hpRatio(own); local threshold=math.clamp(tonumber(C.SwitchHp) or 30,0,100)/100
+    if C.BossMode and isBoss then threshold=threshold+0.08 end
+    -- Healing takes priority when injured and the legal item list offers it.
+    if C.AutoHeal and activeHp<=math.max(0.38,threshold) then
+        for _,it in ipairs(slot.Items or {}) do local n=string.lower(tostring(it.Kind)); if (tonumber(it.Count) or 0)>0 and (n:find("heal") or n:find("potion")) and not n:find("energy") then local tid=(it.Targets and it.Targets[1]) or slot.Occupant; return {Kind="Item",FieldSlot=slot.FieldSlot,Item=it.Kind,Target=tid},"Use "..tostring(it.Kind).." at "..math.floor(activeHp*100).."% HP" end end
+    end
+    -- A guaranteed KO beats switching.
+    local lethal=sm and sm.lethal
+    if C.SmartSwitch and not lethal and activeHp<=threshold then
+        local curPower=skillPotential(own,enemy)
+        local bestId,bestPow,bestScore=nil,-1,-1e9
+        for _,id in ipairs(slot.Swaps or {}) do local e=view.Eleons[id]; if type(e)=="table" and not e.Fainted then local p=skillPotential(e,enemy); local value=p+eleonScore(e)*0.1+hpRatio(e)*8; if p>bestPow+0.5 and value>bestScore then bestScore=value;bestPow=p;bestId=id end end end
+        if bestId and bestPow>math.max(curPower*1.18,curPower+4) then local e=view.Eleons[bestId]; return {Kind="Swap",FieldSlot=slot.FieldSlot,Incoming=bestId},string.format("Smart switch %s → %s: best power %.1f vs active %.1f",displayName(own),displayName(e),bestPow,curPower) end
+    end
+    if sk then
+        local target=sm.target
+        local meta=sm.meta or {}; local label=string.format("Use %s (%s, power %s, effectiveness %.2fx) → %s",tostring(sk.Name),tostring(meta.Category or "?"),tostring(meta.Power or "—"),tonumber(sm.effectiveness) or 1,target and tostring(view.Eleons[target] and view.Eleons[target].Species) or "automatic target")
+        return {Kind="Skill",FieldSlot=slot.FieldSlot,Skill=sk.Name,Target=target},""..label
+    end
+    -- No usable move: try a healthy bench or run if allowed.
+    if C.SmartSwitch then for _,id in ipairs(slot.Swaps or {}) do local e=view.Eleons[id]; if type(e)=="table" and hpRatio(e)>0.25 then return {Kind="Swap",FieldSlot=slot.FieldSlot,Incoming=id},"No usable skill — switch to "..displayName(e) end end end
+    if slot.AllowRun and C.AutoRunUndesired then return {Kind="Run",FieldSlot=slot.FieldSlot},"Out of usable skills — run" end
+    return nil,"No usable skill, item or switch"
+end
+local function buildInput(session,view,legal)
+    if type(legal)~="table" then return nil,"No legal choices" end
+    if legal.Stop=="replacement" or type(legal.Needs)=="table" then local input,why=chooseReplacement(session,view,legal); return input,why or "Forced replacement" end
+    if legal.Stop=="skillLearn" then
+        -- Learning is optional and can freeze the victory flow if ignored.
+        -- Defer without forgetting a move until a live skill-value comparison is verified.
+        return {Kind="SkillLearn",Seat=legal.Seat,Window=legal.Window,Learner=legal.Learner,Learn=legal.Learn},"Skill offer "..tostring(legal.Learn).." deferred (Later)"
+    end
+    if legal.Stop~="selection" then return nil,"Unsupported battle stop: "..tostring(legal.Stop) end
+    local picks={}; local reasons={}
+    for _,slot in ipairs(legal.FieldSlots or {}) do
+        if slot.ForcedChoice then picks[#picks+1]=slot.ForcedChoice else local action,why=decideSlot(session,view,legal,slot); if not action then return nil,why or "No legal decision" end; picks[#picks+1]=action; reasons[#reasons+1]=why or action.Kind end
+    end
+    if #picks==0 then return nil,"Legal choice has no field slots" end
+    return {Kind="Choices",Seat=legal.Seat,Window=legal.Window,Choices=picks},table.concat(reasons," | ")
+end
+local function submit(session,view,legal)
+    local input,reason=buildInput(session,view,legal); if not input then S.decision=reason or "Waiting"; return end
+    local key=tostring(session.BattleId)..":"..tostring(input.Window)..":"..tostring(reason)
+    if S.lastAttempt==key or S.busy then return end
+    S.lastAttempt=key; S.busy=true; S.decision=reason or "Submitting"; S.requests=S.requests+1; S.windows=S.windows+1
+    task.spawn(function()
+        local ok,a,b,c=pcall(session.SubmitAsync,session,input)
+        S.busy=false
+        if ok and a then S.accepted=S.accepted+1; note("Accepted: "..tostring(reason)) else S.refused=S.refused+1; note("Refused: "..tostring(reason).." ("..tostring(b or c or a)..")") end
+    end)
+end
+task.spawn(function()
+    while S.running do
+        local ok,err=pcall(function()
+            local s=current(); local v=s and s:LatestView(); S.session=s; S.view=v
+            if s and v then
+                S.phase=tostring(v.Phase); S.turn=tonumber(v.Turn) or 0; S.battleId=tostring(s.BattleId); S.boss=s.IsBoss==true
+                if C.Enabled and C.AutoBattle and v.Phase=="selection" then local legal=s.Choices:Get(); if legal then submit(s,v,legal) elseif not S.busy then S.decision="Waiting for server menu…" end end
+                if v.Phase=="ended" then S.decision="Battle ended: "..tostring(v.Outcome).." ("..tostring(v.EndReason)..")" end
+            else S.phase="exploration"; S.battleId=""; S.battleText="No active battle"; S.decision=C.Enabled and "Watching for battle…" or "Master switch off" end
+        end)
+        if not ok then S.lastError=tostring(err) end
+        task.wait(0.28)
+    end
+end)
+
+-- ---------- Read-only refresh for advisory tabs ----------
+task.spawn(function()
+    while S.running do
+        if S.pCompare then pcall(function() S.pCompare:SetDesc(compareText()) end) end
+        if S.pInventory then pcall(function() S.pInventory:SetDesc(inventoryText()) end) end
+        if S.pAstral then pcall(function() S.pAstral:SetDesc(astralText()) end) end
+        if S.pUtility then pcall(function() S.pUtility:SetDesc(utilityText()) end) end
+        if S.pBattle then pcall(function() S.pBattle:SetDesc((S.battleText or "No active battle").."\nDecision: "..tostring(S.decision or "—").."\nEnabled "..tostring(C.Enabled).." | AutoBattle "..tostring(C.AutoBattle).." | catch goal "..tostring(C.CatchThreshold).."% | wanted "..(#C.Wanted==0 and "ANY" or table.concat(C.Wanted,", "))) end) end
+        if S.pWanted then pcall(function() S.pWanted:SetDesc("Wanted species: "..(#C.Wanted==0 and "ANY (catch everything)" or table.concat(C.Wanted,", ")).."\nCatch readiness goal: "..tostring(C.CatchThreshold).."% • Auto Run Undesired: "..tostring(C.AutoRunUndesired)) end) end
+        if S.pLog then pcall(function() S.pLog:SetDesc("Accepted "..S.accepted.." | refused "..S.refused.."\n"..table.concat(S.history,"\n")) end) end
+        task.wait(0.6)
+    end
+end)
+
+-- ---------- WindUI ----------
+local okW,WindUI=pcall(function() local fn=assert(loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))); return fn() end)
+if okW and type(WindUI)=="table" then
+    local okUI,errUI=pcall(function()
+        local W=WindUI:CreateWindow({Title="Eleons Helper",Folder="EleonsHub",Icon="solar:bolt-bold",IconSize=22,Size=UDim2.fromOffset(610,690),Resizable=true,SideBarWidth=150,HideSearchBar=true,Topbar={Height=44,ButtonsType="Mac"}})
+        S.window=W
+        local battle=W:Tab({Title="Battle",Icon="solar:swords-bold",Border=true}); battle:Section({Title="Smart battle assistant",Opened=true})
+        battle:Toggle({Title="Enable Eleons Helper",Desc="Master switch. Off means diagnostics only.",Value=C.Enabled,Callback=function(v) C.Enabled=v and true or false; save(); note(C.Enabled and "Helper enabled" or "Helper paused") end})
+        battle:Toggle({Title="Auto Battle",Desc="Chooses only entries from the game’s legal choice list and submits through the normal ClientBattleSession.",Value=C.AutoBattle,Callback=function(v) C.AutoBattle=v and true or false; save(); note("AutoBattle "..tostring(C.AutoBattle)) end})
+        battle:Toggle({Title="Auto Catch",Desc="Uses a catch item when the heuristic readiness reaches the goal.",Value=C.AutoCatch,Callback=function(v) C.AutoCatch=v and true or false; save() end})
+        battle:Toggle({Title="Smart Switch",Desc="Only switch when low HP and a healthy bench Eleon has meaningfully better estimated power against the current opponent.",Value=C.SmartSwitch,Callback=function(v) C.SmartSwitch=v and true or false; save() end})
+        battle:Toggle({Title="Boss Mode",Desc="More conservative scoring and no automatic catching in boss battles.",Value=C.BossMode,Callback=function(v) C.BossMode=v and true or false; save() end})
+        battle:Toggle({Title="Auto Heal",Desc="Use the best legal healing item at low HP when available.",Value=C.AutoHeal,Callback=function(v) C.AutoHeal=v and true or false; save() end})
+        S.pBattle=battle:Paragraph({Title="Live battle",Desc="Loading…"})
+        local target=W:Tab({Title="Wanted",Icon="solar:star-bold",Border=true}); target:Section({Title="Encounter preferences",Opened=true})
+        target:Paragraph({Title="How species selection works",Desc="Add species names you want. If the wanted list is empty, Auto Catch accepts any species. Wanted entries persist to EleonsHub_options.json. Catch readiness is a heuristic: (1 - enemy HP fraction) × 100, not an official catch probability."})
+        target:Button({Title="Want current opponent",Desc="Add the species shown in the current battle to the wanted list.",Callback=function() local v=S.view; local s=current(); if not s or not v or not v.Phase or v.Phase=="ended" then note("No active opponent to add") return end; local seen={}; for _,e in pairs(v.Eleons) do local seat=e.Seat; if seat and s.Seat and tostring(seat)~=tostring(s.Seat) and e.Species and not seen[e.Species] then seen[e.Species]=true; addWanted(e.Species) end end end})
+        target:Button({Title="Clear wanted list",Desc="Empty the list so any species becomes a catch target.",Callback=clearWanted})
+        target:Button({Title="Cycle catch readiness goal",Desc="15 → 25 → 35 → 50 → 65 → 15 percent.",Callback=function() local goals={15,25,35,50,65}; local nextGoal=15; for _,g in ipairs(goals) do if g==tonumber(C.CatchThreshold) then nextGoal=goals[(table.find(goals,g)%#goals)+1]; break end end; C.CatchThreshold=nextGoal; save(); note("Catch readiness goal: "..nextGoal.."%") end})
+        target:Toggle({Title="Auto Run Undesired",Desc="If the wanted list is non-empty and the encounter is not wanted and running is legal, choose Run.",Value=C.AutoRunUndesired,Callback=function(v) C.AutoRunUndesired=v and true or false; save() end})
+        target:Toggle({Title="Catch Shiny",Desc="Treat shiny encounters as wanted even when not listed.",Value=C.CatchShiny,Callback=function(v) C.CatchShiny=v and true or false; save() end})
+        S.pWanted=target:Paragraph({Title="Wanted species",Desc="Loading…"})
+        local comp=W:Tab({Title="Team",Icon="solar:ranking-bold",Border=true}); comp:Section({Title="Eleon comparison",Opened=true}); S.pCompare=comp:Paragraph({Title="Owned Eleons",Desc="Loading…"})
+        local inv=W:Tab({Title="Inventory",Icon="solar:bag-smile-bold",Border=true}); inv:Section({Title="Inventory and equipment advisor",Opened=true}); S.pInventory=inv:Paragraph({Title="Snapshot",Desc="Loading…"})
+        local utility=W:Tab({Title="Utilities",Icon="solar:widget-bold",Border=true}); utility:Section({Title="Astral World helper",Opened=true}); S.pAstral=utility:Paragraph({Title="Astral progress",Desc="Loading…"}); utility:Section({Title="Lobby, incubator, crafting and quests",Opened=true}); S.pUtility=utility:Paragraph({Title="Advisor snapshot",Desc="Loading…"})
+        local diag=W:Tab({Title="Diagnostics",Icon="solar:bug-bold",Border=true}); diag:Section({Title="Live diagnostics",Opened=true}); S.pLog=diag:Paragraph({Title="Autopilot trail",Desc="Starting…"}); diag:Paragraph({Title="Scope",Desc="Battle actions are validated through the game’s own legal choices. Advisors are read-only. Real-money purchases, gifts, trades and unverified lobby claims are deliberately excluded."})
+    end)
+    if not okUI then S.uiError=tostring(errUI); note("UI error: "..tostring(errUI)) end
+else note("WindUI could not load; automation and log files still run.") end
+
+local api={running=true,config=C,state=S,stop=function() S.running=false; if S.window then pcall(function() S.window:Destroy() end) end; if getgenv().EleonsHub==api then getgenv().EleonsHub=nil end end,_debug={buildInput=buildInput,decideSlot=decideSlot,wanted=wanted,addWanted=addWanted,compareText=compareText,inventoryText=inventoryText,astralText=astralText,utilityText=utilityText,typesOf=typesOf,effectiveness=effectiveness,skillPotential=skillPotential}}
+getgenv().EleonsHub=api
+note("Eleons Helper v"..S.version.." loaded in "..S.attached.." — master switch "..tostring(C.Enabled))
