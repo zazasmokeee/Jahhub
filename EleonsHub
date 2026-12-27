@@ -5,8 +5,8 @@ local Players=game:GetService("Players"); local LP=Players.LocalPlayer
 local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpService"); local WS=game:GetService("Workspace"); local RunService=game:GetService("RunService"); local UIS=game:GetService("UserInputService")
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
-local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,Wanted={}}
-local S={running=true,version="0.4.3",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,Wanted={}}
+local S={running=true,version="0.5.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -17,6 +17,7 @@ local okSession,SessionMod=pcall(require,RS.Client.Systems.Battle.Session.Client
 local okSheets,Sheets=pcall(require,RS.Framework.BattleSheets)
 local okTypes,TypeChart=pcall(require,RS.Shared.GameData.EleonTypeChart)
 local okPD,PD=pcall(require,RS.Shared.PlayerData)
+local okInc,IncRemote=pcall(require,RS.Client.Systems.Incubator.IncubatorRemote)
 local SKILLS={}
 if okSheets and type(Sheets)=="table" and type(Sheets.get)=="function" then
     pcall(function() local sh=Sheets.get("Eleon"); if type(sh.Skills)=="table" then for _,v in pairs(sh.Skills) do if type(v)=="table" and v.Name then SKILLS[tostring(v.Name)]=v end end end end)
@@ -86,6 +87,28 @@ local function utilityText()
     ,"Lobby claim/incubator automation is intentionally not firing unverified purchases or claims in this test build."}
     for i=1,math.min(#details,6) do out[#out+1]=details[i] end
     return table.concat(out,"\n")
+end
+local function readyEggSlots()
+    local d=data(); local ready={}; if not d then return ready end
+    local now=os.time()
+    for index,slot in d.hatchSlots do
+        local num=tonumber(index); local at=type(slot)=="table" and tonumber(slot.readyAt) or 0
+        if num and num>0 and at>0 and at<=now and not (type(slot)=="table" and slot.unavailable) then ready[#ready+1]=num end
+    end
+    table.sort(ready); return ready
+end
+local function collectReadyNow()
+    if S.collectBusy then return false,"Incubator collection is already pending." end
+    if not okInc or type(IncRemote)~="table" or type(IncRemote.collectAsync)~="function" then return false,"Incubator collection module unavailable." end
+    local slots=readyEggSlots(); if #slots==0 then return false,"No hatch slot is ready to collect." end
+    S.collectBusy=true; S.nextCollectTry=os.clock()+8; S.lastCollect="Collecting slots "..table.concat(slots,", ").."…"; note(S.lastCollect)
+    task.spawn(function()
+        local ok,a,b=pcall(IncRemote.collectAsync,slots)
+        S.collectBusy=false
+        if ok and a then S.lastCollect="Collected/requested incubator slots "..table.concat(slots,", "); note(S.lastCollect)
+        else local why=ok and (b or a or "not ready") or a; S.lastCollect="Incubator collection not accepted: "..tostring(why); note(S.lastCollect) end
+    end)
+    return true,S.lastCollect
 end
 
 -- ---------- Battle analysis ----------
@@ -263,6 +286,10 @@ S.threads[#S.threads+1]=task.spawn(function()
             end)
             if refreshed then S.cache.error=nil else S.cache.error=tostring(refreshErr) end
         end
+        if C.Enabled and C.AutoCollectReady and not S.collectBusy and os.clock()>=(S.nextCollectTry or 0) then
+            local okTry,why=pcall(collectReadyNow)
+            if not okTry then S.lastCollect="Incubator helper error: "..tostring(why) end
+        end
         local ok,err=pcall(function()
             local s=current(); local v=s and s:LatestView(); S.session=s; S.view=v
             if s and v then
@@ -362,7 +389,11 @@ do
             if input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch then return end
             activeDragInput=input; dragging=true
             local p=input.Position; previousPointer=Vector2.new(p.X,p.Y)
-            local a=win.AbsolutePosition; dragTarget=Vector2.new(a.X,a.Y); dragSize=win.AbsoluteSize
+            local a=win.AbsolutePosition; dragSize=win.AbsoluteSize
+            -- Position is the anchor pivot, not the top-left. AbsolutePosition
+            -- is top-left, so add half the window size (AnchorPoint is 0.5).
+            local pivot=dragSize*win.AnchorPoint
+            dragTarget=Vector2.new(a.X+pivot.X,a.Y+pivot.Y)
         end)
         title.InputEnded:Connect(function(input) if activeDragInput==input then dragging=false; activeDragInput=nil end end)
         -- A title-only Ended event can be skipped or lost when the pointer
@@ -376,8 +407,9 @@ do
             if activeDragInput.UserInputState==Enum.UserInputState.End or activeDragInput.UserInputState==Enum.UserInputState.Cancel then dragging=false; activeDragInput=nil; return end
             local p=activeDragInput.Position; local pointer=Vector2.new(p.X,p.Y)
             dragTarget=dragTarget+(pointer-previousPointer); previousPointer=pointer
-            local maxX=math.max(0,viewportSize.X-dragSize.X); local maxY=math.max(0,viewportSize.Y-dragSize.Y)
-            local nx=math.clamp(dragTarget.X,0,maxX); local ny=math.clamp(dragTarget.Y,0,maxY)
+            local pivot=dragSize*win.AnchorPoint
+            local maxX=math.max(pivot.X,viewportSize.X-dragSize.X+pivot.X); local maxY=math.max(pivot.Y,viewportSize.Y-dragSize.Y+pivot.Y)
+            local nx=math.clamp(dragTarget.X,pivot.X,maxX); local ny=math.clamp(dragTarget.Y,pivot.Y,maxY)
             win.Position=UDim2.new(0,nx,0,ny); S.dragFrames=(S.dragFrames or 0)+1
         end)
         local close=Instance.new("TextButton"); close.AnchorPoint=Vector2.new(1,0); close.Position=UDim2.new(1,-10,0,8); close.Size=UDim2.fromOffset(32,30); close.BackgroundColor3=Color3.fromRGB(54,35,43); close.TextColor3=Color3.fromRGB(255,170,185); close.Text="×"; close.TextSize=22; close.Font=Enum.Font.GothamBold; close.Parent=win
@@ -425,7 +457,10 @@ do
         S.uiWanted=para(wp,initial.wanted or initial.all)
         local tp=pages.Team; heading(tp,"Eleon comparison — read-only"); S.uiCompare=para(tp,initial.compare or initial.all)
         local ip=pages.Inventory; heading(ip,"Inventory and equipment advisor — read-only"); S.uiInventory=para(ip,initial.inventory or initial.all)
-        local up=pages.Utilities; heading(up,"Astral World helper"); S.uiAstral=para(up,initial.astral or initial.all); heading(up,"Lobby · incubator · crafting · quests"); S.uiUtility=para(up,initial.utility or initial.all)
+        local up=pages.Utilities; heading(up,"Astral World helper"); S.uiAstral=para(up,initial.astral or initial.all); heading(up,"Lobby · incubator · crafting · quests")
+        toggleButton(up,"AutoCollectReady","Auto-collect READY eggs (requires master + legal slot timers)")
+        actionButton(up,"Collect ready eggs now",function() local ok,msg=collectReadyNow(); note(msg) end)
+        S.uiUtility=para(up,initial.utility or initial.all)
         local dp=pages.Diagnostics; heading(dp,"Diagnostic trail (updated when you press Refresh)"); S.uiLog=para(dp,initial.trail or initial.all)
         local function refreshSnapshotText()
             S.uiBattle.Text=(S.battleText or "No active battle").." | "..tostring(S.decision or "—").." | master "..tostring(C.Enabled).." auto "..tostring(C.AutoBattle).." catch "..tostring(C.AutoCatch)
