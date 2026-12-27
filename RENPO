@@ -812,30 +812,48 @@ local function payDirtDescription(tool,center,score,n)
     return string.format("%s at (%d,%d) · score %.2f",tool,center%n,math.floor(center/n),score)
 end
 
+local function cardUpgradeCost(card)
+    local ups=type(card.upgrades)=="table" and card.upgrades or nil
+    if not ups then return nil end
+    local path=card.fixed_upgrade_path or "force"
+    local u=ups[path]
+    if type(u)~="table" then
+        for _,x in pairs(ups) do if type(x)=="table" and (x.cost~=nil or x.base_cost~=nil or x.baseCost~=nil) then u=x; break end end
+    end
+    if type(u)~="table" then return nil end
+    return tonumber(u.cost or u.base_cost or u.baseCost)
+end
 local function chooseRestPlan(st)
     local hp=math.max(0,tonumber(st.hp) or 0); local maxHp=math.max(hp,tonumber(st.maxHp) or hp)
     local missing=math.max(0,maxHp-hp)
     local healAmount=math.max(1,math.floor(maxHp*REST_HEAL_PERCENT))
-    local bi,bs,bname=nil,-1e9,nil
+    local bi,bs,bname,bMadeFree=nil,-1e9,nil,false
     for _,card in ipairs(st.deck or {}) do
         if not card.upgraded and card.upgradeable~=false and card.index then
             local sc=rewardCardScore(card)
+            local before=tonumber(card.cost) or tonumber(card.baseCost) or tonumber(card.base_cost) or 0
+            local after=cardUpgradeCost(card)
+            local madeFree=before==1 and after==0
+            -- Cost 1→0 is the highest campfire priority: removing a recurring
+            -- energy cost makes the card effectively free every time it's drawn.
+            if madeFree then sc=sc+100000 end
             if C.strategy=="void" then
                 local z=voidCardInfo(card)
                 if z.equal or z.flat>0 or (z.channelN or 0)>0 or (z.evokeNext or 0)>0 then sc=sc+250 end
             end
-            if sc>bs then bi,bs,bname=tonumber(card.index),sc,tostring(card.name or "card") end
+            if sc>bs then bi,bs,bname,bMadeFree=tonumber(card.index),sc,tostring(card.name or "card"),madeFree end
         end
     end
+    local suffix=(bi and bMadeFree) and " (cost 1→0: free card prioritized)" or ""
     if missing<=0 then
-        if bi then return {action="upgrade",deckIndex=bi,kind="upgrade",note="Rest: HP full ("..hp.."/"..maxHp..") → upgrade "..tostring(bname).." instead of overhealing"} end
+        if bi then return {action="upgrade",deckIndex=bi,kind="upgrade",madeFree=bMadeFree,note="Rest: HP full ("..hp.."/"..maxHp..") → upgrade "..tostring(bname)..suffix.." instead of overhealing"} end
         return {action="leave",kind="leave",note="Leave rest site: full HP and no upgradeable cards"}
     end
     if missing>=healAmount then
         return {action="heal",kind="heal",note=string.format("Rest: heal HP %d/%d missing %d ≥ estimated heal %d → no overheal",hp,maxHp,missing,healAmount)}
     end
     if bi then
-        return {action="upgrade",deckIndex=bi,kind="upgrade",note=string.format("Rest: HP %d/%d missing %d < estimated heal %d (would overheal by %d) → upgrade %s instead",hp,maxHp,missing,healAmount,healAmount-missing,tostring(bname))}
+        return {action="upgrade",deckIndex=bi,kind="upgrade",madeFree=bMadeFree,note=string.format("Rest: HP %d/%d missing %d < estimated heal %d (would overheal by %d) → upgrade %s%s instead",hp,maxHp,missing,healAmount,healAmount-missing,tostring(bname),suffix)}
     end
     return {action="heal",kind="heal",note=string.format("Rest: HP %d/%d missing %d < estimated heal %d but no upgradeable card → heal anyway",hp,maxHp,missing,healAmount)}
 end
@@ -1086,7 +1104,7 @@ if okW and type(WindUI)=="table" then
     tab:Section({Title="Full-run automation",Opened=true})
     tab:Toggle({Title="Enable RENPŌ Autopilot",Desc="Automatically chooses map rooms, plays legitimate playable cards, targets enemies and ends turn. Stops on reward/shop/rest/event screens until their handlers are verified.",Value=C.enabled,Callback=function(v) C.enabled=v and true or false; save(); note(C.enabled and "Autopilot enabled" or "Autopilot paused") end})
     tab:Toggle({Title="Auto lobby: start/retry runs and reveal unlocks",Desc="After death declines paid revives, retries, clicks Solo + Start in lobby, continues intro, and reveals pending card unlocks. Never buys Robux offers.",Value=C.autoLobby,Callback=function(v) C.autoLobby=v and true or false; save(); note(C.autoLobby and "Auto lobby enabled" or "Auto lobby disabled") end})
-    local strategyDesc="Void Execution: plans card combinations, applies Void directly or through Dark orb channel/evoke/turn-end passives, damages toward Void >= HP, and values DEF more at low HP. Campfires upgrade instead of wasting a heal on overheal. Balanced: previous greedy damage/block behavior."
+    local strategyDesc="Void Execution: plans card combinations, applies Void directly or through Dark orb channel/evoke/turn-end passives, damages toward Void >= HP, and values DEF more at low HP. Campfires prioritize cost 1→0 upgrades, then upgrade instead of wasting a heal on overheal. Balanced: previous greedy damage/block behavior."
     local okDD=pcall(function()
         tab:Dropdown({Title="Battle Strategy",Desc=strategyDesc,Values={"void","balanced"},Value=C.strategy,Callback=setStrategy})
     end)
@@ -1102,4 +1120,4 @@ local uiThread=task.spawn(function() while S.running do task.wait(0.2); if S.pSt
     S.pStatus:SetDesc(string.format("Mode: %s  •  Act %s  •  Floor %s  •  HP %s/%s  •  Gold %s\nStrategy: %s  •  Turn %s  •  Energy %s  •  Hand %s  •  Incoming HP loss %s\nActions %d  •  Cards played %d  •  Turns ended %d  •  Rooms entered %d  •  Errors %d",S.mode,tostring("?"),S.floor,S.hp,S.maxHp,S.gold,tostring(C.strategy),S.turn,S.energy,S.hand,S.incoming,S.actions,S.plays,S.endTurns,S.rooms,S.errors))
     S.pAction:SetDesc(S.last.."\n\n"..table.concat(S.history,"\n")) end) end end end)
 function S.stop() S.running=false; pcall(task.cancel,thread); pcall(task.cancel,uiThread); if S.window then pcall(function() S.window:Destroy() end) end; local g=getgenv().RenpoAuto; if g and g.state==S then getgenv().RenpoAuto=nil end end
- getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.3.1",setStrategy=setStrategy,_debug={send=send,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,chooseRestPlan=chooseRestPlan,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
+ getgenv().RenpoAuto={state=S,config=C,stop=S.stop,version="0.3.2",setStrategy=setStrategy,_debug={send=send,chooseCard=chooseCard,chooseBalancedCard=chooseBalancedCard,voidCardInfo=voidCardInfo,voidTargetPlan=voidTargetPlan,predictedIncoming=predictedIncoming,chooseRestPlan=chooseRestPlan,cardUpgradeCost=cardUpgradeCost,simulateOrbVoid=simulateOrbVoid,orbBaseState=orbBaseState,cardUsable=cardUsable,roomType=roomType,chooseRoomIndex=chooseRoomIndex,pressButton=pressButton,choosePayDirt=payDirtChoose}}
