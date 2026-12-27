@@ -6,7 +6,7 @@ local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpSer
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchShiny=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,Wanted={}}
-local S={running=true,version="0.5.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.6.0",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -18,6 +18,8 @@ local okSheets,Sheets=pcall(require,RS.Framework.BattleSheets)
 local okTypes,TypeChart=pcall(require,RS.Shared.GameData.EleonTypeChart)
 local okPD,PD=pcall(require,RS.Shared.PlayerData)
 local okInc,IncRemote=pcall(require,RS.Client.Systems.Incubator.IncubatorRemote)
+local okCatalog,Catalog=pcall(function() return require(RS.Shared.Modules.Eleons.Pedia).getCatalog() end)
+if not okCatalog or type(Catalog)~="table" then Catalog={} end
 local SKILLS={}
 if okSheets and type(Sheets)=="table" and type(Sheets.get)=="function" then
     pcall(function() local sh=Sheets.get("Eleon"); if type(sh.Skills)=="table" then for _,v in pairs(sh.Skills) do if type(v)=="table" and v.Name then SKILLS[tostring(v.Name)]=v end end end end)
@@ -450,9 +452,43 @@ do
         S.uiBattle=para(bp,initial.battle or initial.all)
         local wp=pages.Wanted; heading(wp,"Encounter preferences")
         para(wp,"Wanted controls the catch goal. Empty list = any species. Catch readiness shown is (1 - enemy HP fraction) × 100, a heuristic goal — not official catch odds. Perks: shiny preference. Running uses only the game's legal Run choice.")
+        heading(wp,"Choose an Eleon to hunt")
+        local catalogBySpecies={}; for _,entry in ipairs(Catalog) do if type(entry)=="table" and entry.speciesName then catalogBySpecies[entry.speciesName]=entry end end
+        local function friendlySpecies(id) local e=catalogBySpecies[id]; return e and tostring(e.displayName or id) or tostring(id) end
+        local huntButton=Instance.new("TextButton"); huntButton.Size=UDim2.new(1,-8,0,36); huntButton.LayoutOrder=#wp:GetChildren()+1; huntButton.BackgroundColor3=Color3.fromRGB(50,57,82); huntButton.TextColor3=Color3.fromRGB(225,231,255); huntButton.Font=Enum.Font.GothamBold; huntButton.TextSize=15; huntButton.TextXAlignment=Enum.TextXAlignment.Left; huntButton.Parent=wp
+        local function updateHuntButton()
+            local show={}; for _,id in ipairs(C.Wanted) do show[#show+1]=friendlySpecies(id) end
+            huntButton.Text=(#show==0 and "  Hunt target: Any Eleon" or "  Hunt target: "..table.concat(show,", ")).."    ▼"
+        end
+        updateHuntButton(); S.updateHuntButton=updateHuntButton
+        local huntList=Instance.new("ScrollingFrame"); huntList.Size=UDim2.new(1,-8,0,225); huntList.LayoutOrder=#wp:GetChildren()+1; huntList.BackgroundColor3=Color3.fromRGB(29,32,44); huntList.BorderSizePixel=0; huntList.ScrollBarThickness=5; huntList.CanvasSize=UDim2.new(0,0,0,0); huntList.AutomaticCanvasSize=Enum.AutomaticSize.Y; huntList.Visible=false; huntList.Parent=wp
+        local hl=Instance.new("UIListLayout"); hl.Padding=UDim.new(0,3); hl.SortOrder=Enum.SortOrder.LayoutOrder; hl.Parent=huntList
+        local hpad=Instance.new("UIPadding"); hpad.PaddingTop=UDim.new(0,5); hpad.PaddingBottom=UDim.new(0,5); hpad.PaddingLeft=UDim.new(0,4); hpad.PaddingRight=UDim.new(0,4); hpad.Parent=huntList
+        local search=Instance.new("TextBox"); search.Size=UDim2.new(1,-8,0,30); search.LayoutOrder=1; search.BackgroundColor3=Color3.fromRGB(44,48,64); search.TextColor3=Color3.fromRGB(235,238,250); search.PlaceholderColor3=Color3.fromRGB(150,156,180); search.PlaceholderText="Search Eleons by name…"; search.Text=""; search.ClearTextOnFocus=false; search.Font=Enum.Font.GothamMedium; search.TextSize=14; search.Parent=huntList
+        local optionButtons={}
+        local function chooseHunt(id)
+            if id==nil then C.Wanted={} else C.Wanted={id} end
+            save(); huntList.Visible=false
+            local label=(id==nil and "ANY (catch everything)" or (friendlySpecies(id).." ["..tostring(id).."]"))
+            note("Hunt target: "..label)
+            if S.uiWanted then S.uiWanted.Text="Wanted: "..(#C.Wanted==0 and "ANY species" or table.concat(C.Wanted,", ")).." | readiness goal "..tostring(C.CatchThreshold).."% | run undesired "..tostring(C.AutoRunUndesired) end
+            updateHuntButton()
+        end
+        S.chooseHunt=chooseHunt
+        local anyBtn=Instance.new("TextButton"); anyBtn.Size=UDim2.new(1,-8,0,29); anyBtn.LayoutOrder=2; anyBtn.BackgroundColor3=Color3.fromRGB(39,44,59); anyBtn.TextColor3=Color3.fromRGB(210,225,255); anyBtn.Font=Enum.Font.GothamMedium; anyBtn.TextSize=14; anyBtn.TextXAlignment=Enum.TextXAlignment.Left; anyBtn.Text="  Any Eleon — catch everything (clear target)"; anyBtn.Parent=huntList; anyBtn.Activated:Connect(function() local ok,e=pcall(chooseHunt,nil); if not ok then note("Hunt selection failed: "..tostring(e)) end end)
+        local order=2
+        for _,entry in ipairs(Catalog) do
+            if type(entry)=="table" and entry.speciesName then
+                order=order+1
+                local id=tostring(entry.speciesName); local btn=Instance.new("TextButton"); btn.Size=UDim2.new(1,-8,0,28); btn.LayoutOrder=order; btn.BackgroundColor3=Color3.fromRGB(35,38,50); btn.TextColor3=Color3.fromRGB(220,225,242); btn.Font=Enum.Font.Gotham; btn.TextSize=14; btn.TextXAlignment=Enum.TextXAlignment.Left; btn.Text="  "..tostring(entry.dexLabel or "").."  "..tostring(entry.displayName or id); btn.Parent=huntList; optionButtons[id]=btn
+                btn.Activated:Connect(function() local ok,e=pcall(chooseHunt,id); if not ok then note("Hunt selection failed: "..tostring(e)) end end)
+            end
+        end
+        search:GetPropertyChangedSignal("Text"):Connect(function() local q=string.lower(search.Text); for _,btn in pairs(optionButtons) do btn.Visible=(q=="" or string.find(string.lower(btn.Text),q,1,true)~=nil) end end)
+        huntButton.Activated:Connect(function() huntList.Visible=not huntList.Visible end)
         toggleButton(wp,"AutoRunUndesired","Auto Run Undesired"); toggleButton(wp,"CatchShiny","Catch Shiny")
-        actionButton(wp,"Add current opponent to wanted",function() local s=S.session or current(); local v=s and s.LatestView(); if not s or not v or not v.Phase or v.Phase=="ended" then note("No active opponent to add") return end; local seen={}; for _,e in pairs(v.Eleons) do if e.Seat and s.Seat and tostring(e.Seat)~=tostring(s.Seat) and e.Species and not seen[e.Species] then seen[e.Species]=true; addWanted(e.Species) end end end)
-        actionButton(wp,"Clear wanted list (make all wanted)",clearWanted)
+        actionButton(wp,"Add current opponent to wanted",function() local s=S.session or current(); local v=s and s.LatestView(); if not s or not v or not v.Phase or v.Phase=="ended" then note("No active opponent to add") return end; local seen={}; for _,e in pairs(v.Eleons) do if e.Seat and s.Seat and tostring(e.Seat)~=tostring(s.Seat) and e.Species and not seen[e.Species] then seen[e.Species]=true; addWanted(e.Species) end end; if S.updateHuntButton then S.updateHuntButton() end end)
+        actionButton(wp,"Clear wanted list (make all wanted)",function() clearWanted(); if S.updateHuntButton then S.updateHuntButton() end end)
         actionButton(wp,"Cycle catch readiness goal",function() local goals={15,25,35,50,65}; local n=15; for _,g in ipairs(goals) do if g==tonumber(C.CatchThreshold) then n=goals[(table.find(goals,g)%#goals)+1]; break end end; C.CatchThreshold=n; save(); note("Catch readiness goal: "..n.."%") end)
         S.uiWanted=para(wp,initial.wanted or initial.all)
         local tp=pages.Team; heading(tp,"Eleon comparison — read-only"); S.uiCompare=para(tp,initial.compare or initial.all)
