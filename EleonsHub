@@ -6,7 +6,7 @@ local RS=game:GetService("ReplicatedStorage"); local HS=game:GetService("HttpSer
 local UIPARENT=gethui() or game:GetService("CoreGui")
 local FILE="EleonsHub_options.json"; local LOG="EleonsHub_trail.log"
 local C={ConfigVersion=2,Enabled=false,AutoBattle=false,AutoCatch=true,AutoRunUndesired=false,CatchThreshold=35,CatchMaxAttempts=2,CatchShiny=true,CatchNewWhenEmpty=true,AutoStoreCaught=true,AutoHeal=true,SmartSwitch=true,SwitchHp=30,BossMode=true,AutoCollectReady=false,GrassHud=false,AutoFarmGrass=false,AutoContinue=true,FastBattle=true,StopOnDesiredCatch=false,AdvanceWhenAreaComplete=false,WebhookURL="",Wanted={}}
-local S={running=true,version="0.11.2",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
+local S={running=true,version="0.11.3",attached=(game.PlaceId==135338626509366 and "Lobby" or game.PlaceId==110466611095703 and "ForestArea" or tostring(game.PlaceId)),busy=false,last="Starting",history={},requests=0,accepted=0,refused=0,windows=0,wantedHits=0,threads={}}
 local function clone(t) if type(t)~="table" then return t end local r={} for k,v in pairs(t) do r[k]=clone(v) end return r end
 local function save() pcall(function() writefile(FILE,HS:JSONEncode(C)) end) end
 local function loadCfg() pcall(function() local raw=readfile(FILE); if type(raw)~="string" or raw=="" then return end local d=HS:JSONDecode(raw); if type(d)~="table" then return end for k,v in pairs(C) do local x=d[k]; if k=="Wanted" and type(x)=="table" then for _,n in ipairs(x) do if type(n)=="string" then table.insert(C.Wanted,n) end end elseif type(x)==type(v) then C[k]=x end end; if tonumber(d.ConfigVersion or 1)<2 then C.Enabled=false; C.AutoBattle=false; C.AutoCatch=true; C.AutoHeal=true end end) end
@@ -255,8 +255,16 @@ local function farmTick()
     S.farmActiveGoal=goal
     local okMove,moveErr=pcall(function() hum:MoveTo(Vector3.new(goal.X,root.Position.Y,goal.Y)) end)
     if not okMove then S.farmActiveTarget=nil; S.farmStatus="Paused — Humanoid movement unavailable: "..tostring(moveErr); return end
-    if S.farmLastOverlap and hum.MoveDirection.Magnitude<0.05 then
-        pcall(function() local d=Vector3.new(goal.X-root.Position.X,0,goal.Y-root.Position.Z); if d.Magnitude>0.02 then hum:Move(d.Unit,false) end end)
+    if S.farmLastOverlap then
+        -- Standing inside the active shaking hitbox but against collision makes
+        -- MoveTo stop (MoveDirection=0), so the game never registers the
+        -- encounter. Re-issue normal Humanoid:Move every frame while overlapping
+        -- to keep MoveDirection nonzero long enough for the game's 0.1s check.
+        local d=Vector3.new(goal.X-root.Position.X,0,goal.Y-root.Position.Z)
+        if d.Magnitude>0.02 then
+            local direction=d.Unit
+            for _=1,14 do pcall(function() hum:Move(direction,false) end); task.wait(0.02) end
+        end
     end
     S.farmTarget=Vector3.new(goal.X,root.Position.Y,goal.Y)
     S.farmStatus=string.format("%s — %.1f studs from active shaking tuft",S.farmMode,info.dist)
