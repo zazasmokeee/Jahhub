@@ -3622,10 +3622,31 @@ local function startWindUI()
             local token = targetMap[dropdownText(v)]
             if token then setOption("AutoSummonTarget", token) end
         end })
+        local function ensureSummonBudget(tierId, banner, count)
+            if not banner then return false end
+            local st = getState()
+            if not st then return false end
+            local cost = summonCost(st, count, tierId, banner)
+            if not cost or cost <= 0 then return false end
+            local currentBudget = tonumber(CONFIG.AutoSummonMaxGems) or 0
+            if currentBudget >= cost then return false end
+            if cost > 5000000 then
+                State.lastAutoSummonStatus = string.format("One %sx %s roll costs %s gems, which is above the 5.0M slider maximum. Use x1 or choose a lower tier.", tostring(count), summonTierName(tierId), fmt(cost))
+                setTextNow("summonStatus", State.lastAutoSummonStatus)
+                return true
+            end
+            local raised = math.min(5000000, math.ceil(cost / 1000) * 1000)
+            setOption("AutoSummonMaxGems", raised)
+            State.lastAutoSummonStatus = string.format("Raised per-cycle gem budget to %s to cover one %sx %s roll (%s gems).", fmt(raised), tostring(count), summonTierName(tierId), fmt(cost))
+            setTextNow("summonStatus", State.lastAutoSummonStatus)
+            return true
+        end
         local countChoices = { "x1 summon", "x10 summon" }
         Summon:Dropdown({ Title = "Pull size", Desc = "x1 stops with the least overspend. x10 costs ten pulls at once; a target anywhere in the batch stops the run.", Values = countChoices, Value = CONFIG.AutoSummonCount == 10 and countChoices[2] or countChoices[1], AllowNone = false, Width = 420, MenuWidth = 540, Callback = function(v)
             if os.clock() < (State.uiIgnoreUntil or 0) then return end
-            setOption("AutoSummonCount", dropdownText(v) == countChoices[2] and 10 or 1)
+            local count = dropdownText(v) == countChoices[2] and 10 or 1
+            setOption("AutoSummonCount", count)
+            ensureSummonBudget(summonTierId(CONFIG.AutoSummonTier), selectedBanner, count)
         end })
         local tierLabels, tierMap = {}, {}
         for _, tier in ipairs(summonTierList()) do
@@ -3643,7 +3664,10 @@ local function startWindUI()
                 setOption("AutoSummonTier", id)
                 setOption("AutoSummonDoneSig", "")
                 State.summonPersistent.nextAt = 0
-                State.lastAutoSummonStatus = "Summon tier set to " .. string.upper(summonTierName(id)) .. ". Gold/Diamond cost more gems per pull and use better odds."
+                local budgetChanged = ensureSummonBudget(id, selectedBanner, CONFIG.AutoSummonCount == 10 and 10 or 1)
+                if not budgetChanged then
+                    State.lastAutoSummonStatus = "Summon tier set to " .. string.upper(summonTierName(id)) .. ". Gold/Diamond cost more gems per pull and use better odds."
+                end
                 setTextNow("summonStatus", State.lastAutoSummonStatus)
             end
         end })
