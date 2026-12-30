@@ -67,6 +67,8 @@ local Pixelmas = optionalShared("Pixelmas")
 local Tavern = optionalShared("Tavern")
 local WorldBoss = optionalShared("WorldBoss")
 local BossRush = optionalShared("BossRush")
+local Passives = optionalShared("Passives")
+local Status = optionalShared("Status")
 local RaidClient = nil
 pcall(function()
     local mod = require(RS:WaitForChild("Client"):WaitForChild("Screens"):WaitForChild("RaidUI", 5))
@@ -96,9 +98,10 @@ local DEFAULT_CONFIG = {
     StoryChainDifficulties = false, -- advance to the next difficulty after the final stage of this one
     StoryInfiniteFallback = true, -- after repeated story defeats, let the game go to Infinite until team level caps are reached
     StoryDefeatsBeforeInfinite = 3, -- consecutive story defeats before switching to Infinite training
-    AutoBestCharacters = false, -- periodically equip the highest TeamPower lineup at a safe moment
+    AutoBestCharacters = false, -- periodically equip the best lineup for TeamStrategyMode at a safe moment
     AutoBestGear = false,       -- periodically optimize swords/accessories using TeamPower
-    AutoLongTermPlanning = true, -- choose the team by its projected fully-upgraded potential
+    AutoLongTermPlanning = true, -- choose the team from its projected fully-upgraded strategy fit
+    TeamStrategyMode = "balanced", -- strategy objective for best-team analysis: balanced/sustain/tank/burst/boss/speed/synergy
     AutoUseScrolls = false,     -- auto spend XP scrolls/manuals on chosen characters
     ScrollTargetMode = "team",  -- "team" or "all"
     AutoHatchEggs = false,      -- auto hatch pet eggs / beast eggs when room is available
@@ -239,7 +242,17 @@ local State = {
     lastRecommendedTeam = {},
     lastRecommendedScore = 0,
     lastCurrentScore = 0,
-    lastTeamExplanation = "Press Analyze best team to score your roster with the game's own power formula.",
+    lastStrategyMode = "balanced",
+    lastRecommendedIndex = 0,
+    lastTeamMetrics = nil,
+    lastFutureMetrics = nil,
+    lastFutureIndex = 0,
+    lastFutureLiveIndex = 0,
+    lastFuturePlanApplied = false,
+    lastFuturePlanSkipped = false,
+    lastTeamFingerprint = nil,
+    teamAnalysisPending = false,
+    lastTeamExplanation = "Pick a strategy mode, then press Analyze best team to score your roster by that strategy (not Team Power).",
     lastCurrentTeamExplanation = nil,
     lastFutureTeamExplanation = nil,
     lastFutureTeam = {},
@@ -259,7 +272,7 @@ local State = {
     summonPersistent = { active = false, stopRequested = true, nextAt = 0 },
     lastAutoSummonStatus = "Ready. Pick a live special banner and press Start auto summon — gems only.",
     storyChain = { pendingAt = nil, pendingDiff = nil, verifyAt = nil, pendingRetry = false, lastAdvanceAt = 0, lastReason = nil, consecutiveDefeats = 0, training = false },
-    autoLoadout = { nextTeamAt = 0, nextGearAt = 0, lastTeam = {}, lastGearAt = 0 },
+    autoLoadout = { nextTeamAt = os.clock() + 3, nextGearAt = 0, lastTeam = {}, lastGearAt = 0, lastTeamSentAt = 0 },
     lastAutoLoadoutStatus = "Auto best team/gear is off.",
     scrollState = { busy = false, nextAt = 0 },
     lastScrollStatus = "Auto scroll level-up is off.",
@@ -422,13 +435,1226 @@ local function pendingGearId(s)
     return p.id or p.gearId or p.k
 end
 
-local function unitPower(s, id)
-    local ok, st = pcall(Meta.FighterStats, s, id)
-    if not ok or type(st) ~= "table" then return 0 end
-    local okP, p = pcall(Meta.Power, st)
-    if okP and type(p) == "number" then return p end
-    return 0
+-- ===== Strategy-based team analysis =====
+-- Wrapped in one local table to keep the main chunk under Luau's local-register limit.
+local Strategy = (function()
+-- Team selection is intentionally NOT based on Meta.Power / Meta.TeamPower.
+-- Each mode has its own objective built from effective HP, mitigation, healing,
+-- lifesteal, shields, opening damage, sustained/boss damage, wave clear, control
+-- and real team-up / aura effects read from the live game modules.
+
+local STRATEGY_MODE_ORDER = { "balanced", "sustain", "tank", "burst", "boss", "speed", "synergy" }
+local STRATEGY_MODES = {
+    balanced = {
+        label = "All-Round",
+        short = "no weak spot: damage + survival + sustain + tempo",
+        desc = "Balanced team with no obvious weak spot. Mixes damage, durability, sustain, tempo and team synergy; extreme glass-cannon DPS is capped so defense and healing still matter.",
+        weights = { ehp = 0.32, dps = 0.24, sustain = 0.15, shields = 0.07, control = 0.06, tank = 0.04, teamUps = 0.02, bonus = 0.03, buff = 0.04, startShield = 0.03 },
+        caps = { dps = 1.8 },
+    },
+    sustain = {
+        label = "Sustain / Lifesteal",
+        short = "lifesteal, regen, ATK heals and shields",
+        desc = "Outlast the enemy. Rewards lifesteal, regeneration, ATK-scaled healing and barriers over raw burst.",
+        weights = { sustain = 0.44, ehp = 0.22, shields = 0.12, dps = 0.08, control = 0.03, tank = 0.04, bonus = 0.03, buff = 0.04 },
+    },
+    tank = {
+        label = "Tank / Fortress",
+        short = "effective HP, DR/dodge, taunts, shields, saves",
+        desc = "Hold the front line. Rewards effective HP, damage reduction and dodge, taunts, thorns, shields and emergency saves.",
+        weights = { ehp = 0.48, shields = 0.17, tank = 0.12, sustain = 0.04, control = 0.08, dps = 0.06, bonus = 0.05 },
+    },
+    burst = {
+        label = "Burst / Crit",
+        short = "opening crits, first hits, echoes, fast first specials",
+        desc = "Win the opening seconds. Rewards crit chance/damage, first-hit bonuses, echoes, multi-hit and a fast first special; less weight on long-fight durability.",
+        weights = { burst = 0.52, dps = 0.12, ehp = 0.06, startShield = 0.08, control = 0.07, tempo = 0.05, bonus = 0.05, tank = 0.05 },
+    },
+    boss = {
+        label = "Boss / Raid",
+        short = "sustained boss DPS + durability + heals + boss-slayer passives",
+        desc = "Long single-target fight. Rewards sustained boss damage, durability, sustain, DoT and boss/elite damage passives; control is discounted because bosses resist CC.",
+        weights = { boss = 0.42, ehp = 0.20, sustain = 0.16, dps = 0.08, control = 0.04, bonus = 0.05, tank = 0.03, startShield = 0.02 },
+    },
+    speed = {
+        label = "Speed / Tempo",
+        short = "attack rate, energy cadence, SPD/Energy/Special team-ups",
+        desc = "Fastest attack cadence. Rewards attack speed, energy gain, special uptime and team-ups that grant SPD, Energy or Special; clear damage is a minor tiebreaker. This can choose a lower-damage lineup than All-Round/Burst — it is a tempo build, not a max-wave-DPS build.",
+        weights = { tempo = 0.50, speedBonus = 0.20, teamUps = 0.07, wave = 0.08, burst = 0.03, ehp = 0.05, control = 0.02, dps = 0.03, sustain = 0.02 },
+    },
+    synergy = {
+        label = "Team-Up / Aura",
+        short = "complete team-ups, auras and party-wide buffs",
+        desc = "Build around complete team-up pairs/trios, auras and party-wide effects, while keeping the lineup combat-capable.",
+        weights = { bonus = 0.08, teamUps = 0.26, buff = 0.04, ehp = 0.26, dps = 0.22, sustain = 0.06, control = 0.04, tank = 0.04 },
+    },
+}
+local STRATEGY_MODE_BY_ID = STRATEGY_MODES
+if not STRATEGY_MODES[tostring(CONFIG.TeamStrategyMode or "")] then CONFIG.TeamStrategyMode = "balanced" end
+
+local STRATEGY_ANCHORS = {
+    ehp = 150000, dps = 8000, burst = 7000, boss = 8000, wave = 8000,
+    sustain = 4000, shields = 1500, control = 1.0, tank = 3.0, buff = 2.0,
+    bonus = 2.0, startShield = 20000, tempo = 4.0, teamUps = 1.0,
+    speedBonus = 2.0,
+}
+local STRATEGY_WEIGHT_LABELS = {
+    ehp = "effective HP", dps = "sustained DPS", burst = "opening burst", boss = "boss DPS",
+    wave = "wave clear", sustain = "healing", shields = "shields", control = "control",
+    tank = "tank utility", buff = "party utility", bonus = "team bonus stats", startShield = "start shields",
+    tempo = "attack/energy tempo", teamUps = "active team-ups",
+    speedBonus = "speed/energy team bonuses",
+}
+local STRATEGY_STAT_ORDER = { "atk", "hp", "spd", "crit", "critDmg", "en", "sp", "ls", "dr", "dodge", "heal" }
+local STRATEGY_STAT_LABELS = { atk = "ATK", hp = "HP", spd = "SPD", crit = "CRIT", critDmg = "CRIT DMG", en = "Energy", sp = "Special", ls = "Lifesteal", dr = "DR", dodge = "Dodge", heal = "Healing" }
+local STRATEGY_STATUS_LABELS = {
+    stun = "Stun", freeze = "Freeze", timestop = "Time Stop", slow = "Slow", blind = "Blind",
+    weaken = "Weaken", armorbreak = "Armor Break", burn = "Burn", bleed = "Bleed", poison = "Poison",
+    seal = "Seal", despair = "Despair", moonless = "Moonless", flat = "Flattened", taunt = "Taunt",
+    guard = "Guard", regen = "Regen", haste = "Haste", might = "Might", shield = "Shield", reflect = "Reflect",
+    undying = "Undying",
+}
+local STRATEGY_STATUS_WEIGHT = {
+    stun = 1.0, freeze = 1.0, timestop = 1.0, slow = 0.4, blind = 0.4, weaken = 0.35,
+    armorbreak = 0.4, burn = 0.18, bleed = 0.18, poison = 0.22, seal = 0.3, despair = 0.3,
+    moonless = 0.3, flat = 0.3, taunt = 0.2,
+}
+local STRATEGY_HEAL_PER_ATK = tonumber(Balance.HealPerAtk) or 13.3
+local STRATEGY_HORIZON = 20
+local STRATEGY_ULT_SLOW = { healer = 3, tank = 2, support = 2 }
+if type(Defs.UltSlow) == "table" then
+    for k, v in pairs(Defs.UltSlow) do STRATEGY_ULT_SLOW[tostring(k)] = tonumber(v) or STRATEGY_ULT_SLOW[tostring(k)] or 1 end
 end
+
+local function strategyModeId()
+    local id = tostring(CONFIG.TeamStrategyMode or "balanced")
+    if STRATEGY_MODES[id] then return id end
+    return "balanced"
+end
+
+local function strategyMode(modeId)
+    return STRATEGY_MODES[modeId or strategyModeId()] or STRATEGY_MODES.balanced
+end
+
+local function strategyClamp(value, lo, hi)
+    value = tonumber(value) or 0
+    if value < lo then return lo end
+    if value > hi then return hi end
+    return value
+end
+
+local function strategySameOrder(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" or #a ~= #b then return false end
+    for i = 1, #a do if a[i] ~= b[i] then return false end end
+    return true
+end
+
+local function strategyShallowCopy(state)
+    local ok, copy = pcall(table.clone, state)
+    if ok and type(copy) == "table" then return copy end
+    local out = {}
+    for k, v in pairs(state or {}) do out[k] = v end
+    return out
+end
+
+local function strategyTraitList(effect, single, plural)
+    local out = {}
+    if type(effect[single]) == "table" then out[#out + 1] = effect[single] end
+    if type(effect[plural]) == "table" then
+        for _, item in ipairs(effect[plural]) do
+            if type(item) == "table" then out[#out + 1] = item end
+        end
+    end
+    return out
+end
+
+local function strategyStatusEntryName(entry)
+    if type(entry) == "table" then return tostring(entry[1] or "") end
+    return ""
+end
+
+local function strategyStatusEntryValue(entry, index, fallback)
+    if type(entry) == "table" then
+        local value = tonumber(entry[index])
+        if value then return value end
+    end
+    return fallback
+end
+
+local function strategyAddListStatuses(set, list)
+    if type(list) ~= "table" then return end
+    for _, entry in ipairs(list) do
+        local name = strategyStatusEntryName(entry)
+        if name ~= "" then set[name] = true end
+    end
+end
+
+local function strategyCollectStatuses(effect, special)
+    local set = {}
+    for _, proc in ipairs(effect.procs or {}) do if proc.st then set[tostring(proc.st)] = true end end
+    strategyAddListStatuses(set, effect.start and effect.start.foes)
+    strategyAddListStatuses(set, effect.onSp and effect.onSp.foes)
+    for _, burnBack in ipairs(strategyTraitList(effect, "burnBack", "burnBacks")) do if burnBack.st then set[tostring(burnBack.st)] = true end end
+    for _, critSt in ipairs(strategyTraitList(effect, "critSt", "critSts")) do if critSt.st then set[tostring(critSt.st)] = true end end
+    for _, nthTrait in ipairs(strategyTraitList(effect, "nth", "nths")) do if nthTrait.st then set[tostring(nthTrait.st)] = true end end
+    for _, ability in ipairs(effect.abilities or {}) do
+        strategyAddListStatuses(set, ability.foes)
+        strategyAddListStatuses(set, ability.team)
+        strategyAddListStatuses(set, ability.self)
+    end
+    for _, blast in ipairs(strategyTraitList(effect, "deathBlast", "deathBlasts")) do if blast.st then set[tostring(blast.st)] = true end end
+    for _, step in ipairs(special and special.steps or {}) do
+        if step.st then set[tostring(step.st)] = true end
+        if step.freeze then set.freeze = true end
+    end
+    return set
+end
+
+local function strategyUnitContext(state, id)
+    local char = Defs.Chars[id]
+    if not char then return nil end
+    local evo = state.evo and state.evo[id] == true
+    local okKit, kit = pcall(Defs.KitEvo, state, id)
+    if okKit then evo = kit == true end
+    local form = (Defs.Form and Defs.Form(id, evo)) or ((evo and char.evolved) or char.base or char)
+    local okPv, unitPv = pcall(Equip.UnitPv, state, id, evo)
+    local effect = (okPv and type(unitPv) == "table" and unitPv) or (Passives and Passives.For and Passives.For(id, evo)) or {}
+    local special = (form and form.special) or {}
+    local attack = (form and form.attack) or {}
+    return {
+        id = id, char = char, evo = evo, form = form, effect = effect, special = special, attack = attack,
+        attackHealCoef = tonumber(attack.heal) or 0,
+        statuses = strategyCollectStatuses(effect, special),
+        role = tostring(Defs.Role(id) or char.class or "balanced"),
+        rarity = char.rarity,
+    }
+end
+
+local function strategyBuildContext(state)
+    local context = { unit = {}, statsCache = {} }
+    for _, id in ipairs(ownedKeys(state)) do context.unit[id] = strategyUnitContext(state, id) end
+    return context
+end
+
+local function strategyWeightedStatBonus(bonus)
+    if type(bonus) ~= "table" then return 0 end
+    local weight = 0
+    weight = weight + (bonus.atk or 0) * 1.5 + (bonus.hp or 0) * 0.8 + (bonus.sp or 0) * 1.2
+    weight = weight + (bonus.crit or 0) * 2 + (bonus.critDmg or 0) * 1.2 + (bonus.spd or 0) * 1.2
+    weight = weight + (bonus.en or 0) * 1.0 + (bonus.ls or 0) * 3 + (bonus.dr or 0) * 2.5 + (bonus.dodge or 0) * 2.5 + (bonus.heal or 0) * 2
+    return weight
+end
+
+local function strategySpeedBonus(bonus)
+    if type(bonus) ~= "table" then return 0 end
+    return (bonus.spd or 0) * 5 + (bonus.en or 0) * 4 + (bonus.sp or 0) * 2
+end
+
+local function strategyPairWeight(pair)
+    if type(pair) ~= "table" then return 0 end
+    local weight = 0
+    weight = weight + (pair.atk or 0) * 1.5 + (pair.hp or 0) * 0.8 + (pair.sp or 0) * 1.2
+    weight = weight + (pair.crit or 0) * 2 + (pair.critDmg or 0) * 1.2 + (pair.spd or 0) * 1.2
+    weight = weight + (pair.en or 0) * 1.0 + (pair.ls or 0) * 3 + (pair.dr or 0) * 2.5 + (pair.dodge or 0) * 2.5
+    return weight
+end
+
+local function strategyActiveTeamUps(ctxs)
+    if not (Passives and type(Passives.ActiveTeamUps) == "function") then return {} end
+    local desc = {}
+    for _, ctx in ipairs(ctxs) do desc[#desc + 1] = { key = ctx.id, evo = ctx.evo } end
+    local ok, active = pcall(Passives.ActiveTeamUps, desc)
+    if not ok or type(active) ~= "table" then return {} end
+    local counted = {}
+    for _, entry in ipairs(active) do
+        local n = 0
+        for _ in pairs(entry.counts or {}) do n = n + 1 end
+        if n > 0 then counted[#counted + 1] = entry end
+    end
+    return counted
+end
+
+local function strategyAddBonus(target, source)
+    if type(source) ~= "table" then return target end
+    for key, value in pairs(source) do
+        if type(value) == "number" then target[key] = (target[key] or 0) + value end
+    end
+    return target
+end
+
+local function strategyBonusSignature(bonus)
+    if type(bonus) ~= "table" then return "0" end
+    local keys = {}
+    for key, value in pairs(bonus) do
+        if type(value) == "number" and value ~= 0 then keys[#keys + 1] = tostring(key) end
+    end
+    table.sort(keys)
+    local parts = {}
+    for _, key in ipairs(keys) do
+        parts[#parts + 1] = key .. "=" .. string.format("%.6f", bonus[key] or 0)
+    end
+    return table.concat(parts, ",")
+end
+
+-- Equivalent to Meta.TeamBonuses, but reuses the already-cached Equip.UnitPv
+-- aura data instead of rebuilding UnitPv for every candidate team. This is the
+-- hot path of the combination search, so keeping it allocation-light matters.
+local function strategyTeamBonuses(ctxs, active)
+    local aura = {}
+    for _, ctx in ipairs(ctxs) do strategyAddBonus(aura, ctx.effect and ctx.effect.aura) end
+    for _, entry in ipairs(active or {}) do
+        if entry.t and type(entry.t.aura) == "table" then strategyAddBonus(aura, entry.t.aura) end
+    end
+    local bonuses = {}
+    for _, ctx in ipairs(ctxs) do
+        local bonus = {}
+        for key, value in pairs(aura) do bonus[key] = value end
+        for _, entry in ipairs(active or {}) do
+            if entry.counts and entry.counts[ctx.id] and entry.t and type(entry.t.pair) == "table" then
+                strategyAddBonus(bonus, entry.t.pair)
+            end
+        end
+        bonuses[ctx.id] = bonus
+    end
+    return bonuses
+end
+
+local function strategyUnitProfile(ctx, st, teamStatuses, teamSize, totalHp, avgHp)
+    local effect = ctx.effect
+    local special = ctx.special
+    local form = st.form or ctx.form or {}
+    local attackHealCoef = ctx.attackHealCoef or 0
+    local role = tostring(st.role or ctx.role or "balanced")
+    local atk = tonumber(st.atk) or 0
+    local hp = tonumber(st.hp) or 0
+    local interval = math.max(tonumber(st.interval) or 1.5, 0.15)
+    local attackRate = 1 / interval
+    local gain = math.max(tonumber(st.gain) or 0, 0)
+    local slow = tonumber(STRATEGY_ULT_SLOW[role]) or 1
+    local specialRate = math.min(gain / 100 * attackRate / slow, 2)
+
+    local ad, attackAll, sd, specialSingle = 0, false, 0, false
+    if type(Defs.MoveDamage) == "function" and form then
+        local okMove, attackDamage, allTargets, specialDamage, singleTarget = pcall(Defs.MoveDamage, form, atk, tonumber(st.sp) or 1)
+        if okMove then
+            ad = tonumber(attackDamage) or 0
+            attackAll = allTargets == true
+            sd = tonumber(specialDamage) or 0
+            specialSingle = singleTarget == true
+        end
+    end
+    if ad <= 0 then ad = atk * interval; sd = 0 end
+
+    local crit = strategyClamp(st.crit or 0, 0, 1)
+    local critMult = math.max(tonumber(st.critMult) or 1.5, 1)
+    local critF = 1 + crit * (critMult - 1)
+    local echo = tonumber(effect.echo) or 0
+    local burstChance = type(effect.burst) == "table" and (tonumber(effect.burst.chance) or 0) or 0
+    local burstAmount = type(effect.burst) == "table" and (tonumber(effect.burst.mult) or 0) or 0
+    local burstExpected = burstChance * burstAmount
+    local missF = 1 - strategyClamp(effect.miss or 0, 0, 0.9)
+    local splash = tonumber(effect.splash) or 0
+    local first = tonumber(effect.first) or 0
+    local execute = tonumber(effect.execute) or 0
+    local vsBoss = tonumber(effect.vsBoss) or 0
+    local lowHp = type(effect.lowHp) == "table" and effect.lowHp or {}
+    local lowHpAtk = tonumber(lowHp.atk) or 0
+    local lowHpLs = tonumber(lowHp.ls) or 0
+    local rampMax = type(effect.ramp) == "table" and (tonumber(effect.ramp.max) or 0) or 0
+    local vsLow = type(effect.vsLow) == "table" and (tonumber(effect.vsLow.bonus) or 0) or 0
+
+    local statusBonus = 0
+    for _, vs in ipairs(strategyTraitList(effect, "vsStatus", "vsStatuses")) do
+        if teamStatuses[tostring(vs.st)] then statusBonus = statusBonus + (tonumber(vs.bonus) or 0) end
+    end
+
+    local statusDefs = (Status and Status.Defs) or {}
+    local nthMult = 0
+    local nthHpFrac = 0
+    local dotDps = 0
+    local control = 0
+    for _, proc in ipairs(effect.procs or {}) do
+        local sample = statusDefs[proc.st] or {}
+        local chance = tonumber(proc.chance) or 1
+        local dur = tonumber(proc.dur) or tonumber(sample.dur) or 3
+        local rate = proc.on == "sp" and specialRate or attackRate
+        local uptime = math.min(1, rate * chance * dur)
+        control = control + (STRATEGY_STATUS_WEIGHT[proc.st] or 0.12) * uptime
+        if proc.st == "burn" or proc.st == "bleed" then
+            local amount = tonumber(proc.v) or tonumber(sample.v) or 0
+            dotDps = dotDps + atk * amount * uptime
+        end
+    end
+    for _, nthTrait in ipairs(strategyTraitList(effect, "nth", "nths")) do
+        local n = math.max(tonumber(nthTrait.n) or 1, 1)
+        if tonumber(nthTrait.mult) then nthMult = nthMult + tonumber(nthTrait.mult) / n end
+        if tonumber(nthTrait.hp) then nthHpFrac = nthHpFrac + tonumber(nthTrait.hp) / n end
+        if nthTrait.st then
+            local sample = statusDefs[nthTrait.st] or {}
+            local dur = tonumber(nthTrait.sd) or tonumber(sample.dur) or 3
+            local uptime = math.min(1, (attackRate / n) * dur)
+            control = control + (STRATEGY_STATUS_WEIGHT[nthTrait.st] or 0.12) * uptime
+            if nthTrait.st == "bleed" or nthTrait.st == "burn" then
+                local amount = tonumber(nthTrait.sv) or tonumber(sample.v) or 0
+                dotDps = dotDps + atk * amount * uptime
+            end
+        end
+    end
+    for _, critTrait in ipairs(strategyTraitList(effect, "critSt", "critSts")) do
+        local sample = statusDefs[critTrait.st] or {}
+        local dur = tonumber(critTrait.dur) or tonumber(sample.dur) or 3
+        control = control + (STRATEGY_STATUS_WEIGHT[critTrait.st] or 0.12) * math.min(1, attackRate * crit * dur)
+    end
+    local burnBackCount = 0
+    for _, burnBack in ipairs(strategyTraitList(effect, "burnBack", "burnBacks")) do
+        burnBackCount = burnBackCount + 1
+        local sample = statusDefs[burnBack.st] or {}
+        local chance = tonumber(burnBack.chance) or 1
+        local dur = tonumber(burnBack.dur) or tonumber(sample.dur) or 3
+        control = control + (STRATEGY_STATUS_WEIGHT[burnBack.st] or 0.12) * chance * math.min(1, dur / 10)
+    end
+    for _, step in ipairs(special.steps or {}) do
+        if step.st or step.freeze then
+            local statusName = tostring(step.st or "freeze")
+            local dur = tonumber(step.freeze) or tonumber(step.sd) or 1
+            control = control + (STRATEGY_STATUS_WEIGHT[statusName] or 0.12) * math.min(1, specialRate * dur)
+        end
+    end
+    for _, statusList in ipairs({ effect.start and effect.start.foes or {}, effect.onSp and effect.onSp.foes or {} }) do
+        for _, entry in ipairs(statusList) do
+            local statusName = strategyStatusEntryName(entry)
+            local dur = strategyStatusEntryValue(entry, 3, 4)
+            control = control + (STRATEGY_STATUS_WEIGHT[statusName] or 0) * math.min(1, dur / 10)
+        end
+    end
+
+    local tankUtility = 0
+    local teamBuff = 0
+    local dodgeCounter = tonumber(effect.dodgeCounter) or 0
+    if effect.taunt then tankUtility = tankUtility + 2 end
+    if type(effect.counter) == "table" then tankUtility = tankUtility + 0.6 end
+    if tonumber(effect.thorns) then tankUtility = tankUtility + 0.5 end
+    if burnBackCount > 0 then tankUtility = tankUtility + 0.35 * burnBackCount end
+    if dodgeCounter > 0 then tankUtility = tankUtility + 0.4 end
+    if type(effect.undying) == "table" then tankUtility = tankUtility + 1.2 end
+    if type(effect.revive) == "table" then tankUtility = tankUtility + 1.2 end
+    if type(effect.guardian) == "table" then tankUtility = tankUtility + 0.8 end
+    if type(effect.save) == "table" then tankUtility = tankUtility + 1.5 end
+    if type(effect.immune) == "table" then tankUtility = tankUtility + 0.5 end
+    if tonumber(effect.hurtEn) then tankUtility = tankUtility + 0.25 end
+    if #strategyTraitList(effect, "deathBlast", "deathBlasts") > 0 then tankUtility = tankUtility + 0.3 end
+
+    local function analyzeStatusArray(list, usage, uptime)
+        if type(list) ~= "table" then return end
+        for _, entry in ipairs(list) do
+            local name = strategyStatusEntryName(entry)
+            if name ~= "" then
+                if usage == "foes" then
+                    control = control + (STRATEGY_STATUS_WEIGHT[name] or 0.12) * uptime
+                elseif usage == "team" then
+                    teamBuff = teamBuff + 0.25
+                    if name == "guard" or name == "undying" or name == "reflect" then tankUtility = tankUtility + 0.25 end
+                elseif usage == "self" then
+                    if name == "taunt" or name == "guard" or name == "undying" or name == "reflect" then tankUtility = tankUtility + 0.25 end
+                end
+            end
+        end
+    end
+    local start = type(effect.start) == "table" and effect.start or {}
+    analyzeStatusArray(start.foes, "foes", 0.3)
+    analyzeStatusArray(start.team, "team", 0.5)
+    analyzeStatusArray(start.self, "self", 0.5)
+    local onSp = type(effect.onSp) == "table" and effect.onSp or {}
+    analyzeStatusArray(onSp.foes, "foes", 0.4)
+    analyzeStatusArray(onSp.team, "team", 0.5)
+    analyzeStatusArray(onSp.self, "self", 0.5)
+    for _, ability in ipairs(effect.abilities or {}) do
+        analyzeStatusArray(ability.foes, "foes", 0.2)
+        analyzeStatusArray(ability.team, "team", 0.3)
+        analyzeStatusArray(ability.self, "self", 0.3)
+    end
+
+    if type(effect.aura) == "table" then teamBuff = teamBuff + 0.5 end
+    if tonumber(effect.teamRegen) then teamBuff = teamBuff + 1 end
+    if tonumber(effect.regen) then teamBuff = teamBuff + 0.3 end
+    if attackHealCoef > 0 then teamBuff = teamBuff + 1.0 end
+    if tonumber(start.teamShield) or type(start.team) == "table" or tonumber(start.teamEn) then teamBuff = teamBuff + 1 end
+    if tonumber(onSp.teamShield) or type(onSp.team) == "table" or tonumber(onSp.teamEn) or onSp.cleanse then teamBuff = teamBuff + 1 end
+    if type(effect.every) == "table" and (effect.every.teamEn or effect.every.healLowest) then teamBuff = teamBuff + 0.6 end
+    if type(effect.revive) == "table" or type(effect.guardian) == "table" then teamBuff = teamBuff + 0.7 end
+    if effect.cleanse then teamBuff = teamBuff + 0.4 end
+
+    local baseAttackDps = ad * attackRate * critF * missF * (1 + nthMult) * (1 + burstExpected) * (1 + echo)
+    local baseSpecialDps = sd * specialRate * critF * (1 + burstExpected) * (1 + echo)
+    local conditionGeneral = 1 + statusBonus + lowHpAtk * 0.2 + rampMax * 0.2
+    local nthHpDpsGeneral = nthHpFrac * 1.5 * atk * attackRate
+    local nthHpDpsBoss = nthHpFrac * 5 * atk * attackRate * math.min(2, critF)
+    local rawDps = (baseAttackDps + baseSpecialDps) * conditionGeneral + dotDps + nthHpDpsGeneral
+
+    local startEn = tonumber(start.en) or 0
+    local burstAttacks = math.max(1, math.floor(6 * attackRate + 1e-9))
+    local burstSpecials = math.floor((burstAttacks * gain + startEn) / (100 * slow))
+    local burstMultF = 1 + statusBonus + vsBoss * 0.25 + vsLow * 0.25 + lowHpAtk * 0.1 + rampMax * 0.1
+    local burstDmg = burstAttacks * ad * critF * missF * (1 + nthMult) * (1 + burstExpected) * (1 + echo)
+        + ad * first * critF * missF
+        + burstSpecials * sd * critF * (1 + burstExpected) * (1 + echo)
+    local burstDps = (burstDmg / 6) * burstMultF + dotDps + nthHpDpsGeneral * 0.5
+
+    local bossAttacks = math.max(1, math.floor(45 * attackRate + 1e-9))
+    local bossSpecials = math.floor((bossAttacks * gain + startEn) / (100 * slow))
+    local bossMult = 1 + statusBonus + vsBoss + vsLow * 0.5
+    local bossBase = bossAttacks * ad * critF * missF * (1 + nthMult) * (1 + burstExpected) * (1 + echo)
+        + bossSpecials * sd * critF * (1 + burstExpected) * (1 + echo)
+    local bossDps = (bossBase / 45) * bossMult * (1 + lowHpAtk * 0.35) * (1 + rampMax * 0.65)
+        + dotDps + nthHpDpsBoss
+
+    local clearMult = 1 + statusBonus + vsBoss * 0.2 + vsLow * 0.4 + lowHpAtk * 0.15 + rampMax * 0.15 + (execute > 0 and 0.15 or 0)
+    local attackWave = baseAttackDps * (attackAll and 1.7 or 1) * (1 + splash)
+    local specialWave = baseSpecialDps * (specialSingle and 1 or 1.7)
+    local waveDps = (attackWave + specialWave) * clearMult + dotDps + nthHpDpsGeneral * 0.5
+        + ad * first * critF * attackRate * 0.25
+
+    local dr = strategyClamp(st.dr or 0, 0, 0.95)
+    local dodge = strategyClamp(st.dodge or 0, 0, 0.95)
+    local defense = math.max(0.25, (1 - dr) * (1 - dodge * 0.8))
+    local ehp = hp / defense
+
+    local healStat = math.max(tonumber(st.heal) or 0, 0)
+    local healMult = 1 + healStat
+    local targets = math.max(0, teamSize - (effect.noSelf and 1 or 0))
+    local specialHealCoef = 0
+    for _, step in ipairs(special.steps or {}) do if tonumber(step.heal) then specialHealCoef = specialHealCoef + tonumber(step.heal) end end
+    local attackHealHps = attackHealCoef * STRATEGY_HEAL_PER_ATK * atk * healMult * targets * attackRate
+    local specialHealHps = specialHealCoef * STRATEGY_HEAL_PER_ATK * atk * healMult * targets * specialRate
+    local teamRegenHps = (tonumber(effect.teamRegen) or 0) * STRATEGY_HEAL_PER_ATK * atk * healMult * teamSize
+    local lowestHps = (tonumber(effect.lowest) or 0) * STRATEGY_HEAL_PER_ATK * atk * healMult * attackRate
+    local every = type(effect.every) == "table" and effect.every or {}
+    local everyHealHps = 0
+    if tonumber(every.healLowest) then
+        everyHealHps = tonumber(every.healLowest) * STRATEGY_HEAL_PER_ATK * atk * healMult / math.max(tonumber(every.t) or 3, 0.5)
+    end
+
+    local selfRegen = (tonumber(effect.regen) or 0) * hp
+    for _, entry in ipairs(onSp.self or {}) do
+        if strategyStatusEntryName(entry) == "regen" then
+            local pct = strategyStatusEntryValue(entry, 2, 0)
+            local dur = strategyStatusEntryValue(entry, 3, 3)
+            selfRegen = selfRegen + hp * pct * math.min(1, specialRate * dur)
+        end
+    end
+    if tonumber(lowHp.regen) then selfRegen = selfRegen + hp * tonumber(lowHp.regen) * 0.35 end
+    local onSpTeamRegen = {}
+    for _, entry in ipairs(onSp.team or {}) do
+        if strategyStatusEntryName(entry) == "regen" then
+            onSpTeamRegen[#onSpTeamRegen + 1] = { pct = strategyStatusEntryValue(entry, 2, 0), dur = strategyStatusEntryValue(entry, 3, 3) }
+        end
+    end
+
+    local ls = strategyClamp((tonumber(st.ls) or 0) + lowHpLs * 0.35, 0, 1)
+    local lifestealHps = (baseAttackDps + baseSpecialDps) * conditionGeneral * ls
+    local guardianHeal = type(effect.guardian) == "table" and (tonumber(effect.guardian.heal) or 0) or 0
+    local reviveHp = type(effect.revive) == "table" and (tonumber(effect.revive.hp) or 0) or 0
+    local undyingHeal = type(effect.undying) == "table" and (tonumber(effect.undying.heal) or 0) or 0
+    local hasSave = type(effect.save) == "table"
+    local emergencyHps = guardianHeal * totalHp / STRATEGY_HORIZON
+        + reviveHp * avgHp / STRATEGY_HORIZON
+        + undyingHeal * hp / STRATEGY_HORIZON
+        + (hasSave and 0.5 * totalHp / STRATEGY_HORIZON or 0)
+    local onSpTeamRegenHps = 0
+    for _, regen in ipairs(onSpTeamRegen) do
+        onSpTeamRegenHps = onSpTeamRegenHps + regen.pct * totalHp * math.min(1, specialRate * regen.dur)
+    end
+    local sustainHps = selfRegen + attackHealHps + specialHealHps + teamRegenHps + lowestHps + everyHealHps + lifestealHps + emergencyHps + onSpTeamRegenHps
+
+    local startSelfShield = tonumber(start.shield) or 0
+    local startTeamShield = tonumber(start.teamShield) or 0
+    local onSpSelfShield = tonumber(onSp.selfShield) or 0
+    local onSpTeamShield = tonumber(onSp.teamShield) or 0
+    local startShieldTotal = startSelfShield * hp + startTeamShield * totalHp
+    local shieldHps = onSpSelfShield * hp * specialRate + onSpTeamShield * totalHp * specialRate
+        + startSelfShield * hp / STRATEGY_HORIZON + startTeamShield * totalHp / STRATEGY_HORIZON
+
+    return {
+        id = ctx.id, st = st, effect = effect, special = special, role = role,
+        ehp = ehp, hp = hp, atk = atk, interval = interval, attackRate = attackRate, specialRate = specialRate,
+        slow = slow, rawDps = rawDps, burstDps = burstDps, bossDps = bossDps, waveDps = waveDps,
+        sustainHps = sustainHps, shieldHps = shieldHps, startShieldTotal = startShieldTotal,
+        control = control, tankUtility = tankUtility, teamBuff = teamBuff,
+        teamBonusWeight = strategyWeightedStatBonus(st.team), speedBonusWeight = strategySpeedBonus(st.team),
+        onSpTeamRegenHps = onSpTeamRegenHps,
+        taunt = effect.taunt == true, noSelf = effect.noSelf == true,
+        attackHealCoef = attackHealCoef, specialHealCoef = specialHealCoef,
+        attackHealHps = attackHealHps, specialHealHps = specialHealHps, teamRegenHps = teamRegenHps,
+        lowestHps = lowestHps, everyHealHps = everyHealHps, selfRegen = selfRegen,
+        lifestealHps = lifestealHps, emergencyHps = emergencyHps, onSpTeamRegenHps = onSpTeamRegenHps,
+        startSelfShield = startSelfShield, startTeamShield = startTeamShield,
+        onSpSelfShield = onSpSelfShield, onSpTeamShield = onSpTeamShield,
+        guardianHeal = guardianHeal, reviveHp = reviveHp, undyingHeal = undyingHeal, hasSave = hasSave,
+        echo = echo, vsBoss = vsBoss, nthMult = nthMult, nthHpFrac = nthHpFrac,
+        attackAll = attackAll, specialSingle = specialSingle,
+        dr = dr, dodge = dodge, ls = ls, crit = crit, critMult = critMult, healStat = healStat,
+    }
+end
+
+local function strategyTeamMetrics(state, team, context)
+    local allCtxs = {}
+    local unitContextMap = context and context.unit or nil
+    for _, id in ipairs(team or {}) do
+        local ctx = unitContextMap and unitContextMap[id]
+        if not ctx then ctx = strategyUnitContext(state, id) end
+        if ctx then allCtxs[#allCtxs + 1] = ctx end
+    end
+    local active = strategyActiveTeamUps(allCtxs)
+    local bonuses = strategyTeamBonuses(allCtxs, active)
+    local statsCache = context and context.statsCache
+    local ctxs, sts = {}, {}
+    local teamStatuses = {}
+    for _, ctx in ipairs(allCtxs) do
+        local bonus = bonuses[ctx.id] or {}
+        local st = nil
+        if statsCache then
+            local perUnit = statsCache[ctx.id]
+            if not perUnit then perUnit = {}; statsCache[ctx.id] = perUnit end
+            local signature = strategyBonusSignature(bonus)
+            st = perUnit[signature]
+            if not st then
+                local okStats, computed = pcall(Meta.FighterStats, state, ctx.id, nil, nil, bonus)
+                if okStats and type(computed) == "table" then st = computed; perUnit[signature] = st end
+            end
+        else
+            local okStats, computed = pcall(Meta.FighterStats, state, ctx.id, nil, nil, bonus)
+            if okStats and type(computed) == "table" then st = computed end
+        end
+        if st then
+            ctxs[#ctxs + 1] = ctx
+            sts[#sts + 1] = st
+            for name in pairs(ctx.statuses) do teamStatuses[name] = true end
+        end
+    end
+    for _, entry in ipairs(active) do
+        local pv = entry.t and entry.t.pv
+        if type(pv) == "table" then
+            strategyAddListStatuses(teamStatuses, pv.start and pv.start.foes)
+            strategyAddListStatuses(teamStatuses, pv.start and pv.start.team)
+            strategyAddListStatuses(teamStatuses, pv.start and pv.start.self)
+        end
+    end
+    local totalHp = 0
+    for _, st in ipairs(sts) do totalHp = totalHp + (tonumber(st.hp) or 0) end
+    local avgHp = #sts > 0 and totalHp / #sts or 1
+    local profiles = {}
+    for i, ctx in ipairs(ctxs) do
+        profiles[#profiles + 1] = strategyUnitProfile(ctx, sts[i], teamStatuses, #sts, totalHp, avgHp)
+    end
+    local metrics = {
+        ehp = 0, hp = totalHp, rawDps = 0, burstDps = 0, bossDps = 0, waveDps = 0,
+        sustain = 0, shields = 0, startShield = 0, control = 0, tankUtility = 0,
+        teamBuff = 0, teamBonus = 0, speedBonus = 0, teamUpCount = #active, teamUpValue = 0,
+        attackRate = 0, specialRate = 0, roles = {}, activeTeamUps = active,
+    }
+    for _, entry in ipairs(active) do
+        local n = 0
+        for _ in pairs(entry.counts or {}) do n = n + 1 end
+        metrics.teamUpValue = metrics.teamUpValue + strategyPairWeight(entry.t and entry.t.pair) * n
+    end
+    for _, prof in ipairs(profiles) do
+        metrics.ehp = metrics.ehp + prof.ehp
+        metrics.rawDps = metrics.rawDps + prof.rawDps
+        metrics.burstDps = metrics.burstDps + prof.burstDps
+        metrics.bossDps = metrics.bossDps + prof.bossDps
+        metrics.waveDps = metrics.waveDps + prof.waveDps
+        metrics.sustain = metrics.sustain + prof.sustainHps
+        metrics.shields = metrics.shields + prof.shieldHps
+        metrics.startShield = metrics.startShield + prof.startShieldTotal
+        metrics.control = metrics.control + prof.control
+        metrics.tankUtility = metrics.tankUtility + prof.tankUtility
+        metrics.teamBuff = metrics.teamBuff + prof.teamBuff
+        metrics.teamBonus = metrics.teamBonus + prof.teamBonusWeight
+        metrics.speedBonus = metrics.speedBonus + prof.speedBonusWeight
+        metrics.attackRate = metrics.attackRate + prof.attackRate
+        metrics.specialRate = metrics.specialRate + prof.specialRate
+        metrics.roles[prof.role] = (metrics.roles[prof.role] or 0) + 1
+    end
+    for _, entry in ipairs(active) do
+        local pv = entry.t and entry.t.pv
+        if type(pv) == "table" then
+            for _, entryStatus in ipairs(pv.start and pv.start.foes or {}) do
+                local name = strategyStatusEntryName(entryStatus)
+                if name ~= "" then metrics.control = metrics.control + (STRATEGY_STATUS_WEIGHT[name] or 0.12) * 0.5 end
+            end
+            for _, entryStatus in ipairs(pv.start and pv.start.team or {}) do
+                if strategyStatusEntryName(entryStatus) ~= "" then metrics.teamBuff = metrics.teamBuff + 0.3 end
+            end
+        end
+    end
+    metrics.profiles = profiles
+    metrics.contexts = ctxs
+    return metrics
+end
+
+local function strategyModeRaw(metrics, modeId)
+    local mode = strategyMode(modeId)
+    local weights = mode.weights
+    local anchors = STRATEGY_ANCHORS
+    local values = {
+        ehp = (metrics.ehp or 0) / anchors.ehp, dps = (metrics.rawDps or 0) / anchors.dps,
+        burst = (metrics.burstDps or 0) / anchors.burst, boss = (metrics.bossDps or 0) / anchors.boss,
+        wave = (metrics.waveDps or 0) / anchors.wave, sustain = (metrics.sustain or 0) / anchors.sustain,
+        shields = (metrics.shields or 0) / anchors.shields, control = (metrics.control or 0) / anchors.control,
+        tank = (metrics.tankUtility or 0) / anchors.tank, buff = (metrics.teamBuff or 0) / anchors.buff,
+        bonus = (metrics.teamBonus or 0) / anchors.bonus, startShield = (metrics.startShield or 0) / anchors.startShield,
+        speedBonus = (metrics.speedBonus or 0) / anchors.speedBonus,
+        tempo = ((metrics.attackRate or 0) + (metrics.specialRate or 0)) / anchors.tempo,
+        teamUps = (metrics.teamUpCount or 0) / anchors.teamUps,
+    }
+    if type(mode.caps) == "table" then
+        for key, cap in pairs(mode.caps) do
+            if values[key] then values[key] = math.min(values[key], cap) end
+        end
+    end
+    local score = 0
+    for key, weight in pairs(weights) do score = score + weight * (values[key] or 0) end
+    return score, values
+end
+
+local function strategyRating(raw, baselineRaw)
+    if (tonumber(baselineRaw) or 0) > 1e-9 then
+        local rating = 100 * (tonumber(raw) or 0) / baselineRaw
+        if math.abs(rating - 100) < 0.05 then return 100 end
+        return rating
+    end
+    return nil
+end
+
+local function strategyModeEmphasis(modeId)
+    local mode = strategyMode(modeId)
+    local rows = {}
+    for key, weight in pairs(mode.weights) do rows[#rows + 1] = { key = key, weight = weight } end
+    table.sort(rows, function(a, b)
+        if a.weight ~= b.weight then return a.weight > b.weight end
+        return tostring(a.key) < tostring(b.key)
+    end)
+    local parts = {}
+    for _, row in ipairs(rows) do
+        local label = STRATEGY_WEIGHT_LABELS[row.key] or row.key
+        parts[#parts + 1] = label .. " " .. tostring(math.floor(row.weight * 100 + 0.5)) .. "%"
+    end
+    return "Scoring emphasis: " .. table.concat(parts, ", ") .. "."
+end
+
+local function strategyStatText(stats)
+    if type(stats) ~= "table" then return "" end
+    local parts = {}
+    for _, key in ipairs(STRATEGY_STAT_ORDER) do
+        local value = tonumber(stats[key])
+        if value and math.abs(value) > 0.00001 then
+            parts[#parts + 1] = string.format("%+d%% %s", math.floor(value * 100 + 0.5), STRATEGY_STAT_LABELS[key] or key)
+        end
+    end
+    return table.concat(parts, ", ")
+end
+
+local function strategyStatusListText(list)
+    if type(list) ~= "table" then return "" end
+    local parts = {}
+    for _, entry in ipairs(list) do
+        local name = strategyStatusEntryName(entry)
+        if name ~= "" then
+            local value = strategyStatusEntryValue(entry, 2, nil)
+            local duration = strategyStatusEntryValue(entry, 3, nil)
+            local text = STRATEGY_STATUS_LABELS[name] or name
+            if name == "weaken" or name == "armorbreak" or name == "guard" or name == "might" or name == "haste" or name == "reflect" or name == "undying" or name == "taunt" then
+                if value then text = text .. " " .. tostring(math.floor(value * 100 + 0.5)) .. "%" end
+            end
+            if duration then text = text .. " " .. tostring(duration) .. "s" end
+            parts[#parts + 1] = text
+        end
+    end
+    return table.concat(parts, ", ")
+end
+
+local function strategySynergyBlock(metrics)
+    local lines = {}
+    local hasSynergy = false
+    for _, entry in ipairs(metrics.activeTeamUps or {}) do
+        local names = {}
+        for key in pairs(entry.counts or {}) do names[#names + 1] = unitName(key) end
+        table.sort(names)
+        if #names > 0 then
+            hasSynergy = true
+            local pairText = strategyStatText(entry.t and entry.t.pair)
+            local line = string.format("• %s ×%d (%s): %s to those members.", tostring(entry.def and entry.def.name or "Team-up"), #names, table.concat(names, ", "), pairText)
+            local pv = entry.t and entry.t.pv
+            if type(pv) == "table" then
+                for _, list in ipairs({ pv.start and pv.start.foes or {}, pv.start and pv.start.team or {} }) do
+                    local statusText = strategyStatusListText(list)
+                    if statusText ~= "" then line = line .. " Wave start: " .. statusText .. "." end
+                end
+            end
+            lines[#lines + 1] = line
+        end
+    end
+    local seenAura = {}
+    for _, prof in ipairs(metrics.profiles or {}) do
+        local aura = type(prof.effect.aura) == "table" and strategyStatText(prof.effect.aura) or ""
+        if aura ~= "" and not seenAura[prof.id] then
+            seenAura[prof.id] = true
+            hasSynergy = true
+            lines[#lines + 1] = string.format("• Aura — %s: %s to the whole team.", unitName(prof.id), aura)
+        end
+    end
+    if not hasSynergy then
+        lines[#lines + 1] = "• No active team-up pair/trio or team aura. Synergy comes from party-wide heals/shields/buffs and role mix."
+    end
+    return table.concat(lines, "\n")
+end
+
+local function strategyMetricSummary(metrics)
+    return string.format("Team metrics (estimates): EHP %s · sustained DPS %s · boss DPS %s · wave DPS %s\nSustain %s HP/s · shields %s HP/s · control %.2f · tempo %.2f · active team-ups %d",
+        fmt(metrics.ehp or 0), fmt(metrics.rawDps or 0), fmt(metrics.bossDps or 0), fmt(metrics.waveDps or 0),
+        fmt(metrics.sustain or 0), fmt(metrics.shields or 0), tonumber(metrics.control) or 0,
+        (tonumber(metrics.attackRate) or 0) + (tonumber(metrics.specialRate) or 0), tonumber(metrics.teamUpCount) or 0)
+end
+
+local function strategyUnitTags(prof)
+    local tags = {}
+    local function add(text) if text and text ~= "" then tags[#tags + 1] = text end end
+    local effect = prof.effect or {}
+    if effect.taunt then add("Taunt") end
+    if (prof.onSpTeamShield or 0) > 0 then add(string.format("Team shield %d%%/special", math.floor(prof.onSpTeamShield * 100 + 0.5))) end
+    if (prof.startTeamShield or 0) > 0 then add(string.format("Start team shield %d%%", math.floor(prof.startTeamShield * 100 + 0.5))) end
+    if (prof.startSelfShield or 0) > 0 then add(string.format("Start shield %d%%", math.floor(prof.startSelfShield * 100 + 0.5))) end
+    if (prof.onSpSelfShield or 0) > 0 then add(string.format("Self shield %d%%/special", math.floor(prof.onSpSelfShield * 100 + 0.5))) end
+    if (prof.reviveHp or 0) > 0 then add(string.format("Revive %d%%", math.floor(prof.reviveHp * 100 + 0.5))) end
+    if (prof.guardianHeal or 0) > 0 then add(string.format("Guardian heal %d%%", math.floor(prof.guardianHeal * 100 + 0.5))) end
+    if (prof.undyingHeal or 0) > 0 then add("Undying") end
+    if prof.hasSave then add("Death save") end
+    if effect.cleanse then add("Cleanse") end
+    if (prof.echo or 0) > 0 then add(string.format("Echo %d%%", math.floor(prof.echo * 100 + 0.5))) end
+    if (prof.vsBoss or 0) > 0 then add(string.format("Boss/elite +%d%%", math.floor(prof.vsBoss * 100 + 0.5))) end
+    if (prof.nthHpFrac or 0) > 0 then add("Max-HP hit") end
+    if prof.attackAll then add("AoE attacks") end
+    if prof.special and prof.specialSingle == false and #(prof.special.steps or {}) > 0 then add("AoE special") end
+    if (prof.ls or 0) > 0.005 then add(string.format("Lifesteal %d%%", math.floor(prof.ls * 100 + 0.5))) end
+    if (prof.selfRegen or 0) > math.max(5, prof.hp * 0.002) then add(string.format("Regen %d%%/s", math.floor((prof.selfRegen / math.max(prof.hp, 1)) * 100 + 0.5))) end
+    if (prof.attackHealCoef or 0) > 0 then add(string.format("ATK heal %d%%/attack", math.floor(prof.attackHealCoef * STRATEGY_HEAL_PER_ATK * 100 + 0.5))) end
+    if (prof.specialHealCoef or 0) > 0 then add(string.format("Team heal %d%% ATK/special", math.floor(prof.specialHealCoef * STRATEGY_HEAL_PER_ATK * 100 + 0.5))) end
+    if (prof.dr or 0) >= 0.45 then add(string.format("DR %d%%", math.floor(prof.dr * 100 + 0.5))) end
+    if (prof.dodge or 0) >= 0.12 then add(string.format("Dodge %d%%", math.floor(prof.dodge * 100 + 0.5))) end
+    if (prof.crit or 0) >= 0.35 then add(string.format("Crit %d%%/x%.2f", math.floor(prof.crit * 100 + 0.5), prof.critMult or 1.5)) end
+    if (effect.splash or 0) >= 0.2 then add(string.format("Splash %d%%", math.floor(effect.splash * 100 + 0.5))) end
+    if type(effect.counter) == "table" then add("Counter") end
+    if tonumber(effect.thorns) then add("Thorns") end
+    for _, proc in ipairs(effect.procs or {}) do
+        if proc.st == "bleed" or proc.st == "burn" or proc.st == "poison" then
+            local name = STRATEGY_STATUS_LABELS[proc.st] or proc.st
+            if not table.find(tags, name) then add(name) end
+        end
+    end
+    if #tags > 5 then tags = { table.unpack(tags, 1, 5) } end
+    return table.concat(tags, " · ")
+end
+
+local function strategyExplainTeam(s, team, metrics, baselineMetrics, modeId, opts)
+    opts = opts or {}
+    modeId = modeId or strategyModeId()
+    local mode = strategyMode(modeId)
+    local arranged = team
+    local baselineRaw = baselineMetrics and strategyModeRaw(baselineMetrics, modeId) or 0
+    local raw = strategyModeRaw(metrics, modeId)
+    local rating = strategyRating(raw, baselineRaw)
+    local lines = {}
+    local heading = opts.heading or ("BEST TEAM NOW — " .. mode.label .. " strategy")
+    if rating then
+        local delta = rating - 100
+        local deltaText = string.format(" (%+.1f%%)", delta)
+        lines[#lines + 1] = string.format("%s — strategy rating %.1f vs %s (100)%s.", heading, rating, opts.baselineLabel or "your current lineup", deltaText)
+    else
+        lines[#lines + 1] = string.format("%s — %s strategy (no current lineup to compare).", heading, mode.label)
+    end
+    lines[#lines + 1] = mode.desc
+    lines[#lines + 1] = strategyModeEmphasis(modeId)
+    if opts.note then lines[#lines + 1] = opts.note end
+    lines[#lines + 1] = strategyMetricSummary(metrics)
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "TEAM-UPS & AURAS"
+    lines[#lines + 1] = strategySynergyBlock(metrics)
+    lines[#lines + 1] = ""
+    local front = math.min(tonumber(Defs.FrontSlots) or 2, #arranged)
+    lines[#lines + 1] = "FORMATION & WHY EACH HERO IS HERE"
+    local profileById = {}
+    for _, prof in ipairs(metrics.profiles or {}) do profileById[prof.id] = prof end
+    for i, id in ipairs(arranged) do
+        local prof = profileById[id]
+        if prof then
+            local row = i <= front and "FRONT" or "BACK"
+            local damage = fmt(prof.rawDps or 0)
+            local recovery = fmt((prof.sustainHps or 0) + (prof.shieldHps or 0))
+            local tags = strategyUnitTags(prof)
+            lines[#lines + 1] = string.format("%d. %s — %s — %s %s Lv.%s%s — EHP %s · DPS %s · HP/s %s%s",
+                i, row, unitName(id), unitRarity(id), roleLabel(prof.role), tostring(prof.st and prof.st.level or "?"), (prof.st and prof.st.awake) and " ★" or "",
+                fmt(prof.ehp or 0), damage, recovery, tags ~= "" and (" — " .. tags) or "")
+        else
+            lines[#lines + 1] = string.format("%d. %s — %s", i, i <= front and "FRONT" or "BACK", unitName(id))
+        end
+    end
+    local roleCount, elemCount = {}, {}
+    for _, prof in ipairs(metrics.profiles or {}) do
+        local role = roleLabel(prof.role)
+        roleCount[role] = (roleCount[role] or 0) + 1
+        local element = unitElement(prof.id)
+        elemCount[element] = (elemCount[element] or 0) + 1
+    end
+    local roleParts, elemParts = {}, {}
+    for role, count in pairs(roleCount) do roleParts[#roleParts + 1] = role .. " x" .. count end
+    for element, count in pairs(elemCount) do elemParts[#elemParts + 1] = element .. " x" .. count end
+    table.sort(roleParts); table.sort(elemParts)
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "HOW THE FORMATION WORKS"
+    lines[#lines + 1] = string.format("• Front row = the %d highest effective-HP scores (with HP × role weight; taunt units get first priority). Tanks/bruisers absorb the first hits.", front)
+    lines[#lines + 1] = "• Back row = remaining units; fragile DPS and healers stay protected while cooldowns build."
+    lines[#lines + 1] = "• Role mix: " .. (#roleParts > 0 and table.concat(roleParts, ", ") or "unknown") .. "."
+    lines[#lines + 1] = "• Elements: " .. (#elemParts > 0 and table.concat(elemParts, ", ") or "unknown") .. ". Match elements to the stage/boss when known."
+    lines[#lines + 1] = "• Team Power is not used here. This lineup is chosen by the selected strategy's own score; Team Power stays informational for the dashboard/gear optimizer."
+    if not opts.projected then
+        if strategySameOrder(s.team or {}, arranged) then
+            lines[#lines + 1] = "• Your current team already matches this " .. mode.label .. " recommendation and order."
+        elseif rating and rating <= 100.05 then
+            lines[#lines + 1] = "• Your current lineup is effectively tied for " .. mode.label .. "; the listed order simply protects the frontline better."
+        end
+    end
+    lines[#lines + 1] = "• Estimates model 100-energy specials, class ultimate slowdown, ATK-based heals, shields, DoTs and visible passive/gear effects. It is a planning guide, not a combat simulation."
+    return table.concat(lines, "\n"), arranged
+end
+
+-- Cheap signature of everything that can change team scoring. Auto-equip uses
+-- it to avoid repeating the full combination search while nothing relevant has
+-- changed (the previous auto-loadout loop re-ran the search every 30s).
+local function strategyStateSignature(state, modeId, planFlag, teamOverride)
+    local h1, h2 = 5381, 2166136261 % 2147483647
+    local function feed(value)
+        local text = tostring(value)
+        for i = 1, #text do
+            local byte = string.byte(text, i)
+            h1 = (h1 * 131 + byte) % 2147483647
+            h2 = (h2 * 137 + byte) % 2147483629
+        end
+    end
+    local function sortedKeys(tbl)
+        local keys = {}
+        for key in pairs(tbl or {}) do keys[#keys + 1] = key end
+        table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+        return keys
+    end
+    feed(modeId or "")
+    feed(planFlag == true and "plan" or "now")
+    for _, id in ipairs(teamOverride or state.team or {}) do feed(id) end
+    for _, id in ipairs(sortedKeys(state.owned)) do
+        feed(id); feed(state.owned[id] or 0); feed(state.lv and state.lv[id] or 0)
+        feed(state.evo and state.evo[id] == true); feed(state.baseForm and state.baseForm[id] == true)
+        local eq = state.equip and state.equip[id]
+        if type(eq) == "table" then for i = 1, math.max(2, gearSlotCount(state)) do feed(eq[i] or "") end end
+        feed(state.crests and state.crests[id] or "")
+    end
+    for _, gid in ipairs(sortedKeys(state.gear)) do
+        local gear = state.gear[gid]
+        feed(gid); feed(gear.t or ""); feed(gear.l or 0); feed(gear.r or 0)
+        for _, key in ipairs(sortedKeys(gear.s)) do feed(key); feed(gear.s[key]) end
+    end
+    feed(state.petId or "")
+    for _, pid in ipairs(sortedKeys(state.petBag)) do
+        local pet = state.petBag[pid]
+        feed(pid); feed(pet.k or ""); feed(pet.st or 0)
+        for _, key in ipairs(sortedKeys(pet.s)) do feed(key); feed(pet.s[key]) end
+    end
+    for _, id in ipairs(sortedKeys(state.bond)) do feed(id); feed(state.bond[id]) end
+    feed(state.guild or "")
+    local okSkill, skillText = pcall(HttpService.JSONEncode, HttpService, state.skill or {})
+    feed(okSkill and skillText or "")
+    local run, took = state.tav and state.tav.run, state.tav and state.tav.took
+    for _, key in ipairs(sortedKeys(run)) do feed(key); feed(run[key]) end
+    for _, key in ipairs(sortedKeys(took)) do feed(key); feed(took[key] == true) end
+    return tostring(h1) .. ":" .. tostring(h2)
+end
+
+local function arrangeTeam(s, team)
+    local sim = strategyShallowCopy(s)
+    sim.team = copyList(team)
+    local okB, bonuses = pcall(Meta.TeamBonusOf, sim)
+    if not okB or type(bonuses) ~= "table" then bonuses = {} end
+    local records = {}
+    for _, id in ipairs(team) do
+        local ok, st = pcall(Meta.FighterStats, sim, id, nil, nil, bonuses[id])
+        if not ok or type(st) ~= "table" then st = { hp = 0, atk = 0, role = "balanced" } end
+        local role = tostring(st.role or "balanced")
+        local durability = ({ tank = 1.30, balanced = 1.15, dps = 0.95, support = 0.85, healer = 0.75 })[role] or 1
+        local dr = strategyClamp(st.dr or 0, 0, 0.95)
+        local dodge = strategyClamp(st.dodge or 0, 0, 0.95)
+        local ehp = (tonumber(st.hp) or 0) / math.max(0.25, (1 - dr) * (1 - dodge * 0.8))
+        local ctx = strategyUnitContext(sim, id)
+        local taunt = ctx and ctx.effect and ctx.effect.taunt == true
+        records[#records + 1] = {
+            id = id, st = st, hp = tonumber(st.hp) or 0, role = role, ehp = ehp, taunt = taunt,
+            frontScore = (taunt and 1e9 or 0) + ehp * durability,
+        }
+    end
+    table.sort(records, function(a, b)
+        if a.frontScore ~= b.frontScore then return a.frontScore > b.frontScore end
+        return tostring(a.id) < tostring(b.id)
+    end)
+    local out = {}
+    for i, r in ipairs(records) do out[i] = r.id end
+    return out, records
+end
+
+local function computeBestTeam(s, modeId, context, exhaustive)
+    modeId = modeId or strategyModeId()
+    context = context or strategyBuildContext(s)
+    local ids = availableOwnedKeys(s)
+    if #ids == 0 then ids = ownedKeys(s) end
+    if #ids == 0 then
+        local empty = strategyTeamMetrics(s, {}, context)
+        return {}, 0, empty, context, { currentTeam = {}, currentMetrics = empty, currentRaw = 0, pool = {}, evaluations = 0, soloRows = {}, groupRows = {}, top = {}, modeId = modeId }
+    end
+    local availableSet = {}
+    for _, id in ipairs(ids) do availableSet[id] = true end
+
+    local soloRows = {}
+    for _, id in ipairs(ids) do
+        local metrics = strategyTeamMetrics(s, { id }, context)
+        local value = strategyModeRaw(metrics, modeId)
+        soloRows[#soloRows + 1] = {
+            id = id, value = value, metrics = metrics,
+            role = (context.unit[id] and context.unit[id].role) or tostring(Defs.Role(id) or "balanced"),
+        }
+    end
+    table.sort(soloRows, function(a, b)
+        if a.value ~= b.value then return a.value > b.value end
+        return tostring(a.id) < tostring(b.id)
+    end)
+
+    local groupRows = {}
+    local teamUps = Passives and Passives.TeamUps
+    if type(teamUps) == "table" then
+        local soloValue = {}
+        for _, row in ipairs(soloRows) do soloValue[row.id] = row.value end
+        local bias = modeId == "synergy" and 0.5 or 0.18
+        for _, group in ipairs(teamUps) do
+            local keys = group.keys or {}
+            local allAvailable = #keys > 0
+            local base = 0
+            for _, key in ipairs(keys) do
+                if not availableSet[key] then allAvailable = false; break end
+                base = base + (soloValue[key] or 0)
+            end
+            if allAvailable then
+                local pairValue = strategyPairWeight(group.pair) * #keys
+                groupRows[#groupRows + 1] = {
+                    group = group, keys = keys, base = base, pv = pairValue,
+                    rank = base + pairValue * bias,
+                }
+            end
+        end
+    end
+    table.sort(groupRows, function(a, b)
+        if a.rank ~= b.rank then return a.rank > b.rank end
+        return tostring(a.group.id or a.group.name) < tostring(b.group.id or b.group.name)
+    end)
+
+    local pool, seen = {}, {}
+    local poolCap = modeId == "synergy" and 18 or 16
+    local function add(id)
+        if not id or seen[id] or not availableSet[id] or #pool >= poolCap then return end
+        seen[id] = true
+        pool[#pool + 1] = id
+    end
+    local groupLimit = modeId == "synergy" and 5 or 3
+    local baseCount = exhaustive and 8 or 6
+    if modeId == "synergy" then
+        for i = 1, math.min(groupLimit, #groupRows) do
+            for _, key in ipairs(groupRows[i].keys) do add(key) end
+        end
+        for i = 1, math.min(baseCount, #soloRows) do add(soloRows[i].id) end
+        for _, id in ipairs(s.team or {}) do add(id) end
+        for i = baseCount + 1, #soloRows do add(soloRows[i].id) end
+    else
+        for _, id in ipairs(s.team or {}) do add(id) end
+        for i = 1, math.min(baseCount, #soloRows) do add(soloRows[i].id) end
+        local roleTaken = {}
+        for _, row in ipairs(soloRows) do
+            if not roleTaken[row.role] then roleTaken[row.role] = true; add(row.id) end
+        end
+        for i = 1, math.min(groupLimit, #groupRows) do
+            for _, key in ipairs(groupRows[i].keys) do add(key) end
+        end
+        for i = baseCount + 1, #soloRows do add(soloRows[i].id) end
+        for i = groupLimit + 1, #groupRows do
+            for _, key in ipairs(groupRows[i].keys) do add(key) end
+        end
+    end
+
+    local current = (s.team and #s.team > 0) and copyList(s.team) or {}
+    local currentMetrics = strategyTeamMetrics(s, current, context)
+    local currentRaw = strategyModeRaw(currentMetrics, modeId)
+    local best, bestRaw, bestMetrics = current, currentRaw, currentMetrics
+    local maxSize = math.min(tonumber(Defs.TeamSize) or 4, #pool)
+    if maxSize <= 0 then maxSize = math.min(4, #pool) end
+    local evalCap = exhaustive and (modeId == "synergy" and 4500 or 3000) or (modeId == "synergy" and 3500 or 2000)
+    local evaluations = 0
+    local top = { { team = copyList(current), raw = currentRaw, metrics = currentMetrics } }
+    local function evaluate(team)
+        evaluations = evaluations + 1
+        local metrics = strategyTeamMetrics(s, team, context)
+        local raw = strategyModeRaw(metrics, modeId)
+        if raw > bestRaw + 1e-9 then
+            best, bestRaw, bestMetrics = copyList(team), raw, metrics
+        end
+        if #top < 5 then
+            top[#top + 1] = { team = copyList(team), raw = raw, metrics = metrics }
+            table.sort(top, function(a, b) return a.raw > b.raw end)
+        elseif raw > top[5].raw then
+            top[5] = { team = copyList(team), raw = raw, metrics = metrics }
+            table.sort(top, function(a, b) return a.raw > b.raw end)
+        end
+    end
+    if maxSize > 0 and #pool >= maxSize then
+        local picked = {}
+        local function choose(start, left)
+            if left == 0 then evaluate(copyList(picked)); return end
+            if evaluations >= evalCap then return end
+            local last = #pool - left + 1
+            for i = start, last do
+                picked[#picked + 1] = pool[i]
+                choose(i + 1, left - 1)
+                picked[#picked] = nil
+                if evaluations >= evalCap then return end
+            end
+        end
+        choose(1, maxSize)
+    else
+        evaluate(copyList(pool))
+    end
+    local arranged = arrangeTeam(s, best)
+    local arrangedMetrics = bestMetrics
+    if #arranged > 0 then arrangedMetrics = strategyTeamMetrics(s, arranged, context) end
+    local details = {
+        modeId = modeId, currentTeam = current, currentMetrics = currentMetrics, currentRaw = currentRaw,
+        pool = pool, soloRows = soloRows, groupRows = groupRows, evaluations = evaluations,
+        top = top, exhausted = evaluations >= evalCap,
+    }
+    return arranged, bestRaw, arrangedMetrics, context, details
+end
+
+local function buildProjectedState(s, modeId)
+    modeId = modeId or strategyModeId()
+    local sim = strategyShallowCopy(s)
+    sim.lv = table.clone(s.lv or {})
+    sim.evo = table.clone(s.evo or {})
+    sim.owned = table.clone(s.owned or {})
+    sim.baseForm = {}
+    sim.equip = copyEquipMap(s.equip)
+    sim.team = copyList(s.team or {})
+    local maxGrade = tonumber(Balance.MaxGrade) or 5
+    for _, id in ipairs(ownedKeys(s)) do
+        sim.evo[id] = true
+        local okL, _, cap = pcall(Defs.LevelOf, sim, id)
+        sim.lv[id] = okL and tonumber(cap) or (tonumber(Balance.LevelCap(true)) or 80)
+        sim.owned[id] = maxGrade
+    end
+    -- Reference loadouts = the actual equipped gear sets worn by the current
+    -- team. Every owned character is projected with equivalent copies of
+    -- whichever current set is best for them at full stats. No live gear is
+    -- duplicated. Slot count comes from the live Meta module.
+    local slotCount = gearSlotCount(s)
+    local refs = {}
+    for _, unit in ipairs(s.team or {}) do
+        local arr = s.equip and s.equip[unit]
+        if type(arr) == "table" then
+            local pair = {}
+            for slot = 1, slotCount do pair[slot] = arr[slot] or "" end
+            local valid = false
+            for _, gid in ipairs(pair) do if gid ~= "" and s.gear and s.gear[gid] then valid = true end end
+            if valid then refs[#refs + 1] = { source = unit, gear = pair } end
+        end
+    end
+    if #refs > 0 then
+        for _, id in ipairs(ownedKeys(s)) do
+            local bestFit, bestPair = -1, nil
+            for _, ref in ipairs(refs) do
+                sim.equip[id] = copyList(ref.gear)
+                local metrics = strategyTeamMetrics(sim, { id })
+                local fit = strategyModeRaw(metrics, modeId)
+                if fit > bestFit then bestFit, bestPair = fit, copyList(ref.gear) end
+            end
+            sim.equip[id] = bestPair or {}
+        end
+    end
+    local refLabels = {}
+    for _, ref in ipairs(refs) do
+        local pieces = {}
+        for _, gid in ipairs(ref.gear) do
+            if gid ~= "" and s.gear and s.gear[gid] then
+                local g = s.gear[gid]
+                local okD, d = pcall(Equip.Def, g.t)
+                pieces[#pieces + 1] = tostring(okD and d and d.name or gid) .. " +" .. tostring(g.l or 0)
+            else
+                pieces[#pieces + 1] = "empty"
+            end
+        end
+        refLabels[#refLabels + 1] = unitName(ref.source) .. ": " .. table.concat(pieces, " + ")
+    end
+    return sim, { maxGrade = maxGrade, refs = refs, refText = table.concat(refLabels, " | "), context = strategyBuildContext(sim), modeId = modeId }
+end
+
+local function futureProjectionText(sim, team, metrics, baselineMetrics, modeId, info, details)
+    modeId = modeId or strategyModeId()
+    local mode = strategyMode(modeId)
+    local maxGrade = tonumber(info.maxGrade) or tonumber(Balance.MaxGrade) or 5
+    local stepPct = (tonumber(Balance.GradeStep) or 0.08) * 100
+    local totalPct = stepPct * maxGrade
+    local note = string.format("HYPOTHETICAL FORECAST: assumes every hero is at max level, awakened and max duplicate grade (+%.0f%% per grade, +%.0f%% total at grade %d), and wears equivalent copies of the best current-team equipped gear set for the selected strategy. Level, awakening, grade, gear, passive and team-up/aura contributions are recalculated for this projection. Your current pet, bond and bound crest are kept (not invented/maxed). This is a forecast, not a current-strength lineup, and cannot be applied as-is.", stepPct, totalPct, maxGrade)
+    local text = strategyExplainTeam(sim, team, metrics, baselineMetrics, modeId, {
+        heading = "FUTURE TEAM — " .. mode.label .. " at full build",
+        baselineLabel = "a fully-built current lineup",
+        note = note,
+        projected = true,
+    })
+    local lines = {
+        text,
+        "",
+        "Current-team equipped gear sets used for the copies:",
+        (info.refText ~= "" and info.refText or "none equipped"),
+        "",
+        "TOP OWNED CHARACTERS AT FULL BUILD (ranked by individual " .. mode.label .. " fit)",
+    }
+    if details and type(details.soloRows) == "table" then
+        for i = 1, math.min(12, #details.soloRows) do
+            local row = details.soloRows[i]
+            local rowMetrics = row.metrics or {}
+            lines[#lines + 1] = string.format("%2d. %s — %s %s — EHP %s · DPS %s · sustain %s HP/s · shields %s HP/s",
+                i, unitName(row.id), unitRarity(row.id), roleLabel(row.role),
+                fmt(rowMetrics.ehp or 0), fmt(rowMetrics.rawDps or 0), fmt(rowMetrics.sustain or 0), fmt(rowMetrics.shields or 0))
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+return {
+    modes = STRATEGY_MODES,
+    modeOrder = STRATEGY_MODE_ORDER,
+    modeId = strategyModeId,
+    mode = strategyMode,
+    arrangeTeam = arrangeTeam,
+    computeBestTeam = computeBestTeam,
+    buildProjectedState = buildProjectedState,
+    futureProjectionText = futureProjectionText,
+    explainTeam = strategyExplainTeam,
+    teamMetrics = strategyTeamMetrics,
+    modeRaw = strategyModeRaw,
+    rating = strategyRating,
+    stateSignature = strategyStateSignature,
+}
+end)()
 
 local function unitSnapshot(s, id)
     local c = Defs.Chars[id]
@@ -499,219 +1725,6 @@ local function storyStars(s)
         for _, v in pairs(s and s[field] or {}) do if type(v) == "number" then n = n + v end end
     end
     return n
-end
-
-local function teamPowerOf(s, team)
-    local sim = table.clone(s)
-    sim.team = copyList(team)
-    local ok, p = pcall(Meta.TeamPower, sim)
-    return ok and type(p) == "number" and p or 0
-end
-
-local function arrangeTeam(s, team)
-    local sim = table.clone(s)
-    sim.team = copyList(team)
-    local okB, bonuses = pcall(Meta.TeamBonusOf, sim)
-    if not okB then bonuses = {} end
-    local records = {}
-    for _, id in ipairs(team) do
-        local ok, st = pcall(Meta.FighterStats, sim, id, nil, nil, bonuses[id])
-        if not ok then st = { hp = 0, atk = 0, role = "balanced" } end
-        local role = tostring(st.role or "balanced")
-        local durability = ({ tank = 1.30, balanced = 1.15, dps = 0.95, support = 0.85, healer = 0.75 })[role] or 1
-        records[#records + 1] = { id = id, st = st, hp = tonumber(st.hp) or 0, role = role, frontScore = (tonumber(st.hp) or 0) * durability }
-    end
-    table.sort(records, function(a, b)
-        if a.frontScore ~= b.frontScore then return a.frontScore > b.frontScore end
-        return tostring(a.id) < tostring(b.id)
-    end)
-    local out = {}
-    for i, r in ipairs(records) do out[i] = r.id end
-    return out, records
-end
-
-local function explainTeam(s, team, score, baseline, opts)
-    opts = opts or {}
-    local arranged, records = arrangeTeam(s, team)
-    local roleCount, elemCount = {}, {}
-    for _, rec in ipairs(records) do
-        local role = roleLabel(rec.role)
-        roleCount[role] = (roleCount[role] or 0) + 1
-        local el = unitElement(rec.id)
-        elemCount[el] = (elemCount[el] or 0) + 1
-    end
-    local roleParts, elemParts = {}, {}
-    for r, n in pairs(roleCount) do roleParts[#roleParts + 1] = r .. " x" .. n end
-    for e, n in pairs(elemCount) do elemParts[#elemParts + 1] = e .. " x" .. n end
-    table.sort(roleParts); table.sort(elemParts)
-    local lines = {}
-    local scoreLabel = opts.projected and "projected team power" or "current team power"
-    lines[#lines + 1] = (opts.heading or "Recommended team") .. " — " .. scoreLabel .. " " .. fmt(score) .. " (+" .. fmt(math.max(0, score - baseline)) .. " vs " .. (opts.baselineLabel or "current") .. ")."
-    if opts.note then lines[#lines + 1] = opts.note end
-    local front = math.min(tonumber(Defs.FrontSlots) or 2, #arranged)
-    for i, id in ipairs(arranged) do
-        local snap = unitSnapshot(s, id)
-        local row = i <= front and "FRONT" or "BACK"
-        lines[#lines + 1] = string.format("%d. %s — %s %s, Lv.%d%s — %s — HP %s / ATK %s — power %s",
-            i, unitName(id), snap.rarity, roleLabel(snap.role), snap.level, snap.awake and " awakened" or "", row,
-            fmt(snap.hp), fmt(snap.atk), fmt(snap.power))
-    end
-    lines[#lines + 1] = ""
-    lines[#lines + 1] = "STRATEGY"
-    lines[#lines + 1] = string.format("• Front row = the %d highest durability scores: effective HP × role weight (Tank 1.30 > Balanced 1.15 > DPS 0.95 > Support 0.85 > Healer 0.75). Tanks/bruisers absorb the first hits.", front)
-    lines[#lines + 1] = "• Back row = remaining units; fragile DPS and healers stay protected while cooldowns build."
-    lines[#lines + 1] = "• Role mix: " .. (#roleParts > 0 and table.concat(roleParts, ", ") or "unknown") .. "."
-    lines[#lines + 1] = "• Elements: " .. (#elemParts > 0 and table.concat(elemParts, ", ") or "unknown") .. ". Match elements to the stage/boss when known."
-    lines[#lines + 1] = "• Score uses the game's Meta.TeamPower / Meta.FighterStats, including gear, crest, awakening, grade, pet, bond and team synergies."
-    if score - baseline < 0.5 then
-        local sameOrder = #(s.team or {}) == #arranged
-        if sameOrder then for i, id in ipairs(arranged) do if s.team[i] ~= id then sameOrder = false; break end end end
-        if sameOrder then
-            lines[#lines + 1] = "• Your current team already matches the recommended lineup and order."
-        else
-            lines[#lines + 1] = "• Team power is tied with your current lineup; applying changes only the formation order so the most durable frontline stands in front."
-        end
-    end
-    return table.concat(lines, "\n"), arranged
-end
-
-local function computeBestTeam(s, exhaustive)
-    local ids = availableOwnedKeys(s)
-    if #ids == 0 then ids = ownedKeys(s) end
-    if #ids == 0 then return {}, 0 end
-    local ranked = {}
-    for _, id in ipairs(ids) do
-        ranked[#ranked + 1] = { id = id, power = unitPower(s, id), role = tostring(Defs.Role(id) or "") }
-    end
-    table.sort(ranked, function(a, b)
-        if a.power ~= b.power then return a.power > b.power end
-        return tostring(a.id) < tostring(b.id)
-    end)
-    local pool, seen, roleTaken = {}, {}, {}
-    local poolCap = exhaustive and 18 or 16
-    local function add(id)
-        if not id or seen[id] or isAway(s, id) or #pool >= poolCap then return end
-        seen[id] = true
-        pool[#pool + 1] = id
-    end
-    local current = (s.team and #s.team > 0) and copyList(s.team) or {}
-    -- Keep the combination search small enough for a live game thread. The
-    -- projected search gets a few extra candidates, but never brute-forces all
-    -- owned heroes (52 heroes would be 270k four-hero teams and freeze Roblox).
-    local baseCount = exhaustive and 16 or 14
-    for i = 1, math.min(baseCount, #ranked) do add(ranked[i].id) end
-    for _, r in ipairs(ranked) do
-        if not roleTaken[r.role] then roleTaken[r.role] = true; add(r.id) end
-    end
-    -- Keep current team members in the pool so a new hero can be combined
-    -- with an existing formation member who is not in the individual top list.
-    for _, id in ipairs(current) do add(id) end
-    local maxSize = math.min(tonumber(Defs.TeamSize) or 4, #pool)
-    if maxSize <= 0 then maxSize = math.min(4, #pool) end
-    local best, bestScore = current, (#current > 0) and teamPowerOf(s, current) or 0
-    local n = #pool
-    local evalCap = 6000
-    local evaluations = 0
-    local function evaluate(team)
-        evaluations = evaluations + 1
-        local sc = teamPowerOf(s, team)
-        if sc > bestScore + 0.01 then bestScore = sc; best = copyList(team) end
-    end
-    if maxSize > 0 and n >= maxSize then
-        local picked = {}
-        local function choose(start, left)
-            if left == 0 then evaluate(copyList(picked)); return end
-            if evaluations >= evalCap then return end
-            local last = n - left + 1
-            for i = start, last do
-                picked[#picked + 1] = pool[i]
-                choose(i + 1, left - 1)
-                picked[#picked] = nil
-                if evaluations >= evalCap then return end
-            end
-        end
-        choose(1, maxSize)
-    else
-        evaluate(copyList(pool))
-    end
-    local arranged, records = arrangeTeam(s, best)
-    return arranged, bestScore, records
-end
-
-local function buildProjectedState(s)
-    local sim = table.clone(s)
-    sim.lv = table.clone(s.lv or {})
-    sim.evo = table.clone(s.evo or {})
-    sim.owned = table.clone(s.owned or {})
-    sim.baseForm = {}
-    sim.equip = copyEquipMap(s.equip)
-    sim.team = copyList(s.team or {})
-    local maxGrade = tonumber(Balance.MaxGrade) or 5
-    for _, id in ipairs(ownedKeys(s)) do
-        sim.evo[id] = true
-        local okL, _, cap = pcall(Defs.LevelOf, sim, id)
-        sim.lv[id] = okL and tonumber(cap) or (tonumber(Balance.LevelCap(true)) or 80)
-        sim.owned[id] = maxGrade
-    end
-    -- Reference loadouts = the actual equipped gear sets worn by the current
-    -- team. Every owned character is projected with equivalent copies of
-    -- whichever current set is best for them at full stats. No live gear is
-    -- duplicated. Slot count comes from the live Meta module.
-    local slotCount = gearSlotCount(s)
-    local refs = {}
-    for _, unit in ipairs(s.team or {}) do
-        local arr = s.equip and s.equip[unit]
-        if type(arr) == "table" then
-            local pair = {}
-            for slot = 1, slotCount do pair[slot] = arr[slot] or "" end
-            local valid = false
-            for _, gid in ipairs(pair) do if gid ~= "" and s.gear and s.gear[gid] then valid = true end end
-            if valid then refs[#refs + 1] = { source = unit, gear = pair } end
-        end
-    end
-    if #refs > 0 then
-        for _, id in ipairs(ownedKeys(s)) do
-            local bestPower, bestPair = -1, nil
-            for _, ref in ipairs(refs) do
-                sim.equip[id] = copyList(ref.gear)
-                local okS, st = pcall(Meta.FighterStats, sim, id)
-                local p = 0
-                if okS then local okP, power = pcall(Meta.Power, st); p = okP and tonumber(power) or 0 end
-                if p > bestPower then bestPower, bestPair = p, copyList(ref.gear) end
-            end
-            sim.equip[id] = bestPair or {}
-        end
-    end
-    local refLabels = {}
-    for _, ref in ipairs(refs) do
-        local pieces = {}
-        for _, gid in ipairs(ref.gear) do
-            if gid ~= "" and s.gear and s.gear[gid] then
-                local g = s.gear[gid]
-                local okD, d = pcall(Equip.Def, g.t)
-                pieces[#pieces + 1] = tostring(okD and d and d.name or gid) .. " +" .. tostring(g.l or 0)
-            else
-                pieces[#pieces + 1] = "empty"
-            end
-        end
-        refLabels[#refLabels + 1] = unitName(ref.source) .. ": " .. table.concat(pieces, " + ")
-    end
-    return sim, { maxGrade = maxGrade, refs = refs, refText = table.concat(refLabels, " | ") }
-end
-
-local function futureProjectionText(sim, team, score, baseline, info)
-    local maxGrade = tonumber(info.maxGrade) or tonumber(Balance.MaxGrade) or 5
-    local stepPct = (tonumber(Balance.GradeStep) or 0.08) * 100
-    local totalPct = stepPct * maxGrade
-    local note = string.format("HYPOTHETICAL FORECAST: assumes every hero is at max level, awakened and max duplicate grade (+%.0f%% per grade, +%.0f%% total at grade %d), and wears equivalent copies of the best current-team equipped gear set for their role. Gear, level, awakening, grade, passive and team-up/aura contributions are recalculated for the projected team. Your current pet, bond and bound crest are kept (not invented/maxed). This is not current power and cannot be applied as-is.", stepPct, totalPct, maxGrade)
-    local text = explainTeam(sim, team, score, baseline, { heading = "FUTURE TEAM — fully upgraded potential", baselineLabel = "a fully-built current lineup", note = note, projected = true })
-    local soloSum = 0
-    for _, id in ipairs(team) do
-        local okS, st = pcall(Meta.FighterStats, sim, id)
-        if okS then local okP, p = pcall(Meta.Power, st); soloSum = soloSum + (okP and tonumber(p) or 0) end
-    end
-    local teamUplift = score - soloSum
-    return text .. string.format("\n\nTeam-up / team-aura uplift included: %+d TeamPower (projected team total %s vs sum of individual projected powers %s).", math.floor(teamUplift + 0.5), fmt(score), fmt(soloSum)) .. "\n\nCurrent-team equipped gear sets used for the copies:\n" .. (info.refText ~= "" and info.refText or "none equipped") .. "\n\nTOP OWNED CHARACTERS AT FULL BUILD (individual projected power)"
 end
 
 local function requestTeam(team)
@@ -883,6 +1896,7 @@ local function setTextNow(key, text)
     if obj and type(obj.SetDesc) == "function" then pcall(obj.SetDesc, obj, text) end
 end
 
+local runTeamAnalysis
 local function autoLoadoutTick(s)
     local al = State.autoLoadout
     if not (CONFIG.AutoBestCharacters or CONFIG.AutoBestGear) then
@@ -896,46 +1910,109 @@ local function autoLoadoutTick(s)
     if CONFIG.AutoBestCharacters and os.clock() >= (al.nextTeamAt or 0) and not State.busy.team then
         State.busy.team = true
         local ok, err = pcall(function()
-            local arranged, score = computeBestTeam(s)
+            local modeId = Strategy.modeId()
+            local mode = Strategy.mode(modeId)
+            local fingerprint = Strategy.stateSignature(s, modeId, CONFIG.AutoLongTermPlanning)
+            if fingerprint and fingerprint == State.lastTeamFingerprint
+                and State.lastStrategyMode == modeId
+                and State.lastRecommendedTeam and #State.lastRecommendedTeam > 0 then
+                if sameTeam(s.team or {}, State.lastRecommendedTeam) then
+                    al.nextTeamAt = os.clock() + 60
+                    State.lastAutoLoadoutStatus = "Auto best-character check: no team/stat/mode changes since the last " .. mode.label .. " analysis."
+                    return
+                end
+                -- A fresh analysis already prepared a different team. Apply it
+                -- without running the whole search a second time.
+                local recentlySent = al.lastTeam and sameTeam(al.lastTeam, State.lastRecommendedTeam)
+                    and (os.clock() - (al.lastTeamSentAt or 0) < 8)
+                if recentlySent then
+                    al.nextTeamAt = os.clock() + 10
+                    State.lastAutoLoadoutStatus = "Auto team change sent; waiting for the game to apply the " .. mode.label .. " lineup."
+                    return
+                end
+                local sentPrepared = requestTeam(State.lastRecommendedTeam)
+                if sentPrepared then
+                    al.lastTeam = copyList(State.lastRecommendedTeam)
+                    al.lastTeamSentAt = os.clock()
+                    al.nextTeamAt = os.clock() + 45
+                    al.nextGearAt = os.clock() + 3
+                    State.lastTeamFingerprint = Strategy.stateSignature(s, modeId, CONFIG.AutoLongTermPlanning, State.lastRecommendedTeam)
+                    State.lastAutoLoadoutStatus = "Auto equipped prepared characters (" .. mode.label .. "): " .. table.concat(State.lastRecommendedTeam, ", ") .. "."
+                    log("auto loadout prep team: %s mode=%s", table.concat(State.lastRecommendedTeam, ","), modeId)
+                else
+                    State.lastAutoLoadoutStatus = "Auto team equip failed to send; retrying shortly."
+                    al.nextTeamAt = os.clock() + 10
+                end
+                return
+            end
+            local arranged, score, metrics, context, details = Strategy.computeBestTeam(s, modeId, nil, false)
             if not arranged or #arranged == 0 then State.lastAutoLoadoutStatus = "No owned units found."; return end
-            local baseline = getTeamPower(s)
-            local currentExplanation = explainTeam(s, arranged, score, baseline)
-            local sim, info = buildProjectedState(s)
-            local futureTeam, futureScore = computeBestTeam(sim, true)
-            local futureBaseline = teamPowerOf(sim, s.team or {})
-            local futureExplanation = futureProjectionText(sim, futureTeam, futureScore, futureBaseline, info)
-            State.lastCurrentTeamExplanation = currentExplanation
+            local currentRaw = details.currentRaw
+            local currentExplanation = Strategy.explainTeam(s, arranged, metrics, details.currentMetrics, modeId, {})
+            local sim, info = Strategy.buildProjectedState(s, modeId)
+            local futureTeam, futureRaw, futureMetrics, futureContext, futureDetails = Strategy.computeBestTeam(sim, modeId, info.context, true)
+            local futureExplanation = Strategy.futureProjectionText(sim, futureTeam, futureMetrics, futureDetails.currentMetrics, modeId, info, futureDetails)
             State.lastFutureTeam = futureTeam
             State.lastFutureTeamExplanation = futureExplanation
-            State.lastFutureScore = futureScore
-            State.lastFutureBaseline = futureBaseline
+            State.lastFutureScore = futureRaw
+            State.lastFutureBaseline = futureDetails.currentRaw
             State.lastFutureReference = info.refText
-            -- "Analyze best team" always describes the real, current-strength
-            -- team. The future projection lives in its own card. If Think ahead
-            -- is ON, select the future-potential MEMBERS but use the live-state
-            -- formation order for the actual SetTeam call.
-            local applyTeam, applyScore = arranged, score
-            if CONFIG.AutoLongTermPlanning then
-                if #futureTeam > 0 then
-                    applyTeam = arrangeTeam(s, futureTeam)
-                    applyScore = teamPowerOf(s, applyTeam)
+            State.lastStrategyMode = modeId
+            State.lastTeamMetrics = metrics
+            State.lastFutureMetrics = futureMetrics
+            State.lastFutureIndex = Strategy.rating(futureRaw, futureDetails.currentRaw) or 100
+            -- "Best team now" always describes the real, current-strength team.
+            -- The future projection lives in its own card. If Plan for future
+            -- builds is ON, use projected-team members only when their live
+            -- strategy fit is close enough to the best current lineup. This
+            -- prevents a long-term forecast from gutting current performance.
+            local liveBestIndex = Strategy.rating(score, currentRaw) or 100
+            local applyTeam, applyRaw = arranged, score
+            local futureLiveIndex = liveBestIndex
+            local futurePlanApplied, futurePlanSkipped = false, false
+            if CONFIG.AutoLongTermPlanning and #futureTeam > 0 then
+                local futureLiveTeam = Strategy.arrangeTeam(s, futureTeam)
+                local futureLiveRaw = Strategy.modeRaw(Strategy.teamMetrics(s, futureLiveTeam, context), modeId)
+                futureLiveIndex = Strategy.rating(futureLiveRaw, currentRaw) or 100
+                if futureLiveIndex >= 0.90 * liveBestIndex then
+                    applyTeam, applyRaw = futureLiveTeam, futureLiveRaw
+                    futurePlanApplied = true
+                else
+                    futurePlanSkipped = true
                 end
             end
+            local applyIndex = Strategy.rating(applyRaw, currentRaw) or 100
+            State.lastFutureLiveIndex = futureLiveIndex
+            State.lastFuturePlanApplied = futurePlanApplied
+            State.lastFuturePlanSkipped = futurePlanSkipped
+            if futurePlanSkipped then
+                currentExplanation = currentExplanation .. string.format("\n\nFUTURE-BUILD GUARD: projected-team members rate %.1f live vs %.1f for the best current lineup (needs at least 90%% of live-best). Kept the best current lineup; the future card still shows the long-term plan.", futureLiveIndex, liveBestIndex)
+            end
+            State.lastCurrentTeamExplanation = currentExplanation
             State.lastTeamExplanation = currentExplanation
             State.lastRecommendedTeam = applyTeam
-            State.lastRecommendedScore = applyScore
-            State.lastCurrentScore = baseline
+            State.lastRecommendedScore = applyIndex
+            State.lastRecommendedIndex = applyIndex
+            State.lastCurrentScore = 100
             if sameTeam(s.team or {}, applyTeam) then
-                State.lastAutoLoadoutStatus = "Best-character auto: current team already matches the " .. (CONFIG.AutoLongTermPlanning and "best fully-upgraded potential lineup." or "best current TeamPower lineup.")
-                al.nextTeamAt = os.clock() + 30
+                State.lastAutoLoadoutStatus = "Best-character auto: current team already matches the best " .. mode.label .. " lineup."
+                State.lastTeamFingerprint = fingerprint
+                al.nextTeamAt = os.clock() + 60
             else
-                local sent = requestTeam(applyTeam)
+                local recentlySent = al.lastTeam and sameTeam(al.lastTeam, applyTeam)
+                    and (os.clock() - (al.lastTeamSentAt or 0) < 8)
+                local sent = recentlySent and false or requestTeam(applyTeam)
                 if sent then
                     al.lastTeam = copyList(applyTeam)
-                    al.nextTeamAt = os.clock() + 25
+                    al.lastTeamSentAt = os.clock()
+                    al.nextTeamAt = os.clock() + 45
                     al.nextGearAt = os.clock() + 3
-                    State.lastAutoLoadoutStatus = "Auto equipped best characters: " .. table.concat(applyTeam, ", ") .. string.format(" (live TeamPower %s%s).", fmt(applyScore), CONFIG.AutoLongTermPlanning and (", projected future " .. fmt(futureScore)) or "")
-                    log("auto loadout team: %s livePower=%s projectedFuture=%s", table.concat(applyTeam, ","), fmt(applyScore), fmt(futureScore))
+                    State.lastTeamFingerprint = Strategy.stateSignature(s, modeId, CONFIG.AutoLongTermPlanning, applyTeam)
+                    State.lastAutoLoadoutStatus = "Auto equipped best characters (" .. mode.label .. "): " .. table.concat(applyTeam, ", ") .. string.format(" — strategy rating %.1f vs current 100%s.", applyIndex, futurePlanApplied and " (future-plan members)" or "")
+                    log("auto loadout team: %s mode=%s rating=%.1f projectedFuture=%.1f futureLive=%.1f futureApplied=%s", table.concat(applyTeam, ","), modeId, applyIndex, State.lastFutureIndex, futureLiveIndex, tostring(futurePlanApplied))
+                elseif recentlySent then
+                    al.nextTeamAt = os.clock() + 10
+                    State.lastAutoLoadoutStatus = "Auto team change sent; waiting for the game to apply the " .. mode.label .. " lineup."
                 else
                     State.lastAutoLoadoutStatus = "Auto team equip failed to send; retrying shortly."
                     al.nextTeamAt = os.clock() + 10
@@ -944,6 +2021,11 @@ local function autoLoadoutTick(s)
         end)
         State.busy.team = false
         if not ok then log("auto loadout team error: %s", tostring(err)); State.lastAutoLoadoutStatus = "Auto team check error: " .. tostring(err); al.nextTeamAt = os.clock() + 15 end
+        if State.teamAnalysisPending then
+            State.teamAnalysisPending = false
+            task.spawn(runTeamAnalysis)
+            return
+        end
         if State.lastAutoLoadoutStatus:find("Auto equipped best characters", 1, true) then return end
     end
     local reforgeBusy = (State.autoReforge and State.autoReforge.active) or (State.autoReforgeBatch and State.autoReforgeBatch.active)
@@ -2843,7 +3925,7 @@ local function teamOverviewText(s)
         local snap = unitSnapshot(s, id)
         lines[#lines + 1] = string.format("%d. %s — %s %s Lv.%d%s — HP %s / ATK %s — power %s", i, unitName(id), snap and snap.rarity or "?", roleLabel(snap and snap.role), snap and snap.level or 1, snap and snap.awake and " ★" or "", fmt(snap and snap.hp), fmt(snap and snap.atk), fmt(snap and snap.power))
     end
-    return string.format("Active slot %s — Team Power %s\n%s", tostring(s.teamSlot or 1), fmt(getTeamPower(s)), table.concat(lines, "\n"))
+    return string.format("Active slot %s — Team Power %s — Selected strategy: %s\n%s", tostring(s.teamSlot or 1), fmt(getTeamPower(s)), Strategy.mode(Strategy.modeId()).label, table.concat(lines, "\n"))
 end
 
 local function getPresets()
@@ -3340,54 +4422,74 @@ local function refreshHubUI(force)
     if ui.settingsStatus then setDesc(ui.settingsStatus, string.format("Config: %s\nVerbose: %s\nAuto battle: %s\nAuto story: %s\nAuto rewards: %s\nTeam power: %s\nState keys: %d", OPTIONS_FILE, tostring(CONFIG.Verbose == true), tostring(CONFIG.AutoBattle == true), tostring(CONFIG.AutoStoryFarm == true), tostring(CONFIG.AutoRewards == true), fmt(getTeamPower(s)), (function() local n=0 for _ in pairs(s) do n=n+1 end return n end)())) end
 end
 
-local function runTeamAnalysis()
-    if State.busy.team then return end
+runTeamAnalysis = function()
+    if State.busy.team then State.teamAnalysisPending = true; return end
     State.busy.team = true
+    State.teamAnalysisPending = false
+    local startedAt = os.clock()
     local ok, err = pcall(function()
         local s = getState()
         if not s then return end
-        local baseline = getTeamPower(s)
-        local arranged, score = computeBestTeam(s)
+        local modeId = Strategy.modeId()
+        local arranged, score, metrics, context, details = Strategy.computeBestTeam(s, modeId, nil, false)
+        local afterCurrent = os.clock()
         if #arranged == 0 then State.lastTeamExplanation = "No owned units were found."; return end
-        local currentExplanation = explainTeam(s, arranged, score, baseline)
-        local sim, info = buildProjectedState(s)
-        local futureTeam, futureScore = computeBestTeam(sim, true)
-        local futureBaseline = teamPowerOf(sim, s.team or {})
-        local futureText = futureProjectionText(sim, futureTeam, futureScore, futureBaseline, info)
-        local top = {}
-        for _, id in ipairs(ownedKeys(sim)) do
-            local snap = unitSnapshot(sim, id)
-            if snap then top[#top + 1] = snap end
+        local currentExplanation = Strategy.explainTeam(s, arranged, metrics, details.currentMetrics, modeId, {})
+        local sim, info = Strategy.buildProjectedState(s, modeId)
+        local afterProjection = os.clock()
+        local futureTeam, futureScore, futureMetrics, futureContext, futureDetails = Strategy.computeBestTeam(sim, modeId, info.context, true)
+        local afterFuture = os.clock()
+        local futureText = Strategy.futureProjectionText(sim, futureTeam, futureMetrics, futureDetails.currentMetrics, modeId, info, futureDetails)
+        State.lastFutureTeam = futureTeam
+        State.lastFutureTeamExplanation = futureText
+        State.lastFutureScore = futureScore
+        State.lastFutureBaseline = futureDetails.currentRaw
+        State.lastFutureReference = info.refText
+        State.lastStrategyMode = modeId
+        State.lastTeamMetrics = metrics
+        State.lastFutureMetrics = futureMetrics
+        State.lastFutureIndex = Strategy.rating(futureScore, futureDetails.currentRaw) or 100
+        local liveBestIndex = Strategy.rating(score, details.currentRaw) or 100
+        local applyTeam, applyRaw = arranged, score
+        local futureLiveIndex = liveBestIndex
+        local futurePlanApplied, futurePlanSkipped = false, false
+        if CONFIG.AutoLongTermPlanning and #futureTeam > 0 then
+            -- Choose projected-team members only when their live strategy fit
+            -- stays close to the best current lineup. The live formation is
+            -- always ordered from real current stats and frontline/taunt rules.
+            local futureLiveTeam = Strategy.arrangeTeam(s, futureTeam)
+            local futureLiveRaw = Strategy.modeRaw(Strategy.teamMetrics(s, futureLiveTeam, context), modeId)
+            futureLiveIndex = Strategy.rating(futureLiveRaw, details.currentRaw) or 100
+            if futureLiveIndex >= 0.90 * liveBestIndex then
+                applyTeam, applyRaw = futureLiveTeam, futureLiveRaw
+                futurePlanApplied = true
+            else
+                futurePlanSkipped = true
+            end
         end
-        table.sort(top, function(a, b) return a.power > b.power end)
-        local topLines = { futureText, "" }
-        for i = 1, math.min(12, #top) do
-            local r = top[i]
-            topLines[#topLines + 1] = string.format("%2d. %s — %s %s, Lv.%d awakened, grade max — projected power %s — HP %s / ATK %s", i, r.name, r.rarity, roleLabel(r.role), r.level, fmt(r.power), fmt(r.hp), fmt(r.atk))
+        local applyIndex = Strategy.rating(applyRaw, details.currentRaw) or 100
+        State.lastFutureLiveIndex = futureLiveIndex
+        State.lastFuturePlanApplied = futurePlanApplied
+        State.lastFuturePlanSkipped = futurePlanSkipped
+        if futurePlanSkipped then
+            currentExplanation = currentExplanation .. string.format("\n\nFUTURE-BUILD GUARD: projected-team members rate %.1f live vs %.1f for the best current lineup (needs at least 90%% of live-best). Kept the best current lineup; the future card still shows the long-term plan.", futureLiveIndex, liveBestIndex)
         end
         State.lastCurrentTeamExplanation = currentExplanation
-        State.lastFutureTeam = futureTeam
-        State.lastFutureTeamExplanation = table.concat(topLines, "\n")
-        State.lastFutureScore = futureScore
-        State.lastFutureBaseline = futureBaseline
-        State.lastFutureReference = info.refText
-        local applyTeam, applyScore = arranged, score
-        if CONFIG.AutoLongTermPlanning and #futureTeam > 0 then
-            -- Choose the projected-potential members, but apply a formation
-            -- ordered from the real current stats. TeamPower ignores order;
-            -- front-row placement does not.
-            applyTeam = arrangeTeam(s, futureTeam)
-            applyScore = teamPowerOf(s, applyTeam)
-        end
         State.lastRecommendedTeam = applyTeam
-        State.lastRecommendedScore = applyScore
+        State.lastRecommendedScore = applyIndex
+        State.lastRecommendedIndex = applyIndex
         State.lastTeamExplanation = currentExplanation
-        State.lastCurrentScore = baseline
-        log("team analysis: current=%s/%s future=%s/%s appliedLive=%s mode=%s team=%s", fmt(baseline), fmt(score), fmt(futureBaseline), fmt(futureScore), fmt(applyScore), CONFIG.AutoLongTermPlanning and "future" or "now", table.concat(State.lastRecommendedTeam, ","))
+        State.lastCurrentScore = 100
+        State.lastTeamFingerprint = Strategy.stateSignature(s, modeId, CONFIG.AutoLongTermPlanning)
+        log("team analysis: strategy=%s currentRaw=%.3f futureRaw=%.3f futureRating=%.1f appliedRating=%.1f futureLive=%.1f futureApplied=%s took=%.2fs (cur=%.2f proj=%.2f fut=%.2f) team=%s", modeId, score, futureScore, State.lastFutureIndex, applyIndex, futureLiveIndex, tostring(futurePlanApplied), os.clock() - startedAt, afterCurrent - startedAt, afterProjection - afterCurrent, afterFuture - afterProjection, table.concat(State.lastRecommendedTeam, ","))
     end)
     State.busy.team = false
     if not ok then State.lastTeamExplanation = "Team analysis failed: " .. tostring(err); log("team analysis error: %s", tostring(err)) end
     refreshHubUI(true)
+    if State.teamAnalysisPending then
+        State.teamAnalysisPending = false
+        task.spawn(runTeamAnalysis)
+    end
 end
 
 local function runGearAnalysis()
@@ -3488,8 +4590,8 @@ local function startWindUI()
         Dashboard:Section({ Title = "Live account snapshot", Opened = true })
         State.ui.dashboard = Dashboard:Paragraph({ Title = "Loading PlayerData…", Desc = dashboardText(getState()) })
         Dashboard:Button({ Title = "Refresh dashboard", Justify = "Center", Icon = "solar:refresh-bold", Callback = function() refreshHubUI(true) end })
-        Dashboard:Paragraph({ Title = "Where to find everything", Desc = "Story Farm → start stage, Repeat, Auto Story Farm, and Chain difficulties after finishing Normal/Hard/Nightmare (ends at Abyss).\nSummon → Auto Summon (normal/GOLD/DIAMOND tiers) on the live limited/featured special banner; choose target hero/rarity, x1 or x10, max gems, reserve and persistent resume.\nTeam & Gear → Auto best characters (follows Think ahead), Auto best swords/accessories, Auto XP scrolls; Unit Index; current and FUTURE team explanations; gear/crest optimizers.\nRolling → one-shot or PERSISTENT auto reforge (target grade D–X; auto-resumes when ore is earned), and single-character or all-team crest rolling with target rarity / best-in-rarity option.\nPets → inspect bag and equip the best pet by TeamPower. Rewards → free claims and codes. Bosses & Raids → AUTO RAID BOSS + AUTO EVENT BOSS (Krampus), World Boss / Boss Rush controls. Mode Presets → save per-mode teams. Webhook → progress posts. Settings → AUTO toggle, verbose logs, stop.\nEverything that spends resources is opt-in and has a visible status paragraph. Dropdowns are wider so full labels are readable; most have a search box." })
-        Dashboard:Paragraph({ Title = "What power means", Desc = "Team Power is the game's own Meta.TeamPower. It combines every fighter's effective HP and attack, speed, crit, energy, lifesteal, damage reduction, healing, gear, crest, evolution, grade, pet, bond and team synergies. Per-unit values include their own stats; team bonus can raise the team total." })
+        Dashboard:Paragraph({ Title = "Where to find everything", Desc = "Story Farm → start stage, Repeat, Auto Story Farm, and Chain difficulties after finishing Normal/Hard/Nightmare (ends at Abyss).\nSummon → Auto Summon (normal/GOLD/DIAMOND tiers) on the live limited/featured special banner; choose target hero/rarity, x1 or x10, max gems, reserve and persistent resume.\nTeam & Gear → choose a Team strategy mode (All-Round, Sustain/Lifesteal, Tank/Fortress, Burst/Crit, Boss/Raid, Speed/Tempo or Team-Up/Aura); Auto best characters follows that mode; Auto best swords/accessories, Auto XP scrolls; Unit Index; current and FUTURE strategy explanations; gear/crest optimizers.\nRolling → one-shot or PERSISTENT auto reforge (target grade D–X; auto-resumes when ore is earned), and single-character or all-team crest rolling with target rarity / best-in-rarity option.\nPets → inspect bag and equip the best pet by TeamPower. Rewards → free claims and codes. Bosses & Raids → AUTO RAID BOSS + AUTO EVENT BOSS (Krampus), World Boss / Boss Rush controls. Mode Presets → save per-mode teams. Webhook → progress posts. Settings → AUTO toggle, verbose logs, stop.\nEverything that spends resources is opt-in and has a visible status paragraph. Dropdowns are wider so full labels are readable; most have a search box." })
+        Dashboard:Paragraph({ Title = "Team Power vs strategy analyzer", Desc = "Team Power is the game's own Meta.TeamPower, shown for the dashboard, unit index, pet/gear helpers and general progress. The Team Builder does NOT use it: Analyze best team scores every candidate by the selected Team strategy mode — effective HP and mitigation, lifesteal/ATK heals/shields, opening burst, sustained boss DPS, wave clear, tempo, control, team-ups and auras. Pick the mode that matches the fight; 'Best team now' and 'Future team' are separate strategy cards." })
 
         local StoryTab = Window:Tab({ Title = "Story Farm", Icon = "solar:play-circle-bold", Border = true })
         StoryTab:Section({ Title = "Story launcher", Opened = true })
@@ -3703,7 +4805,35 @@ local function startWindUI()
         local Team = Window:Tab({ Title = "Team & Gear", Icon = "solar:cursor-square-bold", Border = true })
         Team:Section({ Title = "Team Builder", Opened = true })
         State.ui.teamStatus = Team:Paragraph({ Title = "Active team", Desc = "Loading…" })
-        Team:Toggle({ Title = "Auto equip best characters (safe between battles)", Desc = "When on, the hub periodically checks the best lineup and sends SetTeam only when the active team differs. With Think ahead ON it picks by fully-upgraded projected TeamPower. It waits during an active fight because changing team can restart the wave.", Value = CONFIG.AutoBestCharacters == true, Callback = function(v)
+        local teamModeLabels, teamModeByLabel = {}, {}
+        local currentModeId = Strategy.modeId()
+        local currentModeLabel = nil
+        for _, modeId in ipairs(Strategy.modeOrder) do
+            local mode = Strategy.modes[modeId]
+            local label = mode.label .. " — " .. mode.short
+            teamModeLabels[#teamModeLabels + 1] = label
+            teamModeByLabel[label] = modeId
+            if modeId == currentModeId then currentModeLabel = label end
+        end
+        State.ui.teamModeDropdown = Team:Dropdown({
+            Title = "Team strategy mode — what should 'best team' optimize?",
+            Desc = "Each mode has its own combat objective and team score. Choose Sustain for lifesteal/healing, Tank for effective HP/taunts/shields, Burst for opening damage, Boss for sustained single-target fights, Speed/Tempo for attack+energy cadence and speed team-ups, Team-Up for pair/trio synergy, or All-Round for a sturdy mix. Team Power is NOT used to choose the team. Speed/Tempo can pick a lower-damage lineup on purpose; Burst/Boss are the max-damage modes. Changing mode only analyzes — press Apply or let Auto best characters act at its next check.",
+            Values = teamModeLabels, Value = currentModeLabel or teamModeLabels[1], AllowNone = false,
+            Width = 580, MenuWidth = 760,
+            Callback = function(v)
+                if os.clock() < (State.uiIgnoreUntil or 0) then return end
+                local modeId = teamModeByLabel[dropdownText(v)]
+                if not modeId then return end
+                setOption("TeamStrategyMode", modeId)
+                State.lastStrategyMode = modeId
+                local mode = Strategy.mode(modeId)
+                State.lastTeamExplanation = "Analyzing best team for " .. mode.label .. " — scoring the roster by strategy (not Team Power)…"
+                State.lastFutureTeamExplanation = "Analyzing future " .. mode.label .. " team at max build…"
+                refreshHubUI(true)
+                task.spawn(runTeamAnalysis)
+            end,
+        })
+        Team:Toggle({ Title = "Auto equip best characters (safe between battles)", Desc = "When on, the hub periodically checks the best lineup for the selected Team strategy mode and sends SetTeam only when the active team differs. With Plan for future builds ON it picks the projected-team members. It waits during an active fight because changing team can restart the wave.", Value = CONFIG.AutoBestCharacters == true, Callback = function(v)
             if os.clock() < (State.uiIgnoreUntil or 0) then return end
             setOption("AutoBestCharacters", v == true)
             State.autoLoadout.nextTeamAt = 0
@@ -3716,7 +4846,7 @@ local function startWindUI()
             State.autoLoadout.nextGearAt = 0
             if v ~= true and State.lastAutoLoadoutStatus:find("Auto best", 1, true) then State.lastAutoLoadoutStatus = "Auto best gear OFF." end
         end })
-        Team:Toggle({ Title = "Think ahead — pick team by fully-upgraded potential", Desc = "ON: recommendation and auto best characters maximize projected TeamPower after every hero is max level, awakened and max grade, each using equivalent copies of the best current-team equipped gear set. OFF: use current actual strength. Current-team mix, pet, bond and crest are kept; the applied formation is always ordered from live stats. See projection paragraph for assumptions.", Value = CONFIG.AutoLongTermPlanning == true, Callback = function(v)
+        Team:Toggle({ Title = "Plan for future build — use projected strategy members when safe", Desc = "ON: analysis and Auto best characters optimize the selected strategy after every hero is max level, awakened and max grade, using equivalent copies of the best current-team equipped gear sets. Projected-team members are equipped only when their live strategy rating is at least 90% of the best current lineup; otherwise the hub keeps the best current lineup and says so. OFF: use current strength only. 'Best team now' always shows the live-build recommendation; the FUTURE card shows the projection. The applied formation is always ordered from live stats. Team Power is not used for either.", Value = CONFIG.AutoLongTermPlanning == true, Callback = function(v)
             if os.clock() < (State.uiIgnoreUntil or 0) then return end
             setOption("AutoLongTermPlanning", v == true)
             State.autoLoadout.nextTeamAt = 0
@@ -3752,7 +4882,7 @@ local function startWindUI()
         Team:Button({ Title = "Analyze best team", Justify = "Center", Icon = "solar:chart-square-bold", Callback = function()
             task.spawn(runTeamAnalysis)
         end })
-        Team:Button({ Title = "Apply active plan (follows Think-ahead)", Justify = "Center", Icon = "solar:check-circle-bold", Callback = function()
+        Team:Button({ Title = "Apply active plan (safety-checked)", Justify = "Center", Icon = "solar:check-circle-bold", Callback = function()
             local team = State.lastRecommendedTeam
             if not team or #team == 0 then State.lastRewardMessage = "Run Analyze best team first."; refreshHubUI(true); return end
             task.spawn(function()
@@ -3762,8 +4892,8 @@ local function startWindUI()
                 refreshHubUI(true)
             end)
         end })
-        State.ui.teamPlan = Team:Paragraph({ Title = "Best team right now — what it does and why", Desc = State.lastTeamExplanation })
-        State.ui.teamFuture = Team:Paragraph({ Title = "FUTURE team — hypothetical fully-upgraded projection", Desc = State.lastFutureTeamExplanation or "Press Analyze best team to project every owned character at max level, awakened and max grade with equivalent copies of the current team's equipped gear sets. This is a forecast, not current power." })
+        State.ui.teamPlan = Team:Paragraph({ Title = "Best team now — selected strategy", Desc = State.lastTeamExplanation })
+        State.ui.teamFuture = Team:Paragraph({ Title = "Future team — selected strategy at full build", Desc = State.lastFutureTeamExplanation or "Press Analyze best team to project every owned character at max level, awakened and max grade with equivalent copies of the current team's equipped gear sets, scored by the selected strategy. This is a forecast, not current power." })
         Team:Section({ Title = "Unit Index", Opened = true })
         local s0 = getState()
         local labels, labelToId = {}, {}
@@ -4350,6 +5480,12 @@ local function stopHub(reason)
     return true
 end
 
+local priorStoppers = HUB_ENV.__PixelLegendsHubStoppers
+if type(priorStoppers) == "table" then
+    for _, stopFn in ipairs(priorStoppers) do pcall(stopFn, "replaced") end
+end
+HUB_ENV.__PixelLegendsHubStoppers = {}
+
 local previous = HUB_ENV.PixelLegendsHub
 if type(previous) == "table" then
     pcall(function() if type(previous.stop) == "function" then previous.stop("replaced") end end)
@@ -4364,6 +5500,30 @@ HUB_ENV.PixelLegendsHub = {
     config = CONFIG, state = State, stop = stopHub, save = saveConfig, log = log,
     actions = {
         analyzeTeam = runTeamAnalysis,
+        previewTeam = function(team, modeId)
+            local s = getState(); if not s then return nil end
+            local metrics = Strategy.teamMetrics(s, team or {}, nil)
+            local id = modeId or Strategy.modeId()
+            local raw, components = Strategy.modeRaw(metrics, id)
+            return {
+                team = copyList(team), mode = id, raw = raw, components = components,
+                metrics = {
+                    ehp = metrics.ehp, dps = metrics.rawDps, burst = metrics.burstDps, boss = metrics.bossDps,
+                    wave = metrics.waveDps, sustain = metrics.sustain, shields = metrics.shields,
+                    startShield = metrics.startShield, control = metrics.control, tankUtility = metrics.tankUtility,
+                    teamBuff = metrics.teamBuff, teamBonus = metrics.teamBonus, attackRate = metrics.attackRate,
+                    specialRate = metrics.specialRate, tempo = (metrics.attackRate or 0) + (metrics.specialRate or 0),
+                    speedBonus = metrics.speedBonus, teamUps = metrics.teamUpCount,
+                },
+            }
+        end,
+        setTeamStrategy = function(modeId)
+            if not Strategy.modes[modeId] then return false, "unknown strategy mode" end
+            setOption("TeamStrategyMode", modeId)
+            State.lastStrategyMode = modeId
+            task.spawn(runTeamAnalysis)
+            return true, Strategy.mode(modeId).label
+        end,
         analyzeGear = runGearAnalysis,
         analyzeCrests = runCrestAnalysis,
         analyzePet = function()
@@ -4455,11 +5615,19 @@ HUB_ENV.PixelLegendsHub = {
         smartRollCrest = function() local s = getState(); if not s then return false, "no state" end; return rollSmartCrest(s) end,
         refresh = function() refreshHubUI(true) end,
         info = function() return {
+            strategyMode = Strategy.modeId(), strategyLabel = Strategy.mode().label,
             recommendedTeam = copyList(State.lastRecommendedTeam), recommendedScore = State.lastRecommendedScore,
+            recommendedIndex = State.lastRecommendedIndex,
             teamExplanation = State.lastTeamExplanation, gearSummary = State.lastGearSummary, crestSummary = State.lastCrestSummary,
+            futureTeam = copyList(State.lastFutureTeam), futureExplanation = State.lastFutureTeamExplanation,
+            futureScore = State.lastFutureScore, futureIndex = State.lastFutureIndex,
+            futureLiveIndex = State.lastFutureLiveIndex, futurePlanApplied = State.lastFuturePlanApplied,
+            futurePlanSkipped = State.lastFuturePlanSkipped,
         } end,
     },
 }
+if type(HUB_ENV.__PixelLegendsHubStoppers) ~= "table" then HUB_ENV.__PixelLegendsHubStoppers = {} end
+HUB_ENV.__PixelLegendsHubStoppers[#HUB_ENV.__PixelLegendsHubStoppers + 1] = stopHub
 
 local battleRemote = Remotes:FindFirstChild("Battle")
 if battleRemote and battleRemote:IsA("RemoteEvent") then
