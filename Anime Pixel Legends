@@ -55,6 +55,34 @@ local Story = require(Shared:WaitForChild("Story", 20))
 local ServerClock = require(Shared:WaitForChild("ServerClock", 20))
 local Balance = require(Shared:WaitForChild("Balance", 20))
 
+-- Optional modules. They are feature-detected at runtime so a game update
+-- cannot stop the hub from loading; the dependent button/worker reports that
+-- the feature is unavailable instead.
+local function optionalShared(name)
+    local ok, mod = pcall(function() return require(Shared:WaitForChild(name, 5)) end)
+    return ok and mod or nil
+end
+local Raid = optionalShared("Raid")
+local Pixelmas = optionalShared("Pixelmas")
+local Tavern = optionalShared("Tavern")
+local WorldBoss = optionalShared("WorldBoss")
+local BossRush = optionalShared("BossRush")
+local RaidClient = nil
+pcall(function()
+    local mod = require(RS:WaitForChild("Client"):WaitForChild("Screens"):WaitForChild("RaidUI", 5))
+    if type(mod) == "table" then RaidClient = mod end
+end)
+local StoryClient = nil
+pcall(function()
+    local mod = require(RS:WaitForChild("Client"):WaitForChild("Screens"):WaitForChild("StoryUI", 5))
+    if type(mod) == "table" then StoryClient = mod end
+end)
+local BossRushClient = nil
+pcall(function()
+    local mod = require(RS:WaitForChild("Client"):WaitForChild("Screens"):WaitForChild("BossRushUI", 5))
+    if type(mod) == "table" then BossRushClient = mod end
+end)
+
 local HUB_ENV = (typeof(getgenv) == "function" and getgenv()) or _G
 local OPTIONS_FILE = "AnimePixelLegendsHub_options.json"
 local LOG_FILE = "AnimePixelLegendsHub.log"
@@ -85,6 +113,8 @@ local DEFAULT_CONFIG = {
     ReforgeTargetGrade = "S",  -- D, C, B, A, S, or X (perfect)
     ReforgeMaxAttempts = 50,
     ReforgeOreReserve = 100,
+    ReforgePersistentAuto = false, -- keep reforging goals and resume when ore is earned
+    ReforgePersistentScope = "All", -- "All" equipped pieces or "Selected" only
     -- Rolling tab: automatic crest rolls.
     CrestStopRarity = "Legendary",
     CrestMaxRolls = 20,
@@ -93,10 +123,18 @@ local DEFAULT_CONFIG = {
     CrestBestInRarity = false, -- roll until this character's single best crest of the target rarity
     CrestRollAllTeam = false,  -- run the roller for every active-team character one after another
     CrestPersistentAuto = true, -- keep auto crest goals running/resuming even while earning tokens
+    -- Bosses & Raids: automatic raid / event boss farming.
+    AutoRaidBoss = false,
+    RaidBoss = "auto",         -- "auto" or a boss key from Raid.List
+    AutoEventBosses = false,   -- Krampus / event bosses
+    RaidDifficulty = 0,        -- 0 = auto by recommended power; otherwise 1..difficulty count
     -- Summon tab: auto summon on a live limited/special banner (gems only).
     AutoSummonBanner = "",
     AutoSummonTarget = "featured_or_secret",
     AutoSummonCount = 1,
+    AutoSummonTier = "normal", -- normal / gold / diamond / any tier added by the game
+    AutoSummonPersistent = false,
+    AutoSummonDoneSig = "",    -- persistent goal reached for this banner+tier+target
     AutoSummonMaxGems = 5000,
     AutoSummonGemReserve = 0,
     AutoRewards = true,   -- only claims free claims, never spends currency
@@ -136,8 +174,11 @@ local function loadConfig()
             if type(v) == "number" then
                 if v == v and v ~= math.huge and v ~= -math.huge then CONFIG[k] = v end
             elseif type(v) == "string" then
-                CONFIG[k] = tostring(v):sub(1, 64)
-                if k == "ModePresets" then CONFIG[k] = tostring(v):sub(1, 20000) end
+                local maxLen = 64
+                if k == "ModePresets" then maxLen = 20000
+                elseif k == "WebhookUrl" then maxLen = 1024
+                elseif k == "AutoSummonDoneSig" then maxLen = 512 end
+                CONFIG[k] = tostring(v):sub(1, maxLen)
             else
                 CONFIG[k] = v
             end
@@ -176,7 +217,7 @@ end
 if JAH_HUB_SAFE_START then
     SAFE_START_SNAPSHOT = {}
     for k, v in pairs(CONFIG) do SAFE_START_SNAPSHOT[k] = v end
-    for _, k in ipairs({ "AutoStoryFarm", "AutoBestCharacters", "AutoBestGear", "AutoUseScrolls", "AutoAwaken", "AutoApplyDupes", "AutoHatchEggs", "AutoLimitBreakGear", "CrestPersistentAuto", "AutoRewards", "AutoBattle" }) do
+    for _, k in ipairs({ "AutoStoryFarm", "AutoBestCharacters", "AutoBestGear", "AutoUseScrolls", "AutoAwaken", "AutoApplyDupes", "AutoHatchEggs", "AutoLimitBreakGear", "CrestPersistentAuto", "ReforgePersistentAuto", "AutoRaidBoss", "AutoEventBosses", "AutoSummonPersistent", "AutoRewards", "AutoBattle" }) do
         CONFIG[k] = false
     end
 end
@@ -211,9 +252,11 @@ local State = {
     lastReforgeStatus = "Ready. Choose gear and a target grade, then press Auto reforge stats.",
     lastCrestRollStatus = "Ready. Choose a target rarity, then press Auto crest roll.",
     autoReforge = nil,
+    reforgePersistent = { active = false, stopRequested = true, nextAt = 0, busy = false, lastReason = "" },
     autoCrest = nil,
     autoCrestBatch = nil,
     autoSummon = nil,
+    summonPersistent = { active = false, stopRequested = true, nextAt = 0 },
     lastAutoSummonStatus = "Ready. Pick a live special banner and press Start auto summon — gems only.",
     storyChain = { pendingAt = nil, pendingDiff = nil, verifyAt = nil, pendingRetry = false, lastAdvanceAt = 0, lastReason = nil, consecutiveDefeats = 0, training = false },
     autoLoadout = { nextTeamAt = 0, nextGearAt = 0, lastTeam = {}, lastGearAt = 0 },
@@ -223,6 +266,8 @@ local State = {
     hatchState = { busy = false, nextAt = 0 },
     lastHatchStatus = "Auto hatch eggs is off.",
     crestPersistent = { active = false, stopRequested = true, nextAt = 0 },
+    raidAutoState = { active = false, busy = false, nextAt = 0, inRaid = false, ownedPartyId = nil, nextKind = "raid", lastMessage = "", lastLogAt = 0 },
+    lastRaidStatus = "Auto raid is off. Enable Auto raid boss or Auto event boss (Krampus) to farm.",
     awakenState = { busy = false, nextAt = 0 },
     lastAwakenStatus = "Auto awaken is off.",
     dupeState = { busy = false, nextAt = 0 },
@@ -230,6 +275,16 @@ local State = {
     gearBreakState = { busy = false, nextAt = 0 },
     lastGearBreakStatus = "Auto gear limit break is off.",
 }
+
+-- Older builds stored every string option as at most 64 characters, which
+-- silently truncated Discord webhook URLs. Detect the already-damaged value so
+-- the new, longer save limit cannot hide the fact that the URL must be pasted
+-- again once. (Discord webhook URLs are normally much longer than 64 chars.)
+if type(CONFIG.WebhookUrl) == "string" and #CONFIG.WebhookUrl == 64
+    and string.find(string.lower(CONFIG.WebhookUrl), "discord.com/api/webhooks/", 1, true) then
+    State.lastWebhookStatus = "Saved webhook URL appears truncated (64 chars). Re-enter the complete URL on the Webhook tab."
+    log("webhook URL appears truncated (64 chars); re-enter the complete URL.")
+end
 
 local function copyList(list)
     local out = {}
@@ -266,6 +321,13 @@ local function fmt(n)
         return string.format("%.1f", n)
     end
     return tostring(math.floor(n))
+end
+
+local function durationText(seconds)
+    local sec = math.max(0, math.floor(tonumber(seconds) or 0))
+    if sec >= 3600 then return string.format("%dh %02dm", sec // 3600, (sec % 3600) // 60) end
+    if sec >= 60 then return string.format("%dm %02ds", sec // 60, sec % 60) end
+    return tostring(sec) .. "s"
 end
 
 local function safeCall(fn, ...)
@@ -318,6 +380,46 @@ local function ownedKeys(s)
     end
     table.sort(out)
     return out
+end
+
+local function isAway(s, id)
+    if Tavern and type(Tavern.IsAway) == "function" then
+        local ok, away = pcall(Tavern.IsAway, s, id)
+        return ok and away == true
+    end
+    return false
+end
+
+local function availableOwnedKeys(s)
+    local out = {}
+    for _, id in ipairs(ownedKeys(s)) do
+        if not isAway(s, id) then out[#out + 1] = id end
+    end
+    return out
+end
+
+local function gearSlotCount(s)
+    local n = tonumber(Meta.GearSlots) or 2
+    if type(s) == "table" and type(s.equip) == "table" then
+        for _, arr in pairs(s.equip) do
+            if type(arr) == "table" then
+                for k in pairs(arr) do
+                    if type(k) == "number" and k > n then n = k end
+                end
+            end
+        end
+    end
+    return math.clamp(math.floor(n), 1, 8)
+end
+
+local function storyMaxStage()
+    return math.max(1, math.min(999, math.floor(tonumber(Story.Count) or 65)))
+end
+
+local function pendingGearId(s)
+    local p = type(s) == "table" and s.smithPending or nil
+    if type(p) ~= "table" then return nil end
+    return p.id or p.gearId or p.k
 end
 
 local function unitPower(s, id)
@@ -443,7 +545,8 @@ local function explainTeam(s, team, score, baseline, opts)
     for e, n in pairs(elemCount) do elemParts[#elemParts + 1] = e .. " x" .. n end
     table.sort(roleParts); table.sort(elemParts)
     local lines = {}
-    lines[#lines + 1] = (opts.heading or "Recommended team") .. " — official team power " .. fmt(score) .. " (+" .. fmt(math.max(0, score - baseline)) .. " vs " .. (opts.baselineLabel or "current") .. ")."
+    local scoreLabel = opts.projected and "projected team power" or "current team power"
+    lines[#lines + 1] = (opts.heading or "Recommended team") .. " — " .. scoreLabel .. " " .. fmt(score) .. " (+" .. fmt(math.max(0, score - baseline)) .. " vs " .. (opts.baselineLabel or "current") .. ")."
     if opts.note then lines[#lines + 1] = opts.note end
     local front = math.min(tonumber(Defs.FrontSlots) or 2, #arranged)
     for i, id in ipairs(arranged) do
@@ -473,7 +576,8 @@ local function explainTeam(s, team, score, baseline, opts)
 end
 
 local function computeBestTeam(s, exhaustive)
-    local ids = ownedKeys(s)
+    local ids = availableOwnedKeys(s)
+    if #ids == 0 then ids = ownedKeys(s) end
     if #ids == 0 then return {}, 0 end
     local ranked = {}
     for _, id in ipairs(ids) do
@@ -484,9 +588,13 @@ local function computeBestTeam(s, exhaustive)
         return tostring(a.id) < tostring(b.id)
     end)
     local pool, seen, roleTaken = {}, {}, {}
+    local poolCap = exhaustive and 18 or 16
     local function add(id)
-        if id and not seen[id] then seen[id] = true; pool[#pool + 1] = id end
+        if not id or seen[id] or isAway(s, id) or #pool >= poolCap then return end
+        seen[id] = true
+        pool[#pool + 1] = id
     end
+    local current = (s.team and #s.team > 0) and copyList(s.team) or {}
     -- Keep the combination search small enough for a live game thread. The
     -- projected search gets a few extra candidates, but never brute-forces all
     -- owned heroes (52 heroes would be 270k four-hero teams and freeze Roblox).
@@ -495,25 +603,36 @@ local function computeBestTeam(s, exhaustive)
     for _, r in ipairs(ranked) do
         if not roleTaken[r.role] then roleTaken[r.role] = true; add(r.id) end
     end
+    -- Keep current team members in the pool so a new hero can be combined
+    -- with an existing formation member who is not in the individual top list.
+    for _, id in ipairs(current) do add(id) end
     local maxSize = math.min(tonumber(Defs.TeamSize) or 4, #pool)
     if maxSize <= 0 then maxSize = math.min(4, #pool) end
-    local current = (s.team and #s.team > 0) and copyList(s.team) or {}
     local best, bestScore = current, (#current > 0) and teamPowerOf(s, current) or 0
     local n = #pool
+    local evalCap = 6000
+    local evaluations = 0
     local function evaluate(team)
+        evaluations = evaluations + 1
         local sc = teamPowerOf(s, team)
         if sc > bestScore + 0.01 then bestScore = sc; best = copyList(team) end
     end
-    if maxSize >= 4 and n >= 4 then
-        for a = 1, n - 3 do
-            for b = a + 1, n - 2 do
-                for c = b + 1, n - 1 do
-                    for d = c + 1, n do evaluate({ pool[a], pool[b], pool[c], pool[d] }) end
-                end
+    if maxSize > 0 and n >= maxSize then
+        local picked = {}
+        local function choose(start, left)
+            if left == 0 then evaluate(copyList(picked)); return end
+            if evaluations >= evalCap then return end
+            local last = n - left + 1
+            for i = start, last do
+                picked[#picked + 1] = pool[i]
+                choose(i + 1, left - 1)
+                picked[#picked] = nil
+                if evaluations >= evalCap then return end
             end
         end
+        choose(1, maxSize)
     else
-        evaluate(pool)
+        evaluate(copyList(pool))
     end
     local arranged, records = arrangeTeam(s, best)
     return arranged, bestScore, records
@@ -531,17 +650,20 @@ local function buildProjectedState(s)
     for _, id in ipairs(ownedKeys(s)) do
         sim.evo[id] = true
         local okL, _, cap = pcall(Defs.LevelOf, sim, id)
-        sim.lv[id] = okL and tonumber(cap) or 80
+        sim.lv[id] = okL and tonumber(cap) or (tonumber(Balance.LevelCap(true)) or 80)
         sim.owned[id] = maxGrade
     end
-    -- Reference loadouts = the actual accessory pairs worn by the current team.
-    -- Every owned character is projected with equivalent copies of whichever
-    -- current pair is best for them at full stats. No live gear is duplicated.
+    -- Reference loadouts = the actual equipped gear sets worn by the current
+    -- team. Every owned character is projected with equivalent copies of
+    -- whichever current set is best for them at full stats. No live gear is
+    -- duplicated. Slot count comes from the live Meta module.
+    local slotCount = gearSlotCount(s)
     local refs = {}
     for _, unit in ipairs(s.team or {}) do
         local arr = s.equip and s.equip[unit]
         if type(arr) == "table" then
-            local pair = { arr[1] or "", arr[2] or "" }
+            local pair = {}
+            for slot = 1, slotCount do pair[slot] = arr[slot] or "" end
             local valid = false
             for _, gid in ipairs(pair) do if gid ~= "" and s.gear and s.gear[gid] then valid = true end end
             if valid then refs[#refs + 1] = { source = unit, gear = pair } end
@@ -557,7 +679,7 @@ local function buildProjectedState(s)
                 if okS then local okP, power = pcall(Meta.Power, st); p = okP and tonumber(power) or 0 end
                 if p > bestPower then bestPower, bestPair = p, copyList(ref.gear) end
             end
-            sim.equip[id] = bestPair or { "", "" }
+            sim.equip[id] = bestPair or {}
         end
     end
     local refLabels = {}
@@ -578,15 +700,18 @@ local function buildProjectedState(s)
 end
 
 local function futureProjectionText(sim, team, score, baseline, info)
-    local note = string.format("Projection assumes every hero at max level, awakened, max duplicate grade (+%.0f%% per grade), and wearing equivalent copies of the best current-team accessory pair for their role. Gear, level, awakening, grade, passive and team-up/aura contributions are recalculated for the projected team. Your current pet, bond and bound crest are kept (not invented/maxed). This is a forecast, not current power.", 8 * (info.maxGrade or 5))
-    local text = explainTeam(sim, team, score, baseline, { heading = "FUTURE TEAM — fully upgraded potential", baselineLabel = "a fully-built current lineup", note = note })
+    local maxGrade = tonumber(info.maxGrade) or tonumber(Balance.MaxGrade) or 5
+    local stepPct = (tonumber(Balance.GradeStep) or 0.08) * 100
+    local totalPct = stepPct * maxGrade
+    local note = string.format("HYPOTHETICAL FORECAST: assumes every hero is at max level, awakened and max duplicate grade (+%.0f%% per grade, +%.0f%% total at grade %d), and wears equivalent copies of the best current-team equipped gear set for their role. Gear, level, awakening, grade, passive and team-up/aura contributions are recalculated for the projected team. Your current pet, bond and bound crest are kept (not invented/maxed). This is not current power and cannot be applied as-is.", stepPct, totalPct, maxGrade)
+    local text = explainTeam(sim, team, score, baseline, { heading = "FUTURE TEAM — fully upgraded potential", baselineLabel = "a fully-built current lineup", note = note, projected = true })
     local soloSum = 0
     for _, id in ipairs(team) do
         local okS, st = pcall(Meta.FighterStats, sim, id)
         if okS then local okP, p = pcall(Meta.Power, st); soloSum = soloSum + (okP and tonumber(p) or 0) end
     end
     local teamUplift = score - soloSum
-    return text .. string.format("\n\nTeam-up / team-aura uplift included: %+d TeamPower (team total %s vs sum of individual powers %s).", math.floor(teamUplift + 0.5), fmt(score), fmt(soloSum)) .. "\n\nCurrent-team accessory benchmarks used for the copies:\n" .. (info.refText ~= "" and info.refText or "none equipped") .. "\n\nTOP OWNED CHARACTERS AT FULL BUILD (individual projected power)"
+    return text .. string.format("\n\nTeam-up / team-aura uplift included: %+d TeamPower (projected team total %s vs sum of individual projected powers %s).", math.floor(teamUplift + 0.5), fmt(score), fmt(soloSum)) .. "\n\nCurrent-team equipped gear sets used for the copies:\n" .. (info.refText ~= "" and info.refText or "none equipped") .. "\n\nTOP OWNED CHARACTERS AT FULL BUILD (individual projected power)"
 end
 
 local function requestTeam(team)
@@ -626,7 +751,8 @@ end
 local function computeGearPlan(s)
     local baseEq = copyEquipMap(s.equip)
     local bestEq = copyEquipMap(baseEq)
-    local smithLock = type(s.smithPending) == "table" and s.smithPending.id or nil
+    local smithLock = pendingGearId(s)
+    local slots = gearSlotCount(s)
     local gearIds = {}
     for gid in pairs(s.gear or {}) do gearIds[#gearIds + 1] = gid end
     table.sort(gearIds)
@@ -637,21 +763,27 @@ local function computeGearPlan(s)
         local d = gearDef(s.gear and s.gear[gid])
         return d and tostring(d.name or "") or ""
     end
+    local function sameNameElsewhere(eq, unit, slot, gname)
+        if gname == "" then return false end
+        for otherSlot = 1, slots do
+            if otherSlot ~= slot and nameIn(eq, unit, otherSlot) == gname then return true end
+        end
+        return false
+    end
     local baseScore = gearPowerWith(s, bestEq)
     local bestScore, passes = baseScore, 0
     while passes < 16 do
         local chosen, chosenScore = nil, bestScore
         for _, unit in ipairs(team) do
-            for slot = 1, 2 do
+            for slot = 1, slots do
                 local current = bestEq[unit] and bestEq[unit][slot] or ""
-                if current == "" or current ~= smithLock then
-                    local otherName = nameIn(bestEq, unit, slot == 1 and 2 or 1)
+                if current ~= smithLock then
                     for _, gid in ipairs(gearIds) do
                         if gid ~= current and gid ~= smithLock then
                             local g = s.gear[gid]
                             local d = gearDef(g)
                             local gname = d and tostring(d.name or "") or ""
-                            if g and d and (gname == "" or gname ~= otherName) then
+                            if g and d and not sameNameElsewhere(bestEq, unit, slot, gname) then
                                 local ne = copyEquipMap(bestEq)
                                 for _, arr in pairs(ne) do
                                     for k, v in pairs(arr) do if v == gid then arr[k] = "" end end
@@ -672,7 +804,7 @@ local function computeGearPlan(s)
     end
     local changes = {}
     for _, unit in ipairs(team) do
-        for slot = 1, 2 do
+        for slot = 1, slots do
             local old = baseEq[unit] and baseEq[unit][slot] or ""
             local new = bestEq[unit] and bestEq[unit][slot] or ""
             if old ~= new then changes[#changes + 1] = { unit = unit, slot = slot, from = old, to = new } end
@@ -702,11 +834,12 @@ local function applyGearPlan(s, plan)
     local gearRemote = remote("Gear")
     if not gearRemote then return false, "Gear remote missing" end
     local okCount, fail = 0, nil
+    local slots = gearSlotCount(s)
     local function isChanged(unit, slot)
         for _, c in ipairs(plan.changes) do if c.unit == unit and c.slot == slot then return c end end
     end
     for _, unit in ipairs(s.team or {}) do
-        for slot = 1, 2 do
+        for slot = 1, slots do
             local ch = isChanged(unit, slot)
             if ch and ch.from ~= "" then
                 local good, res = pcall(function() return gearRemote:InvokeServer("unequip", unit, slot) end)
@@ -760,10 +893,6 @@ local function autoLoadoutTick(s)
         State.lastAutoLoadoutStatus = "Waiting for a safe moment between battles (SetTeam can restart an active wave)."
         return
     end
-    if (State.autoReforge and State.autoReforge.active) or (State.autoReforgeBatch and State.autoReforgeBatch.active) then
-        State.lastAutoLoadoutStatus = "Paused while auto reforge is running."
-        return
-    end
     if CONFIG.AutoBestCharacters and os.clock() >= (al.nextTeamAt or 0) and not State.busy.team then
         State.busy.team = true
         local ok, err = pcall(function()
@@ -781,27 +910,32 @@ local function autoLoadoutTick(s)
             State.lastFutureScore = futureScore
             State.lastFutureBaseline = futureBaseline
             State.lastFutureReference = info.refText
+            -- "Analyze best team" always describes the real, current-strength
+            -- team. The future projection lives in its own card. If Think ahead
+            -- is ON, select the future-potential MEMBERS but use the live-state
+            -- formation order for the actual SetTeam call.
+            local applyTeam, applyScore = arranged, score
             if CONFIG.AutoLongTermPlanning then
-                arranged, score = futureTeam, futureScore
-                State.lastTeamExplanation = futureExplanation
-                State.lastAutoLoadoutStatus = "Best-character auto is using the FUTURE (fully-upgraded) projection."
-            else
-                State.lastTeamExplanation = currentExplanation
+                if #futureTeam > 0 then
+                    applyTeam = arrangeTeam(s, futureTeam)
+                    applyScore = teamPowerOf(s, applyTeam)
+                end
             end
-            State.lastRecommendedTeam = arranged
-            State.lastRecommendedScore = score
+            State.lastTeamExplanation = currentExplanation
+            State.lastRecommendedTeam = applyTeam
+            State.lastRecommendedScore = applyScore
             State.lastCurrentScore = baseline
-            if sameTeam(s.team or {}, arranged) then
+            if sameTeam(s.team or {}, applyTeam) then
                 State.lastAutoLoadoutStatus = "Best-character auto: current team already matches the " .. (CONFIG.AutoLongTermPlanning and "best fully-upgraded potential lineup." or "best current TeamPower lineup.")
                 al.nextTeamAt = os.clock() + 30
             else
-                local sent = requestTeam(arranged)
+                local sent = requestTeam(applyTeam)
                 if sent then
-                    al.lastTeam = copyList(arranged)
+                    al.lastTeam = copyList(applyTeam)
                     al.nextTeamAt = os.clock() + 25
                     al.nextGearAt = os.clock() + 3
-                    State.lastAutoLoadoutStatus = "Auto equipped best characters: " .. table.concat(arranged, ", ") .. string.format(" (%s, TeamPower %s).", CONFIG.AutoLongTermPlanning and "future potential" or "current power", fmt(score))
-                    log("auto loadout team: %s power=%s", table.concat(arranged, ","), fmt(score))
+                    State.lastAutoLoadoutStatus = "Auto equipped best characters: " .. table.concat(applyTeam, ", ") .. string.format(" (live TeamPower %s%s).", fmt(applyScore), CONFIG.AutoLongTermPlanning and (", projected future " .. fmt(futureScore)) or "")
+                    log("auto loadout team: %s livePower=%s projectedFuture=%s", table.concat(applyTeam, ","), fmt(applyScore), fmt(futureScore))
                 else
                     State.lastAutoLoadoutStatus = "Auto team equip failed to send; retrying shortly."
                     al.nextTeamAt = os.clock() + 10
@@ -812,7 +946,11 @@ local function autoLoadoutTick(s)
         if not ok then log("auto loadout team error: %s", tostring(err)); State.lastAutoLoadoutStatus = "Auto team check error: " .. tostring(err); al.nextTeamAt = os.clock() + 15 end
         if State.lastAutoLoadoutStatus:find("Auto equipped best characters", 1, true) then return end
     end
-    if CONFIG.AutoBestGear and os.clock() >= (al.nextGearAt or 0) and not State.busy.gear then
+    local reforgeBusy = (State.autoReforge and State.autoReforge.active) or (State.autoReforgeBatch and State.autoReforgeBatch.active)
+    if CONFIG.AutoBestGear and (CONFIG.ReforgePersistentAuto or reforgeBusy) then
+        State.lastAutoLoadoutStatus = "Auto gear optimization paused while auto / persistent reforge owns the gear."
+        al.nextGearAt = os.clock() + 10
+    elseif CONFIG.AutoBestGear and os.clock() >= (al.nextGearAt or 0) and not State.busy.gear then
         if s.smithPending then
             State.lastAutoLoadoutStatus = "Auto best swords/gear paused: resolve the pending reforge first."
             al.nextGearAt = os.clock() + 30
@@ -1131,7 +1269,7 @@ local function describeCrests(rows)
     local s = getState()
     lines[#lines + 1] = ""
     lines[#lines + 1] = string.format("Crest tokens: %s | Pity: %s / %s", tostring(s and s.crestTokens or 0), tostring(s and s.crestPity or 0), tostring(Crests.Pity or "?"))
-    lines[#lines + 1] = "A roll costs 1 token. A new crest may be worse; the smart roll keeps the old crest unless the replacement raises TeamPower. Treat the preview as theory — passives and caps can change the gain."
+    lines[#lines + 1] = string.format("A roll costs %s token(s). A new crest may be worse; the smart roll keeps the old crest unless the replacement raises TeamPower. Treat the preview as theory — passives and caps can change the gain.", tostring(Crests.RollCost or 1))
     return table.concat(lines, "\n")
 end
 
@@ -1184,19 +1322,20 @@ end
 
 local function pendingReforgeInfo(s)
     local p = s and s.smithPending
-    if type(p) ~= "table" or type(p.id) ~= "string" or type(p.s) ~= "table" then return nil end
-    local g = s.gear and s.gear[p.id]
+    local pid = pendingGearId(s)
+    if type(p) ~= "table" or type(pid) ~= "string" or type(p.s) ~= "table" then return nil end
+    local g = s.gear and s.gear[pid]
     if type(g) ~= "table" then return nil end
     local np = table.clone(g)
     np.s = p.s
     local sim = table.clone(s)
     sim.gear = table.clone(s.gear)
-    sim.gear[p.id] = np
+    sim.gear[pid] = np
     local okP, newPower = pcall(Meta.TeamPower, sim)
     local oldPower = getTeamPower(s)
     local d = gearDef(g)
     return {
-        id = p.id, name = d and tostring(d.name or p.id) or tostring(p.id), rarity = g.r, level = g.l or 0,
+        id = pid, name = d and tostring(d.name or pid) or tostring(pid), rarity = g.r, level = g.l or 0,
         oldGrade = gradeText(g), newGrade = gradeText(np),
         oldQuality = qualityPercent(g), newQuality = qualityPercent(np),
         oldPower = oldPower, newPower = okP and tonumber(newPower) or oldPower,
@@ -1242,7 +1381,8 @@ local REFORGE_GRADE_VALUES = { "D", "C", "B", "A", "S", "X" }
 
 local function defaultGearForReforge(s)
     if CONFIG.ReforgeGearId ~= "" and s.gear and s.gear[CONFIG.ReforgeGearId] then return CONFIG.ReforgeGearId end
-    if s.smithPending and s.smithPending.id and s.gear and s.gear[s.smithPending.id] then return s.smithPending.id end
+    local pendingId = pendingGearId(s)
+    if pendingId and s.gear and s.gear[pendingId] then return pendingId end
     local bestId, bestScore = nil, -1
     for gid, g in pairs(s.gear or {}) do
         local d = gearDef(g)
@@ -1321,7 +1461,7 @@ local function describeSelectedGear(s, gid)
         string.format("Roll grade: %s — %d%% average stat quality.", grade, q),
         "Grade is the average roll quality, not item level: D below 20%, C 20%+, B 45%+, A 70%+, S 90%+, X = every stat maxed. Upgrades raise stats but do not change the grade.",
     }
-    if s.smithPending and s.smithPending.id == gid then
+    if pendingGearId(s) == gid then
         lines[#lines + 1] = "This piece has an unpaid reroll waiting. Use Take New or Keep Old above before auto rolling."
     elseif currentDef and currentDef.x then
         lines[#lines + 1] = "This is already a perfect X roll — pick another piece to reforge."
@@ -1336,13 +1476,15 @@ local function describeSelectedGear(s, gid)
     return table.concat(lines, "\n")
 end
 
-local function startAutoReforge(fromBatch)
-    if State.autoReforgeBatch and State.autoReforgeBatch.active and not fromBatch then return false, "All-equipped reforge is already running." end
+local function startAutoReforge(fromBatch, opts)
+    opts = opts or {}
+    if not opts.persistent and State.autoReforgeBatch and State.autoReforgeBatch.active and not fromBatch then return false, "All-equipped reforge is already running." end
+    if CONFIG.ReforgePersistentAuto and not opts.persistent and not fromBatch then return false, "Persistent auto reforge is ON. Use its Stop button or turn its toggle OFF first." end
     local running = State.autoReforge
     if running and running.active then return false, "Auto reforge is already running." end
     local s = getState()
     if not s then return false, "PlayerData not loaded." end
-    local gearId = CONFIG.ReforgeGearId
+    local gearId = opts.gearId or CONFIG.ReforgeGearId
     if gearId == "" or not s.gear or not s.gear[gearId] then gearId = defaultGearForReforge(s) end
     local g = gearId and s.gear and s.gear[gearId]
     if not g or not Equip.Is(g) then return false, "Choose a valid piece of gear first." end
@@ -1351,7 +1493,7 @@ local function startAutoReforge(fromBatch)
         setTextNow("reforgeStatus", State.lastReforgeStatus)
         return false, State.lastReforgeStatus
     end
-    local target = tostring(CONFIG.ReforgeTargetGrade or "S")
+    local target = tostring(opts.target or CONFIG.ReforgeTargetGrade or "S")
     local targetDef = Equip.GradeById(target)
     if not targetDef then return false, "Invalid target grade." end
     local current = Equip.Grade(g)
@@ -1367,75 +1509,89 @@ local function startAutoReforge(fromBatch)
         return false, State.lastReforgeStatus
     end
     local cost = (Meta.ReforgeCostOf(g).ore or 0)
-    local maxAttempts = math.clamp(math.floor(tonumber(CONFIG.ReforgeMaxAttempts) or 50), 1, 500)
-    local reserve = math.max(0, math.floor(tonumber(CONFIG.ReforgeOreReserve) or 0))
-    local oreLeft = tonumber(s.ore) or 0
+    local maxAttempts = math.clamp(math.floor(tonumber(opts.attemptLimit or CONFIG.ReforgeMaxAttempts) or 50), 1, 500)
+    local reserve = math.max(0, math.floor(tonumber(opts.reserve or CONFIG.ReforgeOreReserve) or 0))
+    local oreNow = tonumber(s.ore) or 0
     if cost <= 0 then return false, "Reforge cost unavailable." end
-    if oreLeft - cost < reserve then
-        State.lastReforgeStatus = string.format("Not enough ore after reserve. Need %s ore per roll + reserve %s; have %s.", fmt(cost), fmt(reserve), fmt(oreLeft))
+    if oreNow - cost < reserve then
+        State.lastReforgeStatus = string.format("Not enough ore after reserve. Need %s ore per roll + reserve %s; have %s.", fmt(cost), fmt(reserve), fmt(oreNow))
         setTextNow("reforgeStatus", State.lastReforgeStatus)
         return false, State.lastReforgeStatus
     end
-    local run = { active = true, stopRequested = false, gearId = gearId, gearName = tostring((gearDef(g) or {}).name or gearId), target = target, maxAttempts = maxAttempts, count = 0, oreSpent = 0, kept = 0, cost = cost, reserve = reserve, startedAt = os.clock() }
+    local run = { active = true, stopRequested = false, gearId = gearId, gearName = tostring((gearDef(g) or {}).name or gearId), target = target, maxAttempts = maxAttempts, count = 0, oreSpent = 0, kept = 0, cost = cost, reserve = reserve, persistent = opts.persistent == true, startedAt = os.clock() }
     State.autoReforge = run
     State.lastReforgeStatus = string.format("Auto reforge starting: %s · %s ore each · stop at tier %s+ or after %d attempts · reserve %s ore", run.gearName, fmt(cost), target, maxAttempts, fmt(reserve))
     setTextNow("reforgeStatus", State.lastReforgeStatus)
-    log("auto reforge start %s gear=%s target=%s max=%d reserve=%d", run.gearName, gearId, target, maxAttempts, reserve)
+    log("auto reforge start %s gear=%s target=%s max=%d reserve=%d persistent=%s", run.gearName, gearId, target, maxAttempts, reserve, tostring(run.persistent))
     task.spawn(function()
+        local finished = false
         local function finish(msg, isSuccess)
+            if finished then return end
+            finished = true
             run.active = false
             run.finishedAt = os.clock()
+            if type(State.reforgePersistent) == "table" then State.reforgePersistent.nextAt = os.clock() end
             State.lastReforgeStatus = msg
             setTextNow("reforgeStatus", msg)
             if type(State.refreshGearChoices) == "function" then pcall(State.refreshGearChoices) end
             log("auto reforge end: %s", msg)
         end
-        while run.active and not run.stopRequested and run.count < maxAttempts do
-            local st = getState()
-            local piece = st and st.gear and st.gear[gearId]
-            if not piece then finish("Stopped: the chosen gear is no longer in the bag.", false); return end
-            if st.smithPending then finish("Stopped: another reforge is pending. Choose Take New or Keep Old first.", false); return end
-            if oreLeft - cost < reserve then
-                finish(string.format("Stopped after %d roll(s): ore reserve reached (%s reserved). Spent %s ore.", run.count, fmt(reserve), fmt(run.oreSpent)), false)
-                return
-            end
-            local ok, res
-            local g = remote("Gear")
-            if not g then finish("Stopped: Gear remote missing.", false); return end
-            ok, res = pcall(function() return g:InvokeServer("autoreforge", { gearId, target }) end)
-            if not ok or type(res) ~= "table" or res.ok ~= true then
-                finish("Reforge refused: " .. tostring(type(res) == "table" and (res.msg or res.error) or res), false); return
-            end
-            local ex = res.extra
-            if type(ex) ~= "table" then finish("Stopped: server returned no autoreforge data.", false); return end
-            run.count = run.count + 1
-            local spent = tonumber(ex.ore) or cost
-            run.oreSpent = run.oreSpent + spent
-            oreLeft = math.max(0, oreLeft - spent)
-            if ex.better then run.kept = run.kept + 1 end
-            local gradeNow = type(ex.grade) == "table" and tostring(ex.grade.id or "?") or tostring(ex.grade or "?")
-            run.lastGrade = gradeNow
-            State.lastReforgeStatus = string.format("Auto reforge running: %s — roll %d / %d — current returned tier %s%s — ore spent %s — better rolls kept %d — reserve %s", run.gearName, run.count, maxAttempts, gradeNow, ex.pity and " (PITY)" or "", fmt(run.oreSpent), run.kept, fmt(reserve))
-            setTextNow("reforgeStatus", State.lastReforgeStatus)
-            if ex.hit then
+        local okW, errW = pcall(function()
+            while run.active and not run.stopRequested and run.count < maxAttempts do
+                local st = getState()
+                local piece = st and st.gear and st.gear[gearId]
+                if not piece then finish("Stopped: the chosen gear is no longer in the bag.", false); return end
+                if st.smithPending then finish("Stopped: another reforge is pending. Choose Take New or Keep Old first.", false); return end
+                -- Always read authoritative ore before every roll. Ore can be
+                -- earned while rolling, and other systems may spend it too.
+                local okC, costInfo = pcall(Meta.ReforgeCostOf, piece)
+                local liveCost = okC and type(costInfo) == "table" and tonumber(costInfo.ore) or nil
+                if not liveCost or liveCost <= 0 then finish("Stopped: reforge cost unavailable.", false); return end
+                run.cost = liveCost
+                local haveOre = tonumber(st.ore) or 0
+                if haveOre - liveCost < reserve then
+                    finish(string.format("Stopped after %d roll(s): ore reserve reached (need %s including %s reserve; have %s). Spent %s ore.", run.count, fmt(liveCost + reserve), fmt(reserve), fmt(haveOre), fmt(run.oreSpent)), false)
+                    return
+                end
+                local ok, res
+                local gremote = remote("Gear")
+                if not gremote then finish("Stopped: Gear remote missing.", false); return end
+                ok, res = pcall(function() return gremote:InvokeServer("autoreforge", { gearId, target }) end)
+                if not ok or type(res) ~= "table" or res.ok ~= true then
+                    finish("Reforge refused: " .. tostring(type(res) == "table" and (res.msg or res.error) or res), false); return
+                end
+                local ex = res.extra
+                if type(ex) ~= "table" then finish("Stopped: server returned no autoreforge data.", false); return end
+                run.count = run.count + 1
+                local spent = tonumber(ex.ore) or liveCost
+                run.oreSpent = run.oreSpent + spent
+                if ex.better then run.kept = run.kept + 1 end
+                local gradeNow = type(ex.grade) == "table" and tostring(ex.grade.id or "?") or tostring(ex.grade or "?")
+                run.lastGrade = gradeNow
+                State.lastReforgeStatus = string.format("Auto reforge running: %s — roll %d / %d — current returned tier %s%s — ore spent %s — better rolls kept %d — reserve %s", run.gearName, run.count, maxAttempts, gradeNow, ex.pity and " (PITY)" or "", fmt(run.oreSpent), run.kept, fmt(reserve))
+                setTextNow("reforgeStatus", State.lastReforgeStatus)
+                if ex.hit then
+                    task.wait(0.25)
+                    finish(string.format("SUCCESS: reached target tier %s+ after %d roll(s). Spent %s ore; %d better roll(s) kept.", target, run.count, fmt(run.oreSpent), run.kept), true)
+                    return
+                end
+                if ex.out then
+                    task.wait(0.25)
+                    finish(string.format("Stopped after %d roll(s): %s. Spent %s ore; %d better roll(s) kept. No tier %s+ hit.", run.count, tostring(ex.out) == "ore" and "out of ore" or tostring(ex.out), fmt(run.oreSpent), run.kept, target), false)
+                    return
+                end
                 task.wait(0.25)
-                finish(string.format("SUCCESS: reached target tier %s+ after %d roll(s). Spent %s ore; %d better roll(s) kept.", target, run.count, fmt(run.oreSpent), run.kept), true)
-                return
             end
-            if ex.out then
-                task.wait(0.25)
-                finish(string.format("Stopped after %d roll(s): %s. Spent %s ore; %d better roll(s) kept. No tier %s+ hit.", run.count, tostring(ex.out) == "ore" and "out of ore" or tostring(ex.out), fmt(run.oreSpent), run.kept, target), false)
-                return
+            if run.active then
+                if run.stopRequested then
+                    finish(string.format("Stopped by user after %d roll(s). Spent %s ore; %d better roll(s) kept.", run.count, fmt(run.oreSpent), run.kept), false)
+                else
+                    finish(string.format("Stopped: reached the %d-attempt cap. Spent %s ore; %d better roll(s) kept. No tier %s+ hit.", maxAttempts, fmt(run.oreSpent), run.kept, target), false)
+                end
             end
-            task.wait(0.25)
-        end
-        if run.active then
-            if run.stopRequested then
-                finish(string.format("Stopped by user after %d roll(s). Spent %s ore; %d better roll(s) kept.", run.count, fmt(run.oreSpent), run.kept), false)
-            else
-                finish(string.format("Stopped: reached the %d-attempt cap. Spent %s ore; %d better roll(s) kept. No tier %s+ hit.", maxAttempts, fmt(run.oreSpent), run.kept, target), false)
-            end
-        end
+        end)
+        if not okW then finish("Stopped by error: " .. tostring(errW), false) end
+        if run.active then finish("Stopped after reforge worker ended.", false) end
     end)
     return true, State.lastReforgeStatus
 end
@@ -1454,7 +1610,18 @@ local function stopAutoReforge()
     return false
 end
 
+local function stopAutoReforgePersistent()
+    if CONFIG.ReforgePersistentAuto then setOption("ReforgePersistentAuto", false) end
+    local rp = State.reforgePersistent
+    if rp then rp.stopRequested = true; rp.nextAt = 0 end
+    stopAutoReforge()
+    State.lastReforgeStatus = "Persistent auto reforge OFF — current roll stopped."
+    setTextNow("reforgeStatus", State.lastReforgeStatus)
+    return true
+end
+
 local function startAutoReforgeAllEquipped()
+    if CONFIG.ReforgePersistentAuto then return false, "Persistent auto reforge is ON. Use its Stop button or turn its toggle OFF first." end
     if (State.autoReforge and State.autoReforge.active) or (State.autoReforgeBatch and State.autoReforgeBatch.active) then return false, "Auto reforge is already running." end
     local s = getState()
     if not s then return false, "PlayerData not loaded." end
@@ -1463,8 +1630,9 @@ local function startAutoReforgeAllEquipped()
     local targetDef = Equip.GradeById(target)
     if not targetDef then return false, "Invalid target grade." end
     local pieces, seen = {}, {}
+    local slots = gearSlotCount(s)
     for _, unit in ipairs(s.team or {}) do
-        for slot = 1, 2 do
+        for slot = 1, slots do
             local gid = s.equip and s.equip[unit] and s.equip[unit][slot]
             local g = gid and gid ~= "" and s.gear and s.gear[gid]
             if g and not seen[gid] then
@@ -1480,55 +1648,59 @@ local function startAutoReforgeAllEquipped()
     local firstG = s.gear[pieces[1].id]
     local firstCost = Meta.ReforgeCostOf(firstG).ore or 0
     if (tonumber(s.ore) or 0) - firstCost < reserve then State.lastReforgeStatus = "Not enough ore after reserve to start all-equipped reforge."; setTextNow("reforgeStatus", State.lastReforgeStatus); return false, State.lastReforgeStatus end
-    local batch = { active = true, stopRequested = false, target = target, targetDef = targetDef, pieces = pieces, index = 0, total = #pieces, totalAttempts = 0, totalOre = 0, done = 0, failed = {}, startedAt = os.clock(), maxAttempts = maxAttempts, reserve = reserve, originalGear = CONFIG.ReforgeGearId, originalMax = CONFIG.ReforgeMaxAttempts }
+    local batch = { active = true, stopRequested = false, target = target, targetDef = targetDef, pieces = pieces, index = 0, total = #pieces, totalAttempts = 0, totalOre = 0, done = 0, failed = {}, startedAt = os.clock(), maxAttempts = maxAttempts, reserve = reserve }
     State.autoReforgeBatch = batch
     State.lastReforgeStatus = string.format("ALL-EQUIPPED reforge started: %d piece(s) below %s+. Total cap %d attempts, ore reserve %s. Game charges ORE per reforge, not gems.", #pieces, target, maxAttempts, fmt(reserve))
     setTextNow("reforgeStatus", State.lastReforgeStatus)
     log("auto reforge ALL start pieces=%d target=%s maxTotal=%d reserve=%d", #pieces, target, maxAttempts, reserve)
     task.spawn(function()
-        for i, info in ipairs(pieces) do
-            if batch.stopRequested then break end
-            batch.index = i
-            local st = getState()
-            local g = st and st.gear and st.gear[info.id]
-            if not g then table.insert(batch.failed, info.id .. " missing") end
-            if g then
-                local cur = Equip.Grade(g)
-                if type(cur) == "table" and Equip.GradeReached(cur, targetDef) then
-                    batch.done = batch.done + 1
-                else
-                    local remaining = maxAttempts - batch.totalAttempts
-                    local cost = Meta.ReforgeCostOf(g).ore or 0
-                    if remaining <= 0 then log("auto reforge ALL: total attempt cap reached"); break end
-                    if (tonumber(st.ore) or 0) - cost < reserve then log("auto reforge ALL: ore reserve reached"); break end
-                    CONFIG.ReforgeGearId = info.id
-                    CONFIG.ReforgeMaxAttempts = remaining
-                    local okS, msgS = startAutoReforge(true)
-                    if not okS then
-                        table.insert(batch.failed, info.id .. ": " .. tostring(msgS))
-                        log("auto reforge ALL: could not start %s — %s", info.id, tostring(msgS))
+        local okW, errW = pcall(function()
+            for i, info in ipairs(pieces) do
+                if batch.stopRequested then break end
+                batch.index = i
+                local st = getState()
+                local g = st and st.gear and st.gear[info.id]
+                if not g then table.insert(batch.failed, info.id .. " missing") end
+                if g then
+                    local cur = Equip.Grade(g)
+                    if type(cur) == "table" and Equip.GradeReached(cur, targetDef) then
+                        batch.done = batch.done + 1
                     else
-                        while State.autoReforge and State.autoReforge.active do
-                            if batch.stopRequested then State.autoReforge.stopRequested = true end
-                            task.wait(0.15)
+                        local remaining = maxAttempts - batch.totalAttempts
+                        local cost = Meta.ReforgeCostOf(g).ore or 0
+                        if remaining <= 0 then log("auto reforge ALL: total attempt cap reached"); break end
+                        if (tonumber(st.ore) or 0) - cost < reserve then log("auto reforge ALL: ore reserve reached"); break end
+                        local okS, msgS = startAutoReforge(true, { gearId = info.id, attemptLimit = remaining, target = target, reserve = reserve })
+                        if not okS then
+                            table.insert(batch.failed, info.id .. ": " .. tostring(msgS))
+                            log("auto reforge ALL: could not start %s — %s", info.id, tostring(msgS))
+                        else
+                            while State.autoReforge and State.autoReforge.active do
+                                if batch.stopRequested then State.autoReforge.stopRequested = true end
+                                task.wait(0.15)
+                            end
+                            local child = State.autoReforge
+                            batch.totalAttempts = batch.totalAttempts + (child and child.count or 0)
+                            batch.totalOre = batch.totalOre + (child and child.oreSpent or 0)
+                            local st2 = getState()
+                            if st2 and st2.smithPending then
+                                table.insert(batch.failed, info.id .. " pending Take New/Keep Old")
+                                batch.pending = true
+                                break
+                            end
+                            local g2 = st2 and st2.gear and st2.gear[info.id]
+                            local cur2 = g2 and Equip.Grade(g2)
+                            if type(cur2) == "table" and Equip.GradeReached(cur2, targetDef) then batch.done = batch.done + 1 else table.insert(batch.failed, info.id .. " (" .. tostring(cur2 and cur2.id or "?") .. ")") end
                         end
-                        local child = State.autoReforge
-                        batch.totalAttempts = batch.totalAttempts + (child and child.count or 0)
-                        batch.totalOre = batch.totalOre + (child and child.oreSpent or 0)
-                        local st2 = getState()
-                        local g2 = st2 and st2.gear and st2.gear[info.id]
-                        local cur2 = g2 and Equip.Grade(g2)
-                        if type(cur2) == "table" and Equip.GradeReached(cur2, targetDef) then batch.done = batch.done + 1 else table.insert(batch.failed, info.id .. " (" .. tostring(cur2 and cur2.id or "?") .. ")") end
+                        task.wait(0.1)
                     end
-                    task.wait(0.1)
                 end
             end
-        end
-        CONFIG.ReforgeGearId = batch.originalGear
-        CONFIG.ReforgeMaxAttempts = batch.originalMax
+        end)
         batch.active = false
         batch.finishedAt = os.clock()
-        State.lastReforgeStatus = string.format("All-equipped reforge finished: %d / %d pieces at %s+ · %d total attempts · %s ore spent · still below target: %s%s", batch.done, #pieces, target, batch.totalAttempts, fmt(batch.totalOre), #batch.failed > 0 and table.concat(batch.failed, ", ") or "none", batch.stopRequested and " · stopped by user" or "")
+        if not okW then table.insert(batch.failed, "worker error: " .. tostring(errW)); log("auto reforge ALL error: %s", tostring(errW)) end
+        State.lastReforgeStatus = string.format("All-equipped reforge finished: %d / %d pieces at %s+ · %d total attempts · %s ore spent · still below target: %s%s%s", batch.done, #pieces, target, batch.totalAttempts, fmt(batch.totalOre), #batch.failed > 0 and table.concat(batch.failed, ", ") or "none", batch.stopRequested and " · stopped by user" or "", batch.pending and " · paused on pending roll" or "")
         setTextNow("reforgeStatus", State.lastReforgeStatus)
         if type(State.refreshGearChoices) == "function" then pcall(State.refreshGearChoices) end
         log("%s", State.lastReforgeStatus)
@@ -1536,25 +1708,151 @@ local function startAutoReforgeAllEquipped()
     return true, State.lastReforgeStatus
 end
 
-local CREST_RARITY_NAMES = { "Common", "Epic", "Legendary", "Mythic", "Secret" }
+local function reforgePersistentTick(s)
+    local rp = State.reforgePersistent or { active = false, stopRequested = true, nextAt = 0, busy = false }
+    State.reforgePersistent = rp
+    if not CONFIG.ReforgePersistentAuto then
+        rp.active = false
+        rp.stopRequested = true
+        return
+    end
+    local now = os.clock()
+    rp.active = true
+    rp.stopRequested = false
+    if rp.busy or now < (rp.nextAt or 0) then return end
+    if State.busy.gear then rp.nextAt = now + 1; return end
+    if (State.autoReforge and State.autoReforge.active) or (State.autoReforgeBatch and State.autoReforgeBatch.active) then return end
+    if not s then rp.nextAt = now + 2; return end
+
+    -- A pending roll blocks every new reforge. Persistent mode resolves it by
+    -- the same live TeamPower comparison used by the Take/Keep advice.
+    if s.smithPending then
+        local info = pendingReforgeInfo(s)
+        if info then
+            local action = info.delta > 0.5 and "take" or "keep"
+            State.lastReforgeStatus = string.format("Persistent reforge: resolving pending %s with %s (%+d TeamPower)…", info.name, action == "take" and "Take New" or "Keep Old", math.floor(info.delta + 0.5))
+            setTextNow("reforgeStatus", State.lastReforgeStatus)
+            rp.busy = true
+            local ok, msg = resolvePendingReforge(action)
+            rp.busy = false
+            rp.nextAt = os.clock() + (ok and 1.2 or 3)
+            if not ok then State.lastReforgeStatus = "Persistent reforge paused on pending roll: " .. tostring(msg) end
+            setTextNow("reforgeStatus", State.lastReforgeStatus)
+        else
+            State.lastReforgeStatus = "Persistent reforge: waiting for the pending reforge choice. It will resume automatically once the pending roll is resolved."
+            setTextNow("reforgeStatus", State.lastReforgeStatus)
+            rp.nextAt = now + 2
+        end
+        return
+    end
+
+    local target = tostring(CONFIG.ReforgeTargetGrade or "S")
+    local targetDef = Equip.GradeById(target)
+    if not targetDef then
+        State.lastReforgeStatus = "Persistent reforge paused: invalid target grade."
+        setTextNow("reforgeStatus", State.lastReforgeStatus)
+        rp.nextAt = now + 3
+        return
+    end
+    local reserve = math.max(0, math.floor(tonumber(CONFIG.ReforgeOreReserve) or 0))
+    local candidates, seen = {}, {}
+    local function addGear(gid, unit, slot)
+        if not gid or gid == "" or seen[gid] then return end
+        local g = s.gear and s.gear[gid]
+        if not g or not Equip.Is(g) then return end
+        local cur = Equip.Grade(g)
+        if type(cur) == "table" and not Equip.GradeReached(cur, targetDef) then
+            seen[gid] = true
+            candidates[#candidates + 1] = { id = gid, unit = unit, slot = slot, grade = tostring(cur.id or "?") }
+        end
+    end
+    if tostring(CONFIG.ReforgePersistentScope or "All") == "Selected" then
+        local gid = CONFIG.ReforgeGearId
+        if gid == "" or not (s.gear and s.gear[gid]) then gid = defaultGearForReforge(s) end
+        if gid then addGear(gid) end
+    else
+        local slots = gearSlotCount(s)
+        for _, unit in ipairs(s.team or {}) do
+            for slot = 1, slots do
+                local gid = s.equip and s.equip[unit] and s.equip[unit][slot]
+                addGear(gid, unit, slot)
+            end
+        end
+    end
+    if #candidates == 0 then
+        rp.lastReason = "complete"
+        State.lastReforgeStatus = string.format("Persistent reforge goals COMPLETE: every targeted piece is already %s or higher. Watching for gear changes; toggle OFF to stop.", target)
+        setTextNow("reforgeStatus", State.lastReforgeStatus)
+        rp.nextAt = now + 3
+        return
+    end
+    local pick = candidates[1]
+    local g = s.gear[pick.id]
+    local okC, costInfo = pcall(Meta.ReforgeCostOf, g)
+    local cost = okC and type(costInfo) == "table" and tonumber(costInfo.ore) or nil
+    if not cost or cost <= 0 then
+        State.lastReforgeStatus = "Persistent reforge paused: reforge cost unavailable for " .. gearLabel(pick.id, s) .. "."
+        setTextNow("reforgeStatus", State.lastReforgeStatus)
+        rp.nextAt = now + 5
+        return
+    end
+    local ore = tonumber(s.ore) or 0
+    if ore - cost < reserve then
+        rp.lastReason = "waiting_ore"
+        State.lastReforgeStatus = string.format("Persistent reforge: waiting for ore for %s (have %s, need %s per roll + %s reserve). Will auto-resume as soon as enough ore is earned.", gearLabel(pick.id, s), fmt(ore), fmt(cost), fmt(reserve))
+        setTextNow("reforgeStatus", State.lastReforgeStatus)
+        rp.nextAt = now + 1.5
+        return
+    end
+    rp.busy = true
+    local okS, msgS = startAutoReforge(nil, { gearId = pick.id, attemptLimit = 500, target = target, reserve = reserve, persistent = true })
+    rp.busy = false
+    if not okS then
+        rp.lastReason = "start_refused"
+        State.lastReforgeStatus = "Persistent reforge paused on " .. gearLabel(pick.id, s) .. ": " .. tostring(msgS)
+        setTextNow("reforgeStatus", State.lastReforgeStatus)
+        rp.nextAt = now + 5
+    else
+        rp.lastReason = "rolling"
+        State.lastReforgeStatus = string.format("Persistent reforge started on %s. It will keep rolling to %s+ and move to the next eligible equipped piece.", gearLabel(pick.id, s), target)
+        setTextNow("reforgeStatus", State.lastReforgeStatus)
+        rp.nextAt = os.clock() + 1
+    end
+end
+
+local CREST_RARITY_NAMES = {}
+if type(Crests.Rarities) == "table" then
+    for i, r in ipairs(Crests.Rarities) do
+        CREST_RARITY_NAMES[i] = tostring(type(r) == "table" and (r.name or r.id) or r)
+    end
+end
+if #CREST_RARITY_NAMES == 0 then
+    CREST_RARITY_NAMES = { "Common", "Epic", "Legendary", "Mythic", "Secret" }
+end
 
 local function crestRarityRank(name)
     for i, n in ipairs(CREST_RARITY_NAMES) do if n == name then return i end end
     return nil
 end
 
-local function startAutoCrestRoll(fromPersistent)
+local function startAutoCrestRoll(fromPersistent, unitOverride)
     local running = State.autoCrest
     if running and running.active then return false, "Crest auto roll is already running." end
     if State.crestPersistent and State.crestPersistent.active and not fromPersistent then return false, "Persistent auto crest is running. Turn its toggle OFF or press Stop to stop it." end
     local s = getState()
     if not s then return false, "PlayerData not loaded." end
+    if type(s.crestPending) == "table" then
+        State.lastCrestRollStatus = "Resolve the pending crest replacement first. Persistent crest will do this automatically on its next pass."
+        setTextNow("crestRollStatus", State.lastCrestRollStatus)
+        return false, State.lastCrestRollStatus
+    end
     local team = s.team or {}
     if #team == 0 then return false, "Active team is empty." end
     local targetName = tostring(CONFIG.CrestStopRarity or "Legendary")
     local targetRank = crestRarityRank(targetName)
     if not targetRank then return false, "Invalid target crest rarity." end
-    local unitId = CONFIG.CrestRollUnit
+    local unitId = unitOverride or CONFIG.CrestRollUnit
+    if unitOverride and not (s.owned and s.owned[unitOverride]) then unitId = nil end
     if not unitId or unitId == "" or unitId == "auto" or not s.owned[unitId] then
         local okRows, rows = pcall(analyzeCrests, s)
         unitId = nil
@@ -1612,14 +1910,21 @@ local function startAutoCrestRoll(fromPersistent)
     setTextNow("crestRollStatus", State.lastCrestRollStatus)
     log("auto crest start unit=%s target=%s max=%d tokens=%d reserve=%d", unitId, targetName, cappedByTokens, tokens, reserve)
     task.spawn(function()
+        local completed = false
         local function finish(msg, isSuccess)
+            if completed then return end
+            completed = true
             run.active = false
             run.finishedAt = os.clock()
-            if skipRestored then pcall(function() fire("Setting", "crestSkip", { targetRank, wasSkipped }) end) end
+            if skipRestored then
+                pcall(function() fire("Setting", "crestSkip", { targetRank, wasSkipped }) end)
+                skipRestored = false
+            end
             State.lastCrestRollStatus = msg
             setTextNow("crestRollStatus", msg)
             log("auto crest end: %s", msg)
         end
+        local okW, errW = pcall(function()
         for n = 1, cappedByTokens do
             if run.stopRequested then finish(string.format("Stopped by user after %d roll(s). %d accepted, %d skipped by crestSkip, %d old kept.", run.count, run.accepted, run.skipped, run.keptOld), false); return end
             local st = getState()
@@ -1681,6 +1986,9 @@ local function startAutoCrestRoll(fromPersistent)
             end
         end
         if run.active then finish(string.format("Finished %d roll(s) without an accepted %s+ crest. %d accepted, %d old kept (including crestSkip).", run.count, targetName, run.accepted, run.keptOld), false) end
+        end)
+        if not okW then finish("Stopped by error: " .. tostring(errW), false) end
+        if run.active then finish("Stopped after crest worker ended.", false) end
     end)
     return true, State.lastCrestRollStatus
 end
@@ -1756,7 +2064,6 @@ local function crestPersistentTick(s)
     cp.active = true
     cp.stopRequested = false
     cp.startedAt = os.clock()
-    local originalUnit = CONFIG.CrestRollUnit
     task.spawn(function()
         local okW, errW = pcall(function()
             while CONFIG.CrestPersistentAuto and State.running and not cp.stopRequested do
@@ -1764,13 +2071,20 @@ local function crestPersistentTick(s)
                 local rank = crestRarityRank(tostring(CONFIG.CrestStopRarity or "Legendary"))
                 if not st or not rank then
                     State.lastCrestRollStatus = "Persistent crest: waiting for PlayerData/valid rarity…"
+                elseif type(st.crestPending) == "table" then
+                    local okRes = resolveCrestPending(st)
+                    State.lastCrestRollStatus = okRes and "Persistent crest: resolved the pending replacement; checking goals…" or "Persistent crest: pending crest needs a manual Take/Keep choice; waiting…"
+                    task.wait(okRes and 1 or 2)
                 else
                     local candidates = {}
                     if CONFIG.CrestRollAllTeam then candidates = copyList(st.team or {})
-                    elseif not originalUnit or originalUnit == "" or originalUnit == "auto" then
+                    else
+                        local configured = CONFIG.CrestRollUnit
+                        if not configured or configured == "" or configured == "auto" then
                         local okRows, rows = pcall(analyzeCrests, st)
                         if okRows and rows then for _, row in ipairs(rows) do candidates[#candidates + 1] = row.unit end end
-                    else candidates = { originalUnit } end
+                        else candidates = { configured } end
+                    end
                     local targetUnit = nil
                     for _, id in ipairs(candidates) do
                         if st.owned[id] and not crestGoalSatisfied(st, id, rank) then targetUnit = id; break end
@@ -1782,8 +2096,7 @@ local function crestPersistentTick(s)
                         State.lastCrestRollStatus = string.format("Persistent crest: waiting for tokens for %s (have %d, reserve %d). Will auto-resume.", unitName(targetUnit), usableCrestTokens(st), math.floor(tonumber(CONFIG.CrestTokenReserve) or 0))
                         cp.nextAt = os.clock() + 2
                     else
-                        CONFIG.CrestRollUnit = targetUnit
-                        local okStart, msgStart = startAutoCrestRoll(true)
+                        local okStart, msgStart = startAutoCrestRoll(true, targetUnit)
                         if not okStart then
                             State.lastCrestRollStatus = "Persistent crest paused on " .. unitName(targetUnit) .. ": " .. tostring(msgStart)
                             cp.nextAt = os.clock() + 3
@@ -1798,7 +2111,6 @@ local function crestPersistentTick(s)
                 task.wait(0.25)
             end
         end)
-        CONFIG.CrestRollUnit = originalUnit
         cp.active = false
         cp.nextAt = os.clock() + 1
         if not okW then log("crest persistent worker error: %s", tostring(errW)); State.lastCrestRollStatus = "Persistent crest error: " .. tostring(errW); setTextNow("crestRollStatus", State.lastCrestRollStatus) end
@@ -1876,75 +2188,141 @@ local function summonTargetLabel(token, banner)
     return "Any featured Mythic OR the banner SECRET"
 end
 
-local function startAutoSummon()
+local function summonTierList()
+    if type(Defs.SummonTiers) == "table" and #Defs.SummonTiers > 0 then return Defs.SummonTiers end
+    return {
+        { id = "normal", name = "Normal" },
+        { id = "gold", name = "Gold", cost = 1500 },
+        { id = "diamond", name = "Diamond", cost = 7500 },
+    }
+end
+
+local function summonTierId(tierId)
+    local wanted = string.lower(tostring(tierId or "normal"))
+    for _, tier in ipairs(summonTierList()) do
+        if string.lower(tostring(tier.id or "")) == wanted then return tostring(tier.id) end
+    end
+    return "normal"
+end
+
+local function summonTierName(tierId)
+    local wanted = summonTierId(tierId)
+    for _, tier in ipairs(summonTierList()) do
+        if tostring(tier.id) == wanted then return tostring(tier.name or tier.id) end
+    end
+    return wanted
+end
+
+local function summonCost(s, count, tierId, banner)
+    local id = summonTierId(tierId)
+    local tierDef = nil
+    if id ~= "normal" and type(Defs.Tier) == "function" then
+        local okT, def = pcall(Defs.Tier, id)
+        if okT then tierDef = def end
+    end
+    local ok, cost = pcall(Defs.SummonCost, s, count, false, tierDef, banner)
+    return ok and tonumber(cost) or nil, id
+end
+
+local function summonGoalSig(bannerId, tierId, target)
+    return tostring(bannerId or "") .. "|" .. summonTierId(tierId) .. "|" .. tostring(target or "")
+end
+
+local function summonTargetForBanner(banner, token)
+    local target = tostring(token or "featured_or_secret")
+    local ok, labels, map = pcall(select, 2, summonTargetOptions(banner))
+    if ok and type(map) == "table" then
+        for _, candidate in pairs(map) do
+            if candidate == target then return target end
+        end
+    end
+    return "featured_or_secret"
+end
+
+local function startAutoSummon(fromPersistent)
     local runOld = State.autoSummon
     if runOld and runOld.active then return false, "Auto summon is already running." end
     local s = getState()
     if not s then return false, "PlayerData not loaded." end
+    local live = liveSpecialBanners()
     local banner
-    for _, b in ipairs(liveSpecialBanners()) do if b.id == CONFIG.AutoSummonBanner then banner = b; break end end
-    if not banner then banner = liveSpecialBanners()[1]; if banner then CONFIG.AutoSummonBanner = banner.id; saveConfig() end end
+    for _, b in ipairs(live) do if b.id == CONFIG.AutoSummonBanner then banner = b; break end end
+    if not banner then banner = live[1]; if banner then CONFIG.AutoSummonBanner = banner.id; saveConfig() end end
     if not banner then State.lastAutoSummonStatus = "No live limited/featured special banner right now."; setTextNow("summonStatus", State.lastAutoSummonStatus); return false, State.lastAutoSummonStatus end
     local count = CONFIG.AutoSummonCount == 10 and 10 or 1
-    local target = tostring(CONFIG.AutoSummonTarget or "featured_or_secret")
-    local validTarget = false
-    for _, token in pairs(select(2, summonTargetOptions(banner))) do if token == target then validTarget = true; break end end
-    if not validTarget then target = "featured_or_secret" end
+    local target = summonTargetForBanner(banner, CONFIG.AutoSummonTarget)
+    local tierId = summonTierId(CONFIG.AutoSummonTier)
+    local tierName = summonTierName(tierId)
     local maxGems = math.clamp(math.floor(tonumber(CONFIG.AutoSummonMaxGems) or 5000), 0, 100000000)
     local reserve = math.max(0, math.floor(tonumber(CONFIG.AutoSummonGemReserve) or 0))
-    local okCost, cost = pcall(Defs.SummonCost, s, count, false, nil, banner)
-    cost = okCost and tonumber(cost) or nil
+    local cost = summonCost(s, count, tierId, banner)
     if not cost or cost <= 0 then return false, "Could not calculate summon cost." end
     local gems = tonumber(s.gems) or 0
-    if cost > maxGems then State.lastAutoSummonStatus = string.format("Budget %s gems is below one %sx roll cost %s for %s.", fmt(maxGems), tostring(count), fmt(cost), banner.name); setTextNow("summonStatus", State.lastAutoSummonStatus); return false, State.lastAutoSummonStatus end
+    if cost > maxGems then State.lastAutoSummonStatus = string.format("Budget %s gems is below one %sx %s roll cost %s for %s.", fmt(maxGems), tostring(count), tierName, fmt(cost), banner.name); setTextNow("summonStatus", State.lastAutoSummonStatus); return false, State.lastAutoSummonStatus end
     if gems - cost < reserve then State.lastAutoSummonStatus = string.format("Not enough gems after reserve. Need %s per roll + %s reserve; have %s.", fmt(cost), fmt(reserve), fmt(gems)); setTextNow("summonStatus", State.lastAutoSummonStatus); return false, State.lastAutoSummonStatus end
-    local run = { active = true, stopRequested = false, bannerId = banner.id, bannerName = banner.name, count = count, target = target, maxGems = maxGems, reserve = reserve, cost = cost, spent = 0, pulls = 0, calls = 0, startedAt = os.clock(), found = {} }
+    local run = { active = true, stopRequested = false, bannerId = banner.id, bannerName = banner.name, count = count, target = target, tierId = tierId, tierName = tierName, signature = summonGoalSig(banner.id, tierId, target), maxGems = maxGems, reserve = reserve, cost = cost, spent = 0, pulls = 0, calls = 0, startedAt = os.clock(), found = {}, fromPersistent = fromPersistent == true }
     State.autoSummon = run
-    State.lastAutoSummonStatus = string.format("Auto summon started: %s · x%d per call (%s gems) · budget %s gems · target: %s", banner.name, count, fmt(cost), fmt(maxGems), summonTargetLabel(target, banner))
+    State.lastAutoSummonStatus = string.format("Auto summon started: %s · %s · x%d per call (%s gems) · budget %s gems · target: %s", banner.name, tierName, count, fmt(cost), fmt(maxGems), summonTargetLabel(target, banner))
     setTextNow("summonStatus", State.lastAutoSummonStatus)
-    log("auto summon start banner=%s count=%d cost=%s maxGems=%s target=%s", banner.id, count, tostring(cost), tostring(maxGems), target)
+    log("auto summon start banner=%s tier=%s count=%d cost=%s maxGems=%s target=%s persistent=%s", banner.id, tierId, count, tostring(cost), tostring(maxGems), target, tostring(run.fromPersistent))
     task.spawn(function()
+        local completed = false
         local function finish(msg, isSuccess)
+            if completed then return end
+            completed = true
             run.active = false; run.finishedAt = os.clock()
+            run.finishKind = isSuccess and "success" or "stopped"
+            if isSuccess and target ~= "none" and CONFIG.AutoSummonPersistent then
+                CONFIG.AutoSummonDoneSig = run.signature
+                saveConfig()
+            end
+            if type(State.summonPersistent) == "table" then State.summonPersistent.nextAt = os.clock() + 2 end
             State.lastAutoSummonStatus = msg
             setTextNow("summonStatus", msg)
             log("auto summon end: %s", msg)
         end
-        local retries, gap = 0, Defs.SummonWait(count)
-        while run.active and not run.stopRequested do
-            if run.spent + cost > maxGems then finish(string.format("Stopped: gem budget reached after %d pull(s) / %d call(s), spent %s gems. No target.", run.pulls, run.calls, fmt(run.spent)), false); return end
-            local st = getState()
-            if not st then finish("Stopped: PlayerData unavailable.", false); return end
-            if (tonumber(st.gems) or 0) - cost < reserve then finish(string.format("Stopped: out of gems after %d pull(s), spent %s. Reserve %s kept.", run.pulls, fmt(run.spent), fmt(reserve)), false); return end
-            local okLive, live = pcall(Defs.BannerLive, banner, ServerClock.Now())
-            if not (okLive and live) then finish(string.format("Stopped: %s has ended after %d pull(s).", banner.name, run.pulls), false); return end
-            local ok, res = invoke("Roll", count, banner.id, nil, nil, nil)
-            if not ok then
-                local msg = tostring(type(res) == "table" and (res.msg or res.error) or res)
-                if string.find(string.lower(msg), "too fast", 1, true) and retries < 6 then retries = retries + 1; State.lastAutoSummonStatus = "Summon rate limit hit; backing off…"; setTextNow("summonStatus", State.lastAutoSummonStatus); task.wait(2); else finish("Refused after " .. tostring(run.calls) .. " call(s): " .. msg, false); return end
-            else
-                retries = 0
-                run.calls = run.calls + 1; run.pulls = run.pulls + count; run.spent = run.spent + cost
-                local results = type(res) == "table" and type(res.results) == "table" and res.results or {}
-                local highlights, bestNames = {}, {}
-                for _, item in ipairs(results) do
-                    local key = type(item) == "table" and (item.key or item.id) or nil
-                    local c = key and Defs.Chars[key] or nil
-                    if c then
-                        local nm = tostring(Defs.Form(key, false).name or c.name or key)
-                        bestNames[#bestNames + 1] = nm .. " ×" .. tostring(item.count or item.n or 1)
-                        if summonResultMatches(key, target, banner) or (Defs.IsSecret(key) == true) then highlights[#highlights + 1] = nm end
+        local okW, errW = pcall(function()
+            local retries = 0
+            local okGap, gapValue = pcall(Defs.SummonWait, count)
+            local gap = okGap and tonumber(gapValue) or 1
+            while run.active and not run.stopRequested do
+                if run.spent + cost > maxGems then finish(string.format("Stopped: gem budget reached after %d pull(s) / %d call(s), spent %s gems. No target.", run.pulls, run.calls, fmt(run.spent)), false); return end
+                local st = getState()
+                if not st then finish("Stopped: PlayerData unavailable.", false); return end
+                if (tonumber(st.gems) or 0) - cost < reserve then finish(string.format("Stopped: out of gems after %d pull(s), spent %s. Reserve %s kept.", run.pulls, fmt(run.spent), fmt(reserve)), false); return end
+                local okLive, liveNow = pcall(Defs.BannerLive, banner, ServerClock.Now())
+                if not (okLive and liveNow) then finish(string.format("Stopped: %s has ended after %d pull(s).", banner.name, run.pulls), false); return end
+                local ok, res = invoke("Roll", count, banner.id, nil, nil, tierId ~= "normal" and tierId or nil)
+                if not ok then
+                    local msg = tostring(type(res) == "table" and (res.msg or res.error) or res)
+                    if string.find(string.lower(msg), "too fast", 1, true) and retries < 6 then retries = retries + 1; State.lastAutoSummonStatus = "Summon rate limit hit; backing off…"; setTextNow("summonStatus", State.lastAutoSummonStatus); task.wait(2); else finish("Refused after " .. tostring(run.calls) .. " call(s): " .. msg, false); return end
+                else
+                    retries = 0
+                    run.calls = run.calls + 1; run.pulls = run.pulls + count; run.spent = run.spent + cost
+                    local results = type(res) == "table" and type(res.results) == "table" and res.results or {}
+                    local highlights, bestNames = {}, {}
+                    for _, item in ipairs(results) do
+                        local key = type(item) == "table" and (item.key or item.id) or nil
+                        local c = key and Defs.Chars[key] or nil
+                        if c then
+                            local form = Defs.Form(key, false)
+                            local nm = tostring(form and form.name or c.name or key)
+                            bestNames[#bestNames + 1] = nm .. " ×" .. tostring(item.count or item.n or 1)
+                            if summonResultMatches(key, target, banner) or (Defs.IsSecret(key) == true) then highlights[#highlights + 1] = nm end
+                        end
                     end
+                    if #highlights > 0 then for _, nm in ipairs(highlights) do run.found[#run.found + 1] = nm end end
+                    State.lastAutoSummonStatus = string.format("Auto summon running: %s · %s · pulls %d · spent %s / %s gems · last roll: %s%s", banner.name, tierName, run.pulls, fmt(run.spent), fmt(maxGems), #bestNames > 0 and table.concat(bestNames, ", ") or tostring(#results) .. " heroes", #highlights > 0 and (" · HIT: " .. table.concat(highlights, ", ")) or "")
+                    setTextNow("summonStatus", State.lastAutoSummonStatus)
+                    log("auto summon #%d: %s%s", run.calls, table.concat(bestNames, ", "), #highlights > 0 and (" HIT " .. table.concat(highlights, ", ")) or "")
+                    task.wait(gap + 0.35)
+                    if #highlights > 0 and target ~= "none" then finish(string.format("SUCCESS: target found on pull %d — %s. Spent %s gems across %d summon(s). Remaining budget %s.", run.pulls, table.concat(highlights, ", "), fmt(run.spent), run.calls, fmt(math.max(0, maxGems - run.spent))), true); return end
                 end
-                if #highlights > 0 then for _, nm in ipairs(highlights) do run.found[#run.found + 1] = nm end end
-                State.lastAutoSummonStatus = string.format("Auto summon running: %s · pulls %d · spent %s / %s gems · last roll: %s%s", banner.name, run.pulls, fmt(run.spent), fmt(maxGems), #bestNames > 0 and table.concat(bestNames, ", ") or tostring(#results) .. " heroes", #highlights > 0 and (" · HIT: " .. table.concat(highlights, ", ")) or "")
-                setTextNow("summonStatus", State.lastAutoSummonStatus)
-                log("auto summon #%d: %s%s", run.calls, table.concat(bestNames, ", "), #highlights > 0 and (" HIT " .. table.concat(highlights, ", ")) or "")
-                task.wait(gap + 0.35)
-                if #highlights > 0 and target ~= "none" then finish(string.format("SUCCESS: target found on pull %d — %s. Spent %s gems across %d summon(s). Remaining budget %s.", run.pulls, table.concat(highlights, ", "), fmt(run.spent), run.calls, fmt(math.max(0, maxGems - run.spent))), true); return end
             end
-        end
-        if run.active then finish(string.format("Stopped by user after %d pull(s), spent %s gems. Remaining budget %s.", run.pulls, fmt(run.spent), fmt(math.max(0, maxGems - run.spent))), false) end
+            if run.active then finish(string.format("Stopped by user after %d pull(s), spent %s gems. Remaining budget %s.", run.pulls, fmt(run.spent), fmt(math.max(0, maxGems - run.spent))), false) end
+        end)
+        if not okW then finish("Stopped by error: " .. tostring(errW), false) end
+        if run.active then finish("Stopped after summon worker ended.", false) end
     end)
     return true, State.lastAutoSummonStatus
 end
@@ -1953,6 +2331,398 @@ local function stopAutoSummon()
     local run = State.autoSummon
     if run and run.active then run.stopRequested = true; State.lastAutoSummonStatus = "Stop requested — finishing the current summon call…"; setTextNow("summonStatus", State.lastAutoSummonStatus); return true end
     return false
+end
+
+local function summonPersistentTick(s)
+    local sp = State.summonPersistent or { active = false, stopRequested = true, nextAt = 0 }
+    State.summonPersistent = sp
+    if not CONFIG.AutoSummonPersistent then
+        sp.active = false
+        sp.stopRequested = true
+        return
+    end
+    sp.active = true
+    sp.stopRequested = false
+    local now = os.clock()
+    if now < (sp.nextAt or 0) then return end
+    if State.autoSummon and State.autoSummon.active then return end
+    if not s then sp.nextAt = now + 2; return end
+
+    local live = liveSpecialBanners()
+    if #live == 0 then
+        State.lastAutoSummonStatus = "Persistent gem summon: no live limited/featured banner right now. Will resume when one appears."
+        setTextNow("summonStatus", State.lastAutoSummonStatus)
+        sp.nextAt = now + 3
+        return
+    end
+    local banner
+    for _, b in ipairs(live) do if b.id == CONFIG.AutoSummonBanner then banner = b; break end end
+    if not banner then
+        banner = live[1]
+        if CONFIG.AutoSummonBanner ~= banner.id then CONFIG.AutoSummonBanner = banner.id; saveConfig() end
+    end
+    local tierId = summonTierId(CONFIG.AutoSummonTier)
+    local target = summonTargetForBanner(banner, CONFIG.AutoSummonTarget)
+    local sig = summonGoalSig(banner.id, tierId, target)
+    if target ~= "none" and CONFIG.AutoSummonDoneSig == sig then
+        State.lastAutoSummonStatus = string.format("Persistent gem summon goal COMPLETE: %s [%s] on %s. Change the target/banner/tier or press Start to run it again.", summonTargetLabel(target, banner), summonTierName(tierId), tostring(banner.name))
+        setTextNow("summonStatus", State.lastAutoSummonStatus)
+        sp.nextAt = now + 3
+        return
+    end
+    local count = CONFIG.AutoSummonCount == 10 and 10 or 1
+    local cost = summonCost(s, count, tierId, banner)
+    if not cost or cost <= 0 then
+        State.lastAutoSummonStatus = "Persistent gem summon paused: could not calculate cost."
+        setTextNow("summonStatus", State.lastAutoSummonStatus)
+        sp.nextAt = now + 5
+        return
+    end
+    local maxGems = math.clamp(math.floor(tonumber(CONFIG.AutoSummonMaxGems) or 5000), 0, 100000000)
+    local reserve = math.max(0, math.floor(tonumber(CONFIG.AutoSummonGemReserve) or 0))
+    if cost > maxGems then
+        State.lastAutoSummonStatus = string.format("Persistent gem summon: per-cycle budget %s is below one %sx %s roll (%s gems). Raise the budget to resume.", fmt(maxGems), tostring(count), summonTierName(tierId), fmt(cost))
+        setTextNow("summonStatus", State.lastAutoSummonStatus)
+        sp.nextAt = now + 3
+        return
+    end
+    local gems = tonumber(s.gems) or 0
+    if gems - cost < reserve then
+        State.lastAutoSummonStatus = string.format("Persistent gem summon: waiting for gems on %s [%s] (have %s, need %s per roll + %s reserve). Will auto-resume as soon as enough gems are earned.", tostring(banner.name), summonTierName(tierId), fmt(gems), fmt(cost), fmt(reserve))
+        setTextNow("summonStatus", State.lastAutoSummonStatus)
+        sp.nextAt = now + 1.5
+        return
+    end
+    local ok, msg = startAutoSummon(true)
+    if not ok then
+        State.lastAutoSummonStatus = "Persistent gem summon paused: " .. tostring(msg)
+        setTextNow("summonStatus", State.lastAutoSummonStatus)
+        sp.nextAt = now + 5
+    else
+        sp.nextAt = now + 1
+    end
+end
+
+local function stopAutoSummonPersistent()
+    if CONFIG.AutoSummonPersistent then setOption("AutoSummonPersistent", false) end
+    local sp = State.summonPersistent
+    if sp then sp.stopRequested = true; sp.active = false; sp.nextAt = 0 end
+    stopAutoSummon()
+    State.lastAutoSummonStatus = "Persistent auto summon OFF — current summon call stopped."
+    setTextNow("summonStatus", State.lastAutoSummonStatus)
+    return true
+end
+
+-- ---------------------------------------------------------- Auto raid / event boss
+
+local function raidAutoEnabled()
+    return CONFIG.AutoRaidBoss == true or CONFIG.AutoEventBosses == true
+end
+
+local function raidIsActive()
+    local st = State.raidAutoState
+    return type(st) == "table" and st.inRaid == true
+end
+
+local function setRaidStatus(text)
+    text = tostring(text)
+    if State.lastRaidStatus ~= text then
+        State.lastRaidStatus = text
+        log("%s", text)
+    end
+end
+
+local function raidErrorText(res)
+    if type(res) == "table" then
+        return tostring(res.msg or res.error or res.message or "refused")
+    end
+    return tostring(res)
+end
+
+local function raidCall(action, a1, a2)
+    local r = remote("Raid")
+    if not r or type(r.InvokeServer) ~= "function" then return false, { msg = "Raid remote missing" } end
+    local ok, res = pcall(function() return r:InvokeServer(action, a1, a2) end)
+    if not ok then return false, { msg = tostring(res) } end
+    if type(res) ~= "table" then return false, { msg = tostring(res) } end
+    if res.ok == false then return false, res end
+    return true, res
+end
+
+local function eventBossAvailable(bossKey)
+    if not Raid or type(Raid.Bosses) ~= "table" or not Raid.Bosses[bossKey] then
+        return false, "the game has no " .. tostring(bossKey) .. " boss definition"
+    end
+    if bossKey == "krampus" then
+        if Raid.KrampusEnabled and type(Raid.KrampusEnabled.Get) == "function" then
+            local okK, enabled = pcall(function() return Raid.KrampusEnabled:Get() end)
+            if okK and enabled == false then return false, "Krampus is disabled for this event" end
+        end
+        if Pixelmas and Pixelmas.Enabled and type(Pixelmas.Enabled.Get) == "function" then
+            local okP, enabled = pcall(function() return Pixelmas.Enabled:Get() end)
+            if okP and enabled == false then return false, "the Pixelmas event is not active" end
+        end
+    end
+    return true, nil
+end
+
+local function raidDifficultyCount()
+    if Raid and type(Raid.Diffs) == "table" then return math.max(1, #Raid.Diffs) end
+    return 1
+end
+
+local function raidDifficultyName(diff)
+    if Raid and type(Raid.Diffs) == "table" and Raid.Diffs[diff] then
+        return tostring(Raid.Diffs[diff].name or diff)
+    end
+    return "difficulty " .. tostring(diff)
+end
+
+local function raidBossName(bossKey)
+    local b = Raid and type(Raid.Bosses) == "table" and Raid.Bosses[bossKey] or nil
+    return tostring(b and b.name or bossKey or "raid")
+end
+
+local function clientModeInBattle()
+    if StoryClient and type(StoryClient.InStory) == "function" then
+        local ok, active = pcall(StoryClient.InStory)
+        if ok and active == true then return true end
+    end
+    if BossRushClient and type(BossRushClient.InRush) == "function" then
+        local ok, active = pcall(BossRushClient.InRush)
+        if ok and active == true then return true end
+    end
+    if RaidClient and type(RaidClient.InRaid) == "function" then
+        local ok, active = pcall(RaidClient.InRaid)
+        if ok and active == true then return true end
+    end
+    return false
+end
+
+local function raidPickDifficulty(s, bossKey, fixed)
+    local count = raidDifficultyCount()
+    fixed = math.floor(tonumber(fixed) or 0)
+    if fixed >= 1 and fixed <= count then return fixed, true end
+    local power = getTeamPower(s)
+    local best, bestNeed = nil, nil
+    if Raid and type(Raid.Rec) == "function" then
+        for d = 1, count do
+            local ok, need = pcall(Raid.Rec, bossKey, d)
+            if ok and tonumber(need) then
+                need = tonumber(need)
+                if need <= power then best, bestNeed = d, need end
+            end
+        end
+        if best then return best, true end
+        local ok, need = pcall(Raid.Rec, bossKey, 1)
+        return 1, ok and tonumber(need) ~= nil and power >= tonumber(need) or false
+    end
+    return 1, false
+end
+
+local function raidResolveBoss(requested)
+    if not Raid then return nil end
+    pcall(function() if type(Raid.Refresh) == "function" then Raid.Refresh() end end)
+    local list = type(Raid.List) == "table" and Raid.List or {}
+    if type(requested) == "string" and requested ~= "" and requested ~= "auto" then
+        local okB, key = pcall(Raid.Boss, requested)
+        if okB and type(key) == "string" and (table.find(list, key) or #list == 0) then return key end
+    end
+    local okB, key = pcall(Raid.Boss, nil)
+    if okB and type(key) == "string" and key ~= "" then return key end
+    if type(Raid.BossKey) == "string" and Raid.BossKey ~= "" then return Raid.BossKey end
+    return list[1]
+end
+
+local function raidTick(s)
+    local st = State.raidAutoState
+    if type(st) ~= "table" then
+        st = { active = false, busy = false, nextAt = 0, inRaid = false, ownedPartyId = nil, nextKind = "raid" }
+        State.raidAutoState = st
+    end
+    if not raidAutoEnabled() then
+        -- Still track a raid that was already running when automation was
+        -- switched OFF so the Battle latch is cleared when it ends.
+        local inRaidNow = false
+        if RaidClient and type(RaidClient.InRaid) == "function" then
+            local ok, active = pcall(RaidClient.InRaid)
+            inRaidNow = ok and active == true
+        end
+        if st.inRaid and not inRaidNow and not clientModeInBattle() then State.battleActive = false end
+        st.inRaid = inRaidNow
+        st.active = false
+        st.pausedStory = false
+        st.battleWaitingSince = nil
+        if State.lastRaidStatus ~= "Auto raid is off. Enable Auto raid boss or Auto event boss (Krampus) to farm." then
+            State.lastRaidStatus = "Auto raid is off. Enable Auto raid boss or Auto event boss (Krampus) to farm."
+        end
+        return
+    end
+    local now = os.clock()
+    st.active = true
+    if st.busy or now < (st.nextAt or 0) then return end
+    if not Raid then
+        setRaidStatus("Auto raid: the Raid module is unavailable (game update?). The hub keeps running.")
+        st.nextAt = now + 10
+        return
+    end
+    st.busy = true
+    local party = nil
+    if RaidClient and type(RaidClient.Party) == "function" then
+        -- RaidUI tracks the authoritative party object from the server's party
+        -- events. The remote "list" call does not include your active fight
+        -- party, so using it alone causes duplicate create attempts.
+        local okP, p = pcall(RaidClient.Party)
+        if okP and type(p) == "table" then party = p end
+    else
+        local okList, listRes = raidCall("list")
+        if not okList then
+            st.busy = false
+            setRaidStatus("Auto raid: could not read the raid list — " .. raidErrorText(listRes))
+            st.nextAt = now + 6
+            return
+        end
+        if type(listRes.party) == "table" then party = listRes.party end
+    end
+    if not party and st.lastStartedAt and now - st.lastStartedAt < 8 and State.battleActive then
+        party = { id = st.ownedPartyId or "", state = "fight", boss = st.lastBoss, diff = st.lastDiff }
+    end
+    st.inRaid = party ~= nil
+    if party then
+        st.battleWaitingSince = nil
+        local partyState = tostring(party.state or "")
+        local isOurs = (st.ownedPartyId ~= nil and party.id == st.ownedPartyId) or party.leader == LocalPlayer.UserId
+        local label = raidBossName(party.boss)
+        if partyState == "fight" then
+            setRaidStatus(string.format("Auto raid: %s in progress — waiting for the game to finish and report the result.", label))
+            st.nextAt = now + 3
+        elseif partyState == "lobby" and isOurs then
+            local okStart, startRes = raidCall("start")
+            if okStart then
+                if type(startRes.party) == "table" and startRes.party.id then st.ownedPartyId = startRes.party.id end
+                st.lastStartedAt = os.clock(); st.lastBoss = party.boss; st.lastDiff = party.diff
+                setRaidStatus(string.format("Auto raid: started %s (%s).", label, raidDifficultyName(tonumber(party.diff) or 1)))
+                st.nextAt = now + 2
+            else
+                setRaidStatus("Auto raid: party is ready but start was refused — " .. raidErrorText(startRes))
+                st.nextAt = now + 6
+            end
+        elseif partyState == "lobby" then
+            setRaidStatus("Auto raid: waiting for the current manual raid lobby to start or close.")
+            st.nextAt = now + 4
+        elseif partyState == "vote" then
+            setRaidStatus("Auto raid: waiting for the current raid vote to finish.")
+            st.nextAt = now + 3
+        else
+            setRaidStatus("Auto raid: waiting for the current raid (" .. partyState .. ") to finish.")
+            st.nextAt = now + 4
+        end
+        st.busy = false
+        return
+    end
+    st.ownedPartyId = nil
+    -- Auto raid has priority over story automation, but it must not start a
+    -- raid on top of a battle that is still running. Ask the game to stop
+    -- chaining new story stages once, let the current fight finish, then start.
+    if CONFIG.AutoStoryFarm and s and s.storyAuto == true and not st.pausedStory then
+        st.pausedStory = true
+        fire("Setting", "storyAuto", false)
+    end
+    if clientModeInBattle() then
+        setRaidStatus("Auto raid: waiting for the current story / boss rush battle to finish.")
+        st.busy = false
+        st.nextAt = now + 2
+        return
+    end
+    -- The Battle event stream no longer emits an end state for every raid, so
+    -- State.battleActive can stay latched after a raid result. No known mode
+    -- reports a battle now; clear the latch and let the server be authoritative.
+    if State.battleActive then State.battleActive = false end
+    st.battleWaitingSince = nil
+
+    local wantRaid, wantEvent = CONFIG.AutoRaidBoss == true, CONFIG.AutoEventBosses == true
+    local kind
+    if wantRaid and wantEvent then
+        kind = st.nextKind == "event" and "event" or "raid"
+    elseif wantEvent then
+        kind = "event"
+    else
+        kind = "raid"
+    end
+    local bossKey, isEvent
+    if kind == "event" then
+        local okEvent, why = eventBossAvailable("krampus")
+        if not okEvent then
+            if wantRaid then
+                kind = "raid"
+            else
+                setRaidStatus("Auto event boss: " .. tostring(why) .. ". Waiting for the event to return.")
+                st.busy = false
+                st.nextAt = now + 6
+                return
+            end
+        else
+            bossKey, isEvent = "krampus", true
+        end
+    end
+    if not isEvent then
+        bossKey = raidResolveBoss(CONFIG.RaidBoss)
+        if not bossKey then
+            setRaidStatus("Auto raid: no raid boss is available in the live rotation.")
+            st.busy = false
+            st.nextAt = now + 6
+            return
+        end
+    end
+    local diff = raidPickDifficulty(s, bossKey, CONFIG.RaidDifficulty)
+    local action = isEvent and "soloWinter" or "create"
+    local okCreate, createRes = raidCall(action, diff, bossKey)
+    if not okCreate or type(createRes.party) ~= "table" then
+        local errText = raidErrorText(createRes)
+        local lowErr = string.lower(errText)
+        if string.find(lowErr, "finish your story stage", 1, true) or string.find(lowErr, "boss rush first", 1, true) then
+            local rushActive = false
+            if BossRushClient and type(BossRushClient.InRush) == "function" then
+                local okR, value = pcall(BossRushClient.InRush)
+                rushActive = okR and value == true
+            end
+            if rushActive then
+                setRaidStatus("Auto raid: a Boss Rush is in progress; waiting for it to finish before starting raids.")
+                st.nextAt = now + 10
+            else
+                local okLeave, leaveRes = invoke("Story", "leave", nil, nil)
+                if okLeave then
+                    setRaidStatus("Auto raid: leaving the current story/Infinite mode so the raid can start.")
+                    st.nextAt = now + 4
+                else
+                    setRaidStatus("Auto raid: the server says to finish the story stage first, and Story.leave was refused — " .. raidErrorText(leaveRes))
+                    st.nextAt = now + 8
+                end
+            end
+        elseif string.find(lowErr, "already in a party", 1, true) then
+            setRaidStatus("Auto raid: the game reports a party already exists; waiting for its state to update.")
+            st.nextAt = now + 4
+        else
+            setRaidStatus(string.format("Auto raid: create refused for %s [%s] — %s", raidBossName(bossKey), raidDifficultyName(diff), errText))
+            st.nextAt = now + 8
+        end
+        st.busy = false
+        return
+    end
+    st.ownedPartyId = createRes.party.id
+    local okStart, startRes = raidCall("start")
+    if okStart then
+        if type(startRes.party) == "table" and startRes.party.id then st.ownedPartyId = startRes.party.id end
+        st.lastStartedAt = os.clock(); st.lastBoss = bossKey; st.lastDiff = diff
+        st.lastKind = kind
+        if wantRaid and wantEvent then st.nextKind = kind == "raid" and "event" or "raid" end
+        setRaidStatus(string.format("Auto raid: started %s [%s] at %s. Auto difficulty uses your live TeamPower.", raidBossName(bossKey), raidDifficultyName(diff), isEvent and "event boss" or "normal raid"))
+        st.nextAt = now + 3
+    else
+        setRaidStatus(string.format("Auto raid: created %s [%s] but start was refused — %s. Retrying the start.", raidBossName(bossKey), raidDifficultyName(diff), raidErrorText(startRes)))
+        st.nextAt = now + 6
+    end
+    st.busy = false
 end
 
 local httpRequest = rawget(_G, "request") or (typeof(request) == "function" and request) or nil
@@ -2283,15 +3053,19 @@ end
 local function startStoryFarm()
     local s = getState()
     if not s then return false, "PlayerData not loaded" end
+    if raidAutoEnabled() then
+        State.lastRewardMessage = "Story farm waits while Auto raid boss / Auto event boss is ON. Turn the raid toggles OFF to resume story."
+        return false, "Auto raid/event boss is ON"
+    end
     local diff = math.clamp(math.floor(tonumber(CONFIG.StoryDifficulty) or 1), 1, 4)
     local configured = math.floor(tonumber(CONFIG.StoryStage) or 0)
     local stage = configured
     if stage <= 0 then
         local first = storyFirstStage(diff)
         local highest = highestClearedStage(s, diff)
-        stage = highest < first and first or math.min(tonumber(Story.Count) or 65, highest + 1)
+        stage = highest < first and first or math.min(storyMaxStage(), highest + 1)
     end
-    if stage < 1 or stage > 65 then return false, "Invalid story stage" end
+    if stage < 1 or stage > storyMaxStage() then return false, "Invalid story stage" end
     fire("Setting", "auto", true)
     -- Difficulty chaining needs the next-stage mode; repeat would never leave
     -- the stage/chapter and therefore could never finish a difficulty.
@@ -2418,7 +3192,7 @@ local function petSummaryText(s)
         lines[#lines + 1] = string.format("• %s %s — %s — stars %s%s — %s", list[i].id, petName(p), tostring(p.k or "?"), tostring(p.st or 0), p.sh and " shiny" or "", table.concat(rolls, ", "))
     end
     lines[#lines + 1] = ""
-    lines[#lines + 1] = "Pet hatching, selling and fusion are currency/resource actions; kept manual here. The Pet remote supports hatch/equip/lock, but no pet changes are made automatically."
+    lines[#lines + 1] = "Pet hatching has an opt-in auto toggle on this tab. Selling and fusion remain manual; equipping is done only by the explicit best-pet button. The Pet remote supports hatch/equip/lock."
     return table.concat(lines, "\n")
 end
 
@@ -2477,14 +3251,32 @@ end
 
 local function bossSummaryText(s)
     if not s then return "Loading…" end
-    local now = os.time()
-    local up = (now % 21600) < 3600
-    local left = math.max(0, math.min(3600 - (now % 3600), 21600 - (now % 21600)))
+    local now = ServerClock and type(ServerClock.Now) == "function" and ServerClock.Now() or os.time()
+    local wbState = "schedule unavailable"
+    if WorldBoss and type(WorldBoss.Up) == "function" then
+        local okUp, up = pcall(WorldBoss.Up, now)
+        if okUp then
+            if up then
+                local okL, leaves = pcall(WorldBoss.LeavesIn, now)
+                wbState = "window OPEN" .. ((okL and tonumber(leaves)) and (", leaves in " .. durationText(leaves)) or "")
+            else
+                local okN, nextIn = pcall(WorldBoss.NextIn, now)
+                wbState = "between windows" .. ((okN and tonumber(nextIn)) and (", next in " .. durationText(nextIn)) or "")
+            end
+        end
+    end
+    local rushLeft = 0
+    if BossRush and type(BossRush.RestLeft) == "function" then
+        local okR, left = pcall(BossRush.RestLeft, s.rushClearAt, now)
+        if okR and tonumber(left) then rushLeft = math.max(0, tonumber(left)) end
+    elseif tonumber(s.rushClearAt or 0) > 0 then
+        rushLeft = math.max(0, tonumber(s.rushClearAt) - now)
+    end
     local lines = {
         string.format("Story: best stage %s  •  Normal stage %d cleared to 3★  •  Story auto: %s", tostring(s.best or "?"), highestClearedStage(s, 1), tostring(s.storyAuto or false)),
         string.format("Raid wins: %s  •  Raid auto: %s  •  Arena tickets: %s", tostring(s.raidWins or 0), tostring(s.raidAuto or false), tostring(s.arenaTickets or 0)),
-        string.format("Boss Rush: ready cooldown %s  •  Elemental Rush wins: %s  •  Keys: %s", tostring(s.rushClearAt or 0), tostring(s.erushWins or 0), tostring(s.elemKeys or 0)),
-        string.format("World Boss: %s  •  bags: %s  •  Secret wins: %s", up and "window appears open" or "between windows", tostring(s.wbBags or 0), tostring(s.secretWins or 0)),
+        string.format("Boss Rush: %s  •  Elemental Rush wins: %s  •  Keys: %s", rushLeft > 0 and ("cooldown " .. durationText(rushLeft) .. " remaining") or "ready now", tostring(s.erushWins or 0), tostring(s.elemKeys or 0)),
+        string.format("World Boss: %s  •  bags: %s  •  Secret wins: %s", wbState, tostring(s.wbBags or 0), tostring(s.secretWins or 0)),
         string.format("Guild: %s  •  Guild boss fights: %s  •  kills: %s", tostring(s.guild or "none"), tostring(s.gbossFights or 0), tostring(s.gbossKills or 0)),
         "",
         "Dungeon is dev/listed-owner gated and is intentionally not included as a farm button.",
@@ -2521,7 +3313,7 @@ local function refreshHubUI(force)
         local diff = math.clamp(math.floor(tonumber(CONFIG.StoryDifficulty) or 1), 1, 4)
         local highest = highestClearedStage(s, diff)
         local first = storyFirstStage(diff)
-        local nextStage = highest < first and first or math.min(tonumber(Story.Count) or 65, highest + 1)
+        local nextStage = highest < first and first or math.min(storyMaxStage(), highest + 1)
         local chainLine = storyChainStatusText(s, diff)
         local lastAdvance = State.storyChain.lastAdvanceAt and State.storyChain.lastAdvanceAt > 0 and string.format(" (%.0fs ago: %s)", os.clock() - State.storyChain.lastAdvanceAt, tostring(State.storyChain.lastReason)) or ""
         local modeLine = string.format("Game auto: %s  •  Story auto: %s  •  Last start: %s", tostring(s.auto == true), tostring(s.storyAuto or false), State.lastStoryStartAt > 0 and (string.format("%.0fs ago", os.clock() - State.lastStoryStartAt)) or "not started yet")
@@ -2541,6 +3333,7 @@ local function refreshHubUI(force)
     if ui.petPlan and State.lastPetSummary then setDesc(ui.petPlan, State.lastPetSummary) end
     if ui.rewardsStatus then setDesc(ui.rewardsStatus, string.format("Daily claimed: %s  •  Daily streak: %s\nQuest bonus: %s\nCrest tokens: %s  •  Crest pity: %s\nAuto free-reward claims: %s\nLast reward action: %s", tostring(s.daily and s.daily.claimed == true), tostring(s.daily and s.daily.streak or "?"), tostring(s.quest and s.quest.bonus == true), tostring(s.crestTokens or 0), tostring(s.crestPity or 0), tostring(CONFIG.AutoRewards == true), tostring(State.lastRewardMessage or "none"))) end
     if ui.bosses then setDesc(ui.bosses, bossSummaryText(s)) end
+    if ui.bossStatus then setDesc(ui.bossStatus, State.lastRaidStatus) end
     if ui.inventory then setDesc(ui.inventory, inventoryText(s)) end
     if ui.presets then setDesc(ui.presets, presetSummaryText()) end
     if ui.webhookStatus then setDesc(ui.webhookStatus, string.format("Last webhook: %s\nURL configured: %s", tostring(State.lastWebhookStatus or "not sent"), (trim(CONFIG.WebhookUrl) ~= "" and "yes") or "no")) end
@@ -2578,11 +3371,19 @@ local function runTeamAnalysis()
         State.lastFutureScore = futureScore
         State.lastFutureBaseline = futureBaseline
         State.lastFutureReference = info.refText
-        State.lastRecommendedTeam = CONFIG.AutoLongTermPlanning and futureTeam or arranged
-        State.lastRecommendedScore = CONFIG.AutoLongTermPlanning and futureScore or score
-        State.lastTeamExplanation = CONFIG.AutoLongTermPlanning and State.lastFutureTeamExplanation or currentExplanation
+        local applyTeam, applyScore = arranged, score
+        if CONFIG.AutoLongTermPlanning and #futureTeam > 0 then
+            -- Choose the projected-potential members, but apply a formation
+            -- ordered from the real current stats. TeamPower ignores order;
+            -- front-row placement does not.
+            applyTeam = arrangeTeam(s, futureTeam)
+            applyScore = teamPowerOf(s, applyTeam)
+        end
+        State.lastRecommendedTeam = applyTeam
+        State.lastRecommendedScore = applyScore
+        State.lastTeamExplanation = currentExplanation
         State.lastCurrentScore = baseline
-        log("team analysis: current=%s/%s future=%s/%s mode=%s team=%s", fmt(baseline), fmt(score), fmt(futureBaseline), fmt(futureScore), CONFIG.AutoLongTermPlanning and "future" or "now", table.concat(State.lastRecommendedTeam, ","))
+        log("team analysis: current=%s/%s future=%s/%s appliedLive=%s mode=%s team=%s", fmt(baseline), fmt(score), fmt(futureBaseline), fmt(futureScore), fmt(applyScore), CONFIG.AutoLongTermPlanning and "future" or "now", table.concat(State.lastRecommendedTeam, ","))
     end)
     State.busy.team = false
     if not ok then State.lastTeamExplanation = "Team analysis failed: " .. tostring(err); log("team analysis error: %s", tostring(err)) end
@@ -2687,7 +3488,7 @@ local function startWindUI()
         Dashboard:Section({ Title = "Live account snapshot", Opened = true })
         State.ui.dashboard = Dashboard:Paragraph({ Title = "Loading PlayerData…", Desc = dashboardText(getState()) })
         Dashboard:Button({ Title = "Refresh dashboard", Justify = "Center", Icon = "solar:refresh-bold", Callback = function() refreshHubUI(true) end })
-        Dashboard:Paragraph({ Title = "Where to find everything", Desc = "Story Farm → start stage, Repeat, Auto Story Farm, and Chain difficulties after finishing Normal/Hard/Nightmare (ends at Abyss).\nSummon → Auto Summon on the live limited/featured special banner; choose target hero/rarity, x1 or x10, max gems and reserve.\nTeam & Gear → Auto best characters (follows Think ahead), Auto best swords/accessories, Auto XP scrolls; Unit Index; current and FUTURE team explanations; gear/crest optimizers.\nRolling → automatic weapon stat reforge with target grade D–X, and single-character or all-team crest rolling with target rarity / best-in-rarity option.\nPets → inspect bag and equip the best pet by TeamPower. Rewards → free claims and codes. Bosses & Raids → World Boss / Boss Rush controls. Mode Presets → save per-mode teams. Webhook → progress posts. Settings → AUTO toggle, verbose logs, stop.\nEverything that spends resources is opt-in and has a visible status paragraph. Dropdowns are wider so full labels are readable; most have a search box." })
+        Dashboard:Paragraph({ Title = "Where to find everything", Desc = "Story Farm → start stage, Repeat, Auto Story Farm, and Chain difficulties after finishing Normal/Hard/Nightmare (ends at Abyss).\nSummon → Auto Summon (normal/GOLD/DIAMOND tiers) on the live limited/featured special banner; choose target hero/rarity, x1 or x10, max gems, reserve and persistent resume.\nTeam & Gear → Auto best characters (follows Think ahead), Auto best swords/accessories, Auto XP scrolls; Unit Index; current and FUTURE team explanations; gear/crest optimizers.\nRolling → one-shot or PERSISTENT auto reforge (target grade D–X; auto-resumes when ore is earned), and single-character or all-team crest rolling with target rarity / best-in-rarity option.\nPets → inspect bag and equip the best pet by TeamPower. Rewards → free claims and codes. Bosses & Raids → AUTO RAID BOSS + AUTO EVENT BOSS (Krampus), World Boss / Boss Rush controls. Mode Presets → save per-mode teams. Webhook → progress posts. Settings → AUTO toggle, verbose logs, stop.\nEverything that spends resources is opt-in and has a visible status paragraph. Dropdowns are wider so full labels are readable; most have a search box." })
         Dashboard:Paragraph({ Title = "What power means", Desc = "Team Power is the game's own Meta.TeamPower. It combines every fighter's effective HP and attack, speed, crit, energy, lifesteal, damage reduction, healing, gear, crest, evolution, grade, pet, bond and team synergies. Per-unit values include their own stats; team bonus can raise the team total." })
 
         local StoryTab = Window:Tab({ Title = "Story Farm", Icon = "solar:play-circle-bold", Border = true })
@@ -2707,17 +3508,18 @@ local function startWindUI()
                 refreshHubUI(true)
             end,
         })
+        local maxStoryStage = storyMaxStage()
         State.ui.storyStageSlider = StoryTab:Slider({
             Title = "Stage (0 = automatic next)",
-            Desc = "Absolute story stage 1–65. 0 picks the highest cleared stage for this difficulty + 1.",
+            Desc = string.format("Absolute story stage 1–%d (from the live Story.Count). 0 picks the highest cleared stage for this difficulty + 1.", maxStoryStage),
             Step = 1,
-            Value = { Min = 0, Max = 65, Default = math.clamp(math.floor(tonumber(CONFIG.StoryStage) or 0), 0, 65) },
+            Value = { Min = 0, Max = maxStoryStage, Default = math.clamp(math.floor(tonumber(CONFIG.StoryStage) or 0), 0, maxStoryStage) },
             Callback = function(v)
                 if type(v) == "table" then
                     if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end
                 end
                 local n = tonumber(v)
-                if n and os.clock() >= (State.uiIgnoreUntil or 0) then setOption("StoryStage", math.clamp(math.floor(n), 0, 65)); refreshHubUI(true) end
+                if n and os.clock() >= (State.uiIgnoreUntil or 0) then setOption("StoryStage", math.clamp(math.floor(n), 0, maxStoryStage)); refreshHubUI(true) end
             end,
         })
         StoryTab:Toggle({ Title = "Repeat the same stage", Desc = "Off = the game's normal auto-next stage mode. On = Story auto repeat the selected stage. Ignored while Chain difficulties is ON (that option needs next-stage mode).", Value = CONFIG.StoryRepeat == true, Callback = function(v) if os.clock() < (State.uiIgnoreUntil or 0) then return end; setOption("StoryRepeat", v == true) end })
@@ -2791,7 +3593,7 @@ local function startWindUI()
         local Summon = Window:Tab({ Title = "Summon", Icon = "solar:star-bold", Border = true })
         Summon:Section({ Title = "Summon status", Opened = true })
         State.ui.summonSummary = Summon:Paragraph({ Title = "Resources and pity", Desc = "Loading…" })
-        Summon:Section({ Title = "Auto Summon — live special / limited banner", Opened = true })
+        Summon:Section({ Title = "Auto gem summon — live special / limited banner", Opened = true })
         -- Banner liveness is resolved OUTSIDE the WindUI build thread. Some
         -- game helpers yield; yielding during widget construction can lose the
         -- executor's plugin capability to create Instances.
@@ -2825,19 +3627,54 @@ local function startWindUI()
             if os.clock() < (State.uiIgnoreUntil or 0) then return end
             setOption("AutoSummonCount", dropdownText(v) == countChoices[2] and 10 or 1)
         end })
-        Summon:Slider({ Title = "Max gems to spend this run", Desc = "Hard spending limit on this auto-summon run. The worker also stops if one roll would exceed it.", Step = 1000, Value = { Min = 1000, Max = 200000, Default = math.clamp(math.floor(tonumber(CONFIG.AutoSummonMaxGems) or 5000), 1000, 200000) }, Callback = function(v)
+        local tierLabels, tierMap = {}, {}
+        for _, tier in ipairs(summonTierList()) do
+            local id = tostring(tier.id or "normal")
+            local label = string.upper(tostring(tier.name or id)) .. (tonumber(tier.cost) and (" — from " .. fmt(tonumber(tier.cost)) .. " gems/pull") or " — base gem cost")
+            tierLabels[#tierLabels + 1] = label
+            tierMap[label] = id
+        end
+        local tierValue = nil
+        for label, id in pairs(tierMap) do if id == summonTierId(CONFIG.AutoSummonTier) then tierValue = label; break end end
+        Summon:Dropdown({ Title = "Summon tier (gem cost rises with higher tiers)", Desc = "The game's SummonTiers: normal, gold, diamond (and any future tier). Gold/Diamond cost more gems per pull but use the game's better odds/pity for that tier. The actual per-pull and x10 cost is shown in the status line when a run starts.", Values = tierLabels, Value = tierValue or tierLabels[1], AllowNone = false, Width = 460, MenuWidth = 600, Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            local id = tierMap[dropdownText(v)]
+            if id then
+                setOption("AutoSummonTier", id)
+                setOption("AutoSummonDoneSig", "")
+                State.summonPersistent.nextAt = 0
+                State.lastAutoSummonStatus = "Summon tier set to " .. string.upper(summonTierName(id)) .. ". Gold/Diamond cost more gems per pull and use better odds."
+                setTextNow("summonStatus", State.lastAutoSummonStatus)
+            end
+        end })
+        Summon:Slider({ Title = "Max gems to spend this cycle", Desc = "Hard spending limit for one auto-summon run. With persistent mode ON, a new cycle starts after a cycle ends without the target, as long as gems remain above the reserve. The worker also stops if one roll would exceed this limit.", Step = 1000, Value = { Min = 1000, Max = 5000000, Default = math.clamp(math.floor(tonumber(CONFIG.AutoSummonMaxGems) or 5000), 1000, 5000000) }, Callback = function(v)
             if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
-            local n = tonumber(v); if n and os.clock() >= (State.uiIgnoreUntil or 0) then setOption("AutoSummonMaxGems", math.clamp(math.floor(n), 1000, 200000)) end
+            local n = tonumber(v); if n and os.clock() >= (State.uiIgnoreUntil or 0) then setOption("AutoSummonMaxGems", math.clamp(math.floor(n), 1000, 5000000)) end
         end })
         Summon:Slider({ Title = "Gem reserve (never spend below)", Desc = "The worker refuses a roll that would take gems below this reserve.", Step = 100, Value = { Min = 0, Max = 100000, Default = math.clamp(math.floor(tonumber(CONFIG.AutoSummonGemReserve) or 0), 0, 100000) }, Callback = function(v)
             if type(v) == "table" then if type(v.Value) == "number" then v = v.Value elseif type(v[1]) == "number" then v = v[1] elseif type(v[1]) == "table" then v = v[1].Value end end
             local n = tonumber(v); if n and os.clock() >= (State.uiIgnoreUntil or 0) then setOption("AutoSummonGemReserve", math.clamp(math.floor(n), 0, 100000)) end
         end })
-        Summon:Button({ Title = "Start auto summon from special banner", Justify = "Center", Icon = "solar:play-bold", Callback = function()
+        Summon:Toggle({ Title = "Persistent auto gem summon — keep going / resume when gems return", Desc = "Starts the selected banner/tier/target automatically and keeps running after each cycle until the target is found, then marks that banner+tier+target goal complete and waits for a settings change or Start. If gems are below cost+reserve it waits and resumes when enough gems are earned. Stop turns persistence OFF. Choose NORMAL, GOLD or DIAMOND in the tier dropdown above. This spends real gems down to your reserve.", Value = CONFIG.AutoSummonPersistent == true, Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            setOption("AutoSummonPersistent", v == true)
+            local sp = State.summonPersistent
+            if sp then sp.stopRequested = v ~= true; sp.nextAt = 0; sp.active = v == true end
+            if v ~= true then
+                stopAutoSummon()
+                State.lastAutoSummonStatus = "Persistent auto summon OFF — current summon call stopped."
+            else
+                State.lastAutoSummonStatus = "Persistent auto summon ON — checking gems, banner and target."
+            end
+            setTextNow("summonStatus", State.lastAutoSummonStatus)
+        end })
+        Summon:Button({ Title = "Start auto gem summon from special banner", Justify = "Center", Icon = "solar:play-bold", Callback = function()
+            setOption("AutoSummonDoneSig", "")
+            State.summonPersistent.nextAt = 0
             task.spawn(function() local ok, msg = startAutoSummon(); if not ok then State.lastAutoSummonStatus = tostring(msg); setTextNow("summonStatus", State.lastAutoSummonStatus) end end)
         end })
-        Summon:Button({ Title = "Stop auto summon", Justify = "Center", Icon = "solar:pause-bold", Callback = function() stopAutoSummon() end })
-        Summon:Paragraph({ Title = "How auto summon works", Desc = "Uses the ordinary Roll RemoteFunction with count, live banner id and the banner's normal gem price. It does not use Robux, Super Gems, free-pull tickets or preview purchases. Stops when the chosen target appears, the max-gem budget would be exceeded, gems are below the reserve, the banner ends, a refusal occurs or Stop is pressed. It waits for the normal SummonGap between calls and backs off on 'too fast'. Currently live The Queen's Hounds costs 1000 gems per x1 and 10000 per x10; target default includes either featured Mythic or the banner SECRET." })
+        Summon:Button({ Title = "Stop auto summon / persistent keeper", Justify = "Center", Icon = "solar:pause-bold", Callback = function() stopAutoSummonPersistent() end })
+        Summon:Paragraph({ Title = "How auto summon works", Desc = "Uses the ordinary Roll RemoteFunction with count, live banner id, and the selected tier (normal / gold / diamond from the game's SummonTiers). It spends gems only — no Robux, Super Gems, free-pull tickets or preview purchases. Gold and Diamond cost more gems per pull and use the game's better odds/pity for that tier. A run stops when the chosen target appears, the per-cycle gem budget would be exceeded, gems are below the reserve, the banner ends, a refusal occurs or Stop is pressed. Persistent mode starts another cycle after a non-target stop and waits/resumes automatically when enough gems are earned. A target hit marks that banner+tier+target complete until Start or an option change. It waits the normal SummonGap between calls and backs off on 'too fast'." })
 
         local Team = Window:Tab({ Title = "Team & Gear", Icon = "solar:cursor-square-bold", Border = true })
         Team:Section({ Title = "Team Builder", Opened = true })
@@ -2855,7 +3692,7 @@ local function startWindUI()
             State.autoLoadout.nextGearAt = 0
             if v ~= true and State.lastAutoLoadoutStatus:find("Auto best", 1, true) then State.lastAutoLoadoutStatus = "Auto best gear OFF." end
         end })
-        Team:Toggle({ Title = "Think ahead — pick team by fully-upgraded potential", Desc = "ON: recommendation and auto best characters maximize projected TeamPower after every hero is max level, awakened and max grade, each using equivalent copies of the best current-team accessory pair. OFF: use current actual strength. Current-team mix, pet, bond and crest are kept; see projection paragraph for assumptions.", Value = CONFIG.AutoLongTermPlanning == true, Callback = function(v)
+        Team:Toggle({ Title = "Think ahead — pick team by fully-upgraded potential", Desc = "ON: recommendation and auto best characters maximize projected TeamPower after every hero is max level, awakened and max grade, each using equivalent copies of the best current-team equipped gear set. OFF: use current actual strength. Current-team mix, pet, bond and crest are kept; the applied formation is always ordered from live stats. See projection paragraph for assumptions.", Value = CONFIG.AutoLongTermPlanning == true, Callback = function(v)
             if os.clock() < (State.uiIgnoreUntil or 0) then return end
             setOption("AutoLongTermPlanning", v == true)
             State.autoLoadout.nextTeamAt = 0
@@ -2902,7 +3739,7 @@ local function startWindUI()
             end)
         end })
         State.ui.teamPlan = Team:Paragraph({ Title = "Best team right now — what it does and why", Desc = State.lastTeamExplanation })
-        State.ui.teamFuture = Team:Paragraph({ Title = "FUTURE team — fully-upgraded projection", Desc = State.lastFutureTeamExplanation or "Press Analyze best team to project every owned character at max level, awakened and max grade with equivalent current-team accessories." })
+        State.ui.teamFuture = Team:Paragraph({ Title = "FUTURE team — hypothetical fully-upgraded projection", Desc = State.lastFutureTeamExplanation or "Press Analyze best team to project every owned character at max level, awakened and max grade with equivalent copies of the current team's equipped gear sets. This is a forecast, not current power." })
         Team:Section({ Title = "Unit Index", Opened = true })
         local s0 = getState()
         local labels, labelToId = {}, {}
@@ -3083,14 +3920,34 @@ local function startWindUI()
             local n = tonumber(v)
             if n and os.clock() >= (State.uiIgnoreUntil or 0) then setOption("ReforgeOreReserve", math.clamp(math.floor(n), 0, 5000)) end
         end })
+        Rolling:Toggle({ Title = "Persistent auto reforge — auto-resume when ore is earned", Desc = "Keeps reforging every targeted piece below the selected grade, resolves a pending Take New / Keep Old automatically by TeamPower, and moves to the next piece after a hit. When ore is too low it waits, then resumes as soon as enough ore is earned. It respects the ore reserve and survives reloads. Stop or switching this OFF cancels persistence.", Value = CONFIG.ReforgePersistentAuto == true, Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            setOption("ReforgePersistentAuto", v == true)
+            local rp = State.reforgePersistent
+            if rp then rp.stopRequested = v ~= true; rp.nextAt = 0; rp.active = v == true end
+            if v ~= true then
+                stopAutoReforge()
+                State.lastReforgeStatus = "Persistent auto reforge OFF — current roll stopped."
+            else
+                State.lastReforgeStatus = "Persistent auto reforge ON — checking eligible gear and ore."
+            end
+            setTextNow("reforgeStatus", State.lastReforgeStatus)
+        end })
+        local reforgePersistentChoices = { "All equipped pieces below target", "Only the selected piece" }
+        Rolling:Dropdown({ Title = "Persistent reforge target scope", Desc = "All equipped follows your active team and moves through pieces automatically. Selected piece only keeps fishing until that one piece reaches the target grade.", Values = reforgePersistentChoices, Value = CONFIG.ReforgePersistentScope == "Selected" and reforgePersistentChoices[2] or reforgePersistentChoices[1], AllowNone = false, Width = 420, MenuWidth = 540, Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            setOption("ReforgePersistentScope", dropdownText(v) == reforgePersistentChoices[2] and "Selected" or "All")
+            local rp = State.reforgePersistent
+            if rp then rp.nextAt = 0 end
+        end })
         Rolling:Button({ Title = "Auto reforge stats", Justify = "Center", Icon = "solar:refresh-bold", Callback = function()
             task.spawn(function() local ok, msg = startAutoReforge(); State.lastReforgeStatus = msg; setTextNow("reforgeStatus", msg) end)
         end })
         Rolling:Button({ Title = "Auto reforge ALL equipped to target+", Justify = "Center", Icon = "solar:refresh-bold", Callback = function()
             task.spawn(function() local ok, msg = startAutoReforgeAllEquipped(); if not ok then State.lastReforgeStatus = tostring(msg); setTextNow("reforgeStatus", State.lastReforgeStatus) end end)
         end })
-        Rolling:Button({ Title = "Stop auto reforge", Justify = "Center", Icon = "solar:pause-bold", Callback = function() stopAutoReforge() end })
-        Rolling:Paragraph({ Title = "How auto reforge works", Desc = "Uses Gear.autoreforge({gearId, targetTier}) one roll at a time, exactly like the Blacksmith auto bar. Single-piece stops on hit, out of ore, ore reserve, the attempt cap, or Stop. ALL-equipped is a separate button: it skips pieces already at target+, then reforge-loops each equipped piece below target one after another until all meet target or the TOTAL attempt cap / ore reserve / Stop. The game charges ORE for reforge, not gems. If a previous manual reforge is pending press Take New or Keep Old first. Nothing is sold, salvaged or locked." })
+        Rolling:Button({ Title = "Stop auto reforge / persistent keeper", Justify = "Center", Icon = "solar:pause-bold", Callback = function() stopAutoReforgePersistent() end })
+        Rolling:Paragraph({ Title = "How auto reforge works", Desc = "Uses Gear.autoreforge({gearId, targetTier}) one roll at a time, exactly like the Blacksmith auto bar. Single-piece stops on hit, out of ore, ore reserve, the attempt cap, or Stop. ALL-equipped is a one-shot batch: it skips pieces already at target+, then reforges each equipped piece below target one after another until all meet target or the TOTAL attempt cap / ore reserve / Stop. Persistent auto reforge (toggle above) is the repeat-forever mode: it keeps the selected/all-equipped goal, auto-resolves a pending roll using TeamPower, and waits/resumes whenever enough ore is earned above the reserve. Ore is read live before every roll. The game charges ORE for reforge, not gems. Nothing is sold, salvaged or locked." })
 
         Rolling:Section({ Title = "Crest rolling — choose the target rarity", Opened = true })
         State.ui.crestRollStatus = Rolling:Paragraph({ Title = "Auto crest roll status", Desc = State.lastCrestRollStatus })
@@ -3238,6 +4095,72 @@ local function startWindUI()
         local Bosses = Window:Tab({ Title = "Bosses & Raids", Icon = "solar:fire-bold", Border = true })
         Bosses:Section({ Title = "Mode overview", Opened = true })
         State.ui.bosses = Bosses:Paragraph({ Title = "Boss / raid state", Desc = "Loading…" })
+        Bosses:Section({ Title = "Auto raid boss / event boss (Krampus)", Opened = true })
+        local raidBossChoices, raidBossMap = { "Auto — game's live default raid boss" }, { ["Auto — game's live default raid boss"] = "auto" }
+        -- Raid boss keys are cached outside the WindUI build thread below.
+        local raidBossSeen = {}
+        for _, key in ipairs(State.cachedRaidBossKeys or {}) do
+            if not raidBossSeen[key] then
+                raidBossSeen[key] = true
+                local label = raidBossName(key) .. " — " .. tostring(key)
+                raidBossChoices[#raidBossChoices + 1] = label
+                raidBossMap[label] = key
+            end
+        end
+        local raidDiffChoices, raidDiffMap = { "Auto — highest difficulty affordable by recommended power" }, { ["Auto — highest difficulty affordable by recommended power"] = 0 }
+        for d = 1, raidDifficultyCount() do
+            local label = raidDifficultyName(d) .. " (difficulty " .. tostring(d) .. ")"
+            raidDiffChoices[#raidDiffChoices + 1] = label
+            raidDiffMap[label] = d
+        end
+        local raidBossValue = raidBossChoices[1]
+        for label, key in pairs(raidBossMap) do if key == (CONFIG.RaidBoss or "auto") then raidBossValue = label; break end end
+        local raidDiffValue = raidDiffChoices[1]
+        for label, d in pairs(raidDiffMap) do if d == (tonumber(CONFIG.RaidDifficulty) or 0) then raidDiffValue = label; break end end
+        local function resumeStoryAfterRaidOff()
+            if not CONFIG.AutoRaidBoss and not CONFIG.AutoEventBosses and CONFIG.AutoStoryFarm then
+                State.storyStartAttempted = false
+                State.storyStartFailUntil = 0
+            end
+        end
+        Bosses:Toggle({ Title = "Auto raid boss — farm the live normal raid rotation", Desc = "Creates and starts a raid through the normal Raid remote using the boss/difficulty selected below. After each result it starts the next one. If both this and the event-boss toggle are ON they alternate. It never hijacks a manual raid lobby; it waits for an existing party to finish.", Value = CONFIG.AutoRaidBoss == true, Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            setOption("AutoRaidBoss", v == true)
+            State.raidAutoState.nextAt = 0; State.raidAutoState.busy = false; State.raidAutoState.nextKind = "raid"
+            if v == true then State.lastRaidStatus = "Auto raid boss ON — checking the live raid rotation." elseif not CONFIG.AutoEventBosses then State.lastRaidStatus = "Auto raid is off." end
+            if v ~= true then resumeStoryAfterRaidOff() end
+            setTextNow("bossStatus", State.lastRaidStatus)
+        end })
+        Bosses:Toggle({ Title = "Auto event boss — Krampus while the event is active", Desc = "Uses the game's soloWinter event-boss path for Krampus, auto-picking the highest difficulty your live TeamPower can meet. It checks Raid.KrampusEnabled and the Pixelmas event flag and waits when the event is unavailable. Uses the same difficulty dropdown as raids.", Value = CONFIG.AutoEventBosses == true, Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            setOption("AutoEventBosses", v == true)
+            State.raidAutoState.nextAt = 0; State.raidAutoState.busy = false; State.raidAutoState.nextKind = "event"
+            if v == true then State.lastRaidStatus = "Auto event boss (Krampus) ON — checking the event." elseif not CONFIG.AutoRaidBoss then State.lastRaidStatus = "Auto raid is off." end
+            if v ~= true then resumeStoryAfterRaidOff() end
+            setTextNow("bossStatus", State.lastRaidStatus)
+        end })
+        Bosses:Dropdown({ Title = "Auto raid boss target", Desc = "Auto follows the game's live default raid boss (Raid.BossKey). The list is read from the live Raid.List rotation when this window loads.", Values = raidBossChoices, Value = raidBossValue, AllowNone = false, Width = 460, MenuWidth = 600, Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            local key = raidBossMap[dropdownText(v)]
+            if key then setOption("RaidBoss", key); State.raidAutoState.nextAt = 0 end
+        end })
+        Bosses:Dropdown({ Title = "Auto raid / event difficulty", Desc = "Auto compares your live TeamPower with Raid.Rec(boss, difficulty) and picks the highest affordable difficulty; if none meets the target it starts at the easiest. Choose a fixed difficulty here to override that.", Values = raidDiffChoices, Value = raidDiffValue, AllowNone = false, Width = 460, MenuWidth = 600, Callback = function(v)
+            if os.clock() < (State.uiIgnoreUntil or 0) then return end
+            local d = raidDiffMap[dropdownText(v)]
+            if d then setOption("RaidDifficulty", d); State.raidAutoState.nextAt = 0 end
+        end })
+        State.ui.bossStatus = Bosses:Paragraph({ Title = "Auto raid status", Desc = State.lastRaidStatus })
+        Bosses:Button({ Title = "Stop auto raid / event boss (turn both OFF)", Justify = "Center", Icon = "solar:pause-bold", Callback = function()
+            if CONFIG.AutoRaidBoss then setOption("AutoRaidBoss", false) end
+            if CONFIG.AutoEventBosses then setOption("AutoEventBosses", false) end
+            local st = State.raidAutoState
+            if st then st.nextAt = 0; st.busy = false; st.inRaid = false end
+            resumeStoryAfterRaidOff()
+            State.lastRaidStatus = "Auto raid OFF. A raid already in progress is allowed to finish naturally."
+            setTextNow("bossStatus", State.lastRaidStatus)
+        end })
+        Bosses:Paragraph({ Title = "How auto raid works", Desc = "Normal raids use Raid.create(difficulty, boss) then Raid.start. Krampus uses Raid.soloWinter(difficulty, 'krampus') then Raid.start. Difficulty Auto picks the highest Raid.Rec that your live Meta.TeamPower meets (easiest if none). Both toggles ON alternate normal raid → Krampus → normal raid. The keeper starts automatically when idle and waits while a raid is in progress; it never creates a second party while one exists. While either toggle is ON, Auto Story Farm waits instead of fighting the raid. Boss Rush/World Boss stay manual below." })
+        Bosses:Section({ Title = "World Boss / Boss Rush", Opened = true })
         Bosses:Button({ Title = "View World Boss (read-only)", Justify = "Center", Callback = function()
             task.spawn(function()
                 local ok, res = invoke("WorldBoss", "view")
@@ -3256,15 +4179,22 @@ local function startWindUI()
             task.spawn(function()
                 local s = getState()
                 if not s then return end
-                local left = tonumber(s.rushClearAt or 0)
-                if left > 0 and left > os.time() then State.lastRewardMessage = "Boss Rush is on cooldown."; refreshHubUI(true); return end
+                local now = ServerClock and type(ServerClock.Now) == "function" and ServerClock.Now() or os.time()
+                local left = 0
+                if BossRush and type(BossRush.RestLeft) == "function" then
+                    local okR, value = pcall(BossRush.RestLeft, s.rushClearAt, now)
+                    if okR and tonumber(value) then left = math.max(0, tonumber(value)) end
+                elseif tonumber(s.rushClearAt or 0) > now then
+                    left = tonumber(s.rushClearAt) - now
+                end
+                if left > 0 then State.lastRewardMessage = "Boss Rush is on cooldown (" .. durationText(left) .. " remaining)."; refreshHubUI(true); return end
                 fire("Setting", "opt", { "rushAuto", true })
                 local ok, res = invoke("Rush", "start", "bijuu")
                 State.lastRewardMessage = ok and "Boss Rush start sent." or ("Boss Rush: " .. tostring(res and res.msg or "refused"))
                 log("%s", State.lastRewardMessage); refreshHubUI(true)
             end)
         end })
-        Bosses:Paragraph({ Title = "Raids / Elemental Rush / Secret boss", Desc = "Raid: your account is already allowed to create/join through the normal Raid screen; it needs a boss/difficulty/party selection, so it is kept manual here. Elemental Rush requires an all-weak-element team and consumes keys after 3 free wins — kept manual. Secret offers are timed events; opt-in through the game's setting if desired. Dungeon is dev-only. No boss start is retried automatically." })
+        Bosses:Paragraph({ Title = "Elemental Rush / Secret / Dungeon", Desc = "Elemental Rush requires an all-weak-element team and consumes keys after 3 free wins — kept manual. Secret offers are timed events; opt-in through the game's setting if desired. Dungeon is dev-only. Manual raids still work from the game screen; auto raid waits for those to finish instead of fighting them." })
 
         local Inventory = Window:Tab({ Title = "Inventory", Icon = "solar:bag-bold", Border = true })
         Inventory:Section({ Title = "Account inventory", Opened = true })
@@ -3365,10 +4295,13 @@ local function stopHub(reason)
     -- spending scrolls alongside the next hub instance.
     if State.autoReforge then State.autoReforge.active = false; State.autoReforge.stopRequested = true end
     if State.autoReforgeBatch then State.autoReforgeBatch.active = false; State.autoReforgeBatch.stopRequested = true end
+    if State.reforgePersistent then State.reforgePersistent.active = false; State.reforgePersistent.stopRequested = true end
     if State.autoCrest then State.autoCrest.active = false; State.autoCrest.stopRequested = true end
     if State.autoCrestBatch then State.autoCrestBatch.active = false; State.autoCrestBatch.stopRequested = true end
     if State.crestPersistent then State.crestPersistent.stopRequested = true; State.crestPersistent.active = false end
     if State.autoSummon then State.autoSummon.active = false; State.autoSummon.stopRequested = true end
+    if State.summonPersistent then State.summonPersistent.stopRequested = true; State.summonPersistent.active = false end
+    if State.raidAutoState then State.raidAutoState.busy = false; State.raidAutoState.active = false end
     if State.scrollState then State.scrollState.stopRequested = true; State.scrollState.busy = false end
     if State.hatchState then State.hatchState.stopRequested = true; State.hatchState.busy = false end
     if State.awakenState then State.awakenState.stopRequested = true; State.awakenState.busy = false end
@@ -3438,12 +4371,47 @@ HUB_ENV.PixelLegendsHub = {
         startAutoReforge = startAutoReforge,
         startAutoReforgeAll = startAutoReforgeAllEquipped,
         stopAutoReforge = stopAutoReforge,
+        startAutoReforgePersistent = function()
+            setOption("ReforgePersistentAuto", true)
+            local rp = State.reforgePersistent; if rp then rp.stopRequested = false; rp.nextAt = 0; rp.active = true end
+            State.lastReforgeStatus = "Persistent auto reforge ON — checking eligible gear and ore."
+            return true
+        end,
+        stopAutoReforgePersistent = stopAutoReforgePersistent,
         startAutoCrestRoll = startAutoCrestRoll,
         startAutoCrestAllTeam = startAutoCrestAllTeam,
         stopAutoCrestRoll = stopAutoCrestRoll,
         startAutoSummon = startAutoSummon,
         stopAutoSummon = stopAutoSummon,
-        summonInfo = function() return { active = State.autoSummon and State.autoSummon.active, status = State.lastAutoSummonStatus } end,
+        startAutoSummonPersistent = function()
+            setOption("AutoSummonPersistent", true)
+            setOption("AutoSummonDoneSig", "")
+            local sp = State.summonPersistent; if sp then sp.stopRequested = false; sp.nextAt = 0; sp.active = true end
+            return true
+        end,
+        stopAutoSummonPersistent = stopAutoSummonPersistent,
+        summonInfo = function() return { active = State.autoSummon and State.autoSummon.active, persistent = CONFIG.AutoSummonPersistent == true, tier = CONFIG.AutoSummonTier, status = State.lastAutoSummonStatus, doneSig = CONFIG.AutoSummonDoneSig } end,
+        startAutoRaid = function()
+            setOption("AutoRaidBoss", true)
+            local st = State.raidAutoState; if st then st.nextAt = 0; st.busy = false; st.nextKind = "raid" end
+            return true
+        end,
+        startAutoEventBoss = function()
+            setOption("AutoEventBosses", true)
+            local st = State.raidAutoState; if st then st.nextAt = 0; st.busy = false; st.nextKind = "event" end
+            return true
+        end,
+        stopAutoRaid = function()
+            setOption("AutoRaidBoss", false); setOption("AutoEventBosses", false)
+            local st = State.raidAutoState; if st then st.nextAt = 0; st.busy = false end
+            if CONFIG.AutoStoryFarm then State.storyStartAttempted = false; State.storyStartFailUntil = 0 end
+            State.lastRaidStatus = "Auto raid OFF."
+            return true
+        end,
+        raidInfo = function()
+            local st = State.raidAutoState
+            return { status = State.lastRaidStatus, inRaid = st and st.inRaid == true, nextAt = st and st.nextAt, ownedPartyId = st and st.ownedPartyId, nextKind = st and st.nextKind }
+        end,
         resolvePendingReforge = resolvePendingReforge,
         pendingReforgeText = function() return pendingReforgeText(getState()) end,
         storyChainInfo = function()
@@ -3452,7 +4420,7 @@ HUB_ENV.PixelLegendsHub = {
         end,
         setTrackedStoryDifficulty = setTrackedStoryDifficulty,
         rollingInfo = function()
-            return { reforge = State.autoReforge, crest = State.autoCrest, reforgeStatus = State.lastReforgeStatus, crestStatus = State.lastCrestRollStatus }
+            return { reforge = State.autoReforge, reforgePersistent = State.reforgePersistent, crest = State.autoCrest, reforgeStatus = State.lastReforgeStatus, crestStatus = State.lastCrestRollStatus }
         end,
         startStoryFarm = startStoryFarm,
         stopStoryAuto = stopStoryAuto,
@@ -3504,6 +4472,12 @@ if CONFIG.AutoBattle then fire("Setting", "auto", true) end
 local okLive, liveBanners = pcall(liveSpecialBanners)
 State.cachedLiveBanners = okLive and liveBanners or {}
 if not okLive then log("liveSpecialBanners error: %s", tostring(liveBanners)) end
+local okRaidList, raidListNow = pcall(function()
+    if Raid and type(Raid.Refresh) == "function" then Raid.Refresh() end
+    return (Raid and type(Raid.List) == "table") and Raid.List or {}
+end)
+State.cachedRaidBossKeys = okRaidList and copyList(raidListNow) or {}
+if not okRaidList then log("raid rotation cache error: %s", tostring(raidListNow)) end
 spawnTracked(startWindUI)
 
 spawnTracked(function()
@@ -3520,7 +4494,7 @@ spawnTracked(function()
                 if CONFIG.AutoRewards and State.lastRewardDay ~= tonumber(s.day or 0) then
                     claimAllRewardsOnce(false)
                 end
-                if CONFIG.AutoStoryFarm and not State.storyStartAttempted and os.clock() >= (State.storyStartFailUntil or 0) then
+                if CONFIG.AutoStoryFarm and not raidAutoEnabled() and not State.storyStartAttempted and os.clock() >= (State.storyStartFailUntil or 0) then
                     State.storyStartAttempted = true
                     local okStart = startStoryFarm()
                     if not okStart then State.storyStartAttempted = false end
@@ -3530,7 +4504,7 @@ spawnTracked(function()
                     if sc.training then
                         local allMax, progress = teamTrainingProgress(s)
                         local trackedTrain = math.clamp(math.floor(tonumber(CONFIG.StoryDifficulty) or 1), 1, 4)
-                        if allMax and (os.clock() - (sc.trainingStartedAt or 0) >= 2) and not isBattleBusy() then
+                        if allMax and (os.clock() - (sc.trainingStartedAt or 0) >= 2) and not isBattleBusy() and not raidAutoEnabled() then
                             sc.training = false
                             sc.consecutiveDefeats = 0
                             sc.verifyAt = nil
@@ -3543,7 +4517,7 @@ spawnTracked(function()
                         end
                     end
                     -- Hub-scheduled next difficulty when the game did not schedule it itself.
-                    if sc.pendingAt and os.clock() >= sc.pendingAt then
+                    if not raidAutoEnabled() and sc.pendingAt and os.clock() >= sc.pendingAt then
                         sc.pendingAt = nil
                         local pd = sc.pendingDiff
                         if pd and (tonumber(CONFIG.StoryDifficulty) or 1) == pd and not Story.Beaten(s, pd) then
@@ -3566,7 +4540,7 @@ spawnTracked(function()
                         end
                     end
                     -- Verify that a game-scheduled auto-next actually started the next difficulty.
-                    if sc.verifyAt and os.clock() >= sc.verifyAt then
+                    if not raidAutoEnabled() and sc.verifyAt and os.clock() >= sc.verifyAt then
                         sc.verifyAt = nil
                         local pd = tonumber(CONFIG.StoryDifficulty) or 1
                         local cleared = storyProgressCounts(s, pd)
@@ -3598,10 +4572,13 @@ spawnTracked(function()
                     State.storyChain.pendingAt = nil
                     State.storyChain.verifyAt = nil
                 end
+                raidTick(s)
+                summonPersistentTick(s)
+                reforgePersistentTick(s)
+                crestPersistentTick(s)
                 autoLoadoutTick(s)
                 autoScrollTick(s)
                 autoHatchTick(s)
-                crestPersistentTick(s)
                 autoAwakenTick(s)
                 autoDupeTick(s)
                 autoGearBreakTick(s)
