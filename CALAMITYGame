@@ -773,6 +773,11 @@ local function runTo(goalFn, stopDist, timeout, owner)
     local started = os.clock()
     local lastReason = "moving"
     while State.running and os.clock() - started < (timeout or 6) do
+        -- Cancel an in-flight automated run the moment its feature is switched
+        -- off (panic, toggle, low-HP stop). Without this the current runTo kept
+        -- stepping until its 8-9s timeout even after automation was turned OFF.
+        if owner == "mission" and not CONFIG.AutoMission then releaseMove(owner) return false, "mission off" end
+        if owner == "farm" and not CONFIG.AutoFarm then releaseMove(owner) return false, "farm off" end
         if CONFIG.UnderMapHover then return false, "hover active" end
         local _, _, hum = getChar()
         if not hum or hum.Health <= 0 then return false, "character lost" end
@@ -1939,6 +1944,22 @@ end
 
 local function missionIsTurnIn(job, pin)
     if not job then return false end
+    local rows = job.Rows
+    if type(rows) == "table" and #rows >= 2 then
+        -- Never return for turn-in while any non-final row is unfinished. Several
+        -- jobs (The lift, for example) already send State="bring" and a Kagemura
+        -- pin while a field step is still pending. Trusting State/PinName alone
+        -- dragged the player away from The Old Temple and back to Kagemura over
+        -- and over before the job was ready to hand in.
+        for i = 1, #rows - 1 do
+            if not (type(rows[i]) == "table" and rows[i].Done == true) then
+                return false
+            end
+        end
+        if type(rows[#rows]) == "table" and rows[#rows].Done == true then
+            return false
+        end
+    end
     local state = string.lower(tostring(job.State or ""))
     local pinName = string.lower(tostring(job.PinName or ""))
     if state:find("bring", 1, true) or state:find("return", 1, true) or state:find("turnin", 1, true) or state:find("report", 1, true) then
@@ -1946,17 +1967,10 @@ local function missionIsTurnIn(job, pin)
     end
     if pinName:find("kagemura", 1, true) then return true end
     if pin and (pin - KAGEMURA_PIN).Magnitude <= 16 then return true end
-    local rows = job.Rows
     if type(rows) == "table" and #rows >= 2 then
-        local allEarlier = true
-        for i = 1, #rows - 1 do
-            if not (type(rows[i]) == "table" and rows[i].Done == true) then allEarlier = false break end
-        end
-        if allEarlier and not (type(rows[#rows]) == "table" and rows[#rows].Done == true) then
-            local lastText = string.lower(tostring(type(rows[#rows]) == "table" and rows[#rows].Text or ""))
-            if lastText:find("kagemura", 1, true) or lastText:find("done", 1, true) or lastText:find("report", 1, true) or lastText:find("bring", 1, true) then
-                return true
-            end
+        local lastText = string.lower(tostring(type(rows[#rows]) == "table" and rows[#rows].Text or ""))
+        if lastText:find("kagemura", 1, true) or lastText:find("done", 1, true) or lastText:find("report", 1, true) or lastText:find("bring", 1, true) then
+            return true
         end
     end
     return false
@@ -2411,6 +2425,31 @@ local function missionThink()
 
     -- Drop / lift / other: follow the pin and use mission prompts near it.
     State.mission.phase = "waypoint"
+    local rows = job.Rows
+    local unfinished = nil
+    if type(rows) == "table" and #rows >= 2 then
+        for i = 1, #rows - 1 do
+            if not (type(rows[i]) == "table" and rows[i].Done == true) then unfinished = i break end
+        end
+    end
+    local pinLower = string.lower(tostring(job.PinName or ""))
+    local pinIsKagemura = pinLower:find("kagemura", 1, true) ~= nil
+        or (pin and (pin - KAGEMURA_PIN).Magnitude <= 20)
+    if unfinished and pinIsKagemura then
+        -- The live pin already points back to Kagemura while an earlier field
+        -- step is unfinished (The lift: "Put down what comes for it"). Hold
+        -- instead of walking to Kagemura. Auto-Farm can clear threats if ON.
+        State.mission.phase = "waiting_step"
+        State.mission.fieldHold = true
+        releaseMove("mission")
+        local rowText = tostring(type(rows[unfinished]) == "table" and rows[unfinished].Text or "field step")
+        if CONFIG.AutoFarm then
+            State.mission.status = string.format("%s • %s • step %d unfinished: %s — Auto-Farm is clearing threats nearby; holding position instead of returning to Kagemura", tostring(job.Title), remainTxt, unfinished, rowText)
+        else
+            State.mission.status = string.format("%s • %s • step %d unfinished: %s — NOT returning to Kagemura; finish this field step here (enable Auto-Farm if it is a fight)", tostring(job.Title), remainTxt, unfinished, rowText)
+        end
+        return
+    end
     if pin then
         local d = (pin - root.Position).Magnitude
         if d > 8 then
