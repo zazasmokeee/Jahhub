@@ -104,6 +104,19 @@
 -- straight-down lookAt is degenerate); it is used by Auto-Farm/Auto-Mission
 -- combat, the Zen'in ritual fight and the 30 ms attach hold whenever
 -- AttackPosition == "above". "Behind" and "Default" keep the flat facePosition.
+--
+-- v1.1.14 (2026-12-31 ~13:55 ET) — AutoGuide description corrected (no
+-- behavior change). The toggle description claimed AutoGuide "only navigates:
+-- it does not answer dialogue, accept quests or fire prompts", but the worker
+-- intentionally drives the pin's dialogue (Story/TutorialCaveTalk/Standing),
+-- fires talk prompts, advances lines and picks matching replies. At Kagemura's
+-- "Get work" step it can select "GOT ANY WORK?" (or fall back to
+-- Standing("Work")) and thereby start an underworld job. On a perma/last-life
+-- character that surprise is dangerous, so the description now states exactly
+-- what AutoGuide does and warns not to enable it near jobs/quests. No runtime
+-- behavior changed. Also corrects the stale Kagemura menu comment at the
+-- Standing("Work") fallback (live Round 22: TABLE / GOT ANY WORK? / OLD INN /
+-- HIT JUJUTSU HIGH / I'M OUT / LEAVE).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -116,7 +129,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.13"
+local APP_VERSION = "1.1.14"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -3740,8 +3753,8 @@ local function buildUI()
     Progression:Section({ Title = "GuideNext autopilot", Opened = true })
     State.ui.guideStatus = Progression:Paragraph({ Title = "Guide", Desc = "GuideNext autopilot is OFF." })
     registerToggle("AutoGuide", Progression, {
-        Title = "Auto Guide — walk to the current GuideNext pin",
-        Desc = "OFF by default. Follows the first GuideNext entry that has a Pin, using the same unanchored step travel as the Travel tab (camera is never moved). It only navigates: it does not answer dialogue, accept quests or fire prompts — interact at the pin yourself. Yields while Auto-Mission/Auto-Farm or under-map hover is active, and stops on panic/low HP/life loss.",
+        Title = "Auto Guide — walk to and drive the current GuideNext pin",
+        Desc = "OFF by default. WARNING: this is NOT navigation-only. It walks to the first GuideNext entry that has a Pin using the same unanchored step travel as the Travel tab (camera is never moved), then fires the pin's talk prompt, advances dialogue and picks matching replies. At Kagemura's 'Get work' step it can choose 'GOT ANY WORK?' (or fall back to Standing('Work')) and thereby start a job. Do NOT enable near jobs or quests on a perma/last-life character. Yields while Auto-Mission/Auto-Farm or under-map hover is active, and stops on panic/low HP/life loss.",
         Value = CONFIG.AutoGuide == true,
         Callback = function(v) if not State.uiSyncing then setOption("AutoGuide", v == true) end end,
     })
@@ -8254,6 +8267,9 @@ function FN.guideFindTalkPrompt(rootPos, entry, pin)
     return best, bestD
 end
 
+-- NOTE (v1.1.14): this fires prompts and advances/chooses dialogue; it can
+-- accept quests or request work. The AutoGuide toggle description warns about
+-- this. Read the whole function before enabling AutoGuide near a job/quest.
 function FN.guideDriveDialogue(entry, now)
     local guiName, info = FN.guideOpenDialogue()
     if not guiName then return nil end
@@ -8441,9 +8457,12 @@ function FN.guideLoop()
                                     log("Guide talk: Kagemura work blocked by outstanding debt — not auto-paying; pay manually")
                                 end
                             elseif kageStep and (T.attempts or 0) >= 1 and (jobNow == nil or tostring(jobNow) == "") and now - (T.lastAttemptAt or 0) >= 2.2 then
-                                -- Live: Kagemura's Standing menu offers TABLE / OWE / OUT / LEAVE
-                                -- (no Get work option). The guide says "Your phone's Get work, or
-                                -- ask him": use the same Standing("Work") the phone button sends.
+                                -- Live Round 22 (13:48): Kagemura's Standing menu offers TABLE /
+                                -- GOT ANY WORK? / ANYTHING AT THE OLD INN? / I WANT TO HIT JUJUTSU
+                                -- HIGH / I'M OUT / LEAVE. The choice matcher normally selects
+                                -- "GOT ANY WORK?" above; this is the fallback that sends the same
+                                -- Standing("Work") the phone button sends. Either path can start a
+                                -- job, which is why the AutoGuide description now warns.
                                 ensureApi()
                                 local rem = API.StandingRemote
                                 if not rem then
