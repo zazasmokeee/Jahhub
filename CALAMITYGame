@@ -325,6 +325,18 @@
 --     off → blockHeld=false, on → blockHeld=true, hotkeys allowed.)
 --   * Field summary gains a "Last-life guard: ON/OFF • Lives n • offensive
 --     automation BLOCKED (defence only)/allowed" line.
+--
+-- v1.1.28 (2026-12-31 ~17:55 ET, safety after the 17:21:44 death):
+--   * Boss hunter: while waiting/circling for a natural boss that is NOT up,
+--     if other hostiles (Faction=Curse or CurseUser, excluding natural-boss
+--     names — e.g. Mahoraga + adds) come within 48 studs, the hunter stops
+--     circling, sets State.boss.adds=true and lets Auto-Farm defend against
+--     them (farmTargetAllowed permits nearby CurseUser/curse targets while
+--     adds=true); logs "Boss hunt: adds nearby (…)" and resumes the rotation
+--     once they clear. Targets the 17:21 death pattern: circling an
+--     already-dead Ice Serpent spawn while Mahoraga/adds attacked, because a
+--     natural pick only ever allowed natural-boss targets.
+--   * Code-only: not live-tested in combat (safe-only round on the last life).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -337,7 +349,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.27"
+local APP_VERSION = "1.1.28"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -5300,6 +5312,14 @@ local function farmTargetAllowed(model, job)
     local pick = FN.activeFarmPick()
     if pick then
         if not isBossCandidate(model) then return false, curse end
+        -- v1.1.28: while the boss hunter is waiting/circling for a natural boss
+        -- (State.boss.adds set by bossHuntLoop), let Auto-Farm defend against
+        -- nearby curse / CurseUser adds (e.g. Mahoraga at 17:19-17:21) instead
+        -- of only ever targeting the natural boss. Cleared again when adds go.
+        if pick.kind == "natural" and State.boss and State.boss.adds == true then
+            local f = tostring(model:GetAttribute("Faction") or "")
+            if curse or f == "CurseUser" then return true, curse end
+        end
         local nm = string.lower(bossDisplayOf(model))
         if pick.kind == "natural" then
             -- Natural-boss hunt mode: whichever natural world boss is actually
@@ -11252,6 +11272,7 @@ local function bossHuntLoop()
         local pick = (CONFIG.AutoFarm == true and not lastLifeActive()) and FN.activeFarmPick() or nil
         if not pick then
             B.hunting = false
+            B.adds = false
             if B.wasHunting then
                 B.wasHunting = false
                 B.status = "Idle (Auto)"
@@ -11275,6 +11296,7 @@ local function bossHuntLoop()
             B.rotateIdx = 0
             B.rotateOrder = nil
             B.lastSeenName = nil
+            B.adds = false
             log("Boss hunt: target %s [%s]", pick.name, pick.kind)
         end
         local ch, root, hum = getChar()
@@ -11344,6 +11366,43 @@ local function bossHuntLoop()
                     end
                 else
                     B.lastSeenName = nil
+                    -- v1.1.28: while the natural boss is NOT up (waiting/circling),
+                    -- if other hostiles (curses / CurseUsers, e.g. Mahoraga + adds)
+                    -- come within 48 studs, stop circling and let Auto-Farm defend
+                    -- (farmTargetAllowed allows those adds while State.boss.adds).
+                    -- This is the 17:21 death pattern: circling for a boss that was
+                    -- already dead while adds burned the character down.
+                    local addName, addD = nil, math.huge
+                    local entsAdds = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+                    if entsAdds then
+                        for _, m in ipairs(entsAdds:GetChildren()) do
+                            if m:IsA("Model") and isBossCandidate(m) then
+                                local f = tostring(m:GetAttribute("Faction") or "")
+                                if (f == "Curse" or f == "CurseUser") and not natSet[string.lower(bossDisplayOf(m))] then
+                                    local hh = m:FindFirstChildOfClass("Humanoid")
+                                    local p = entityPos(m)
+                                    if hh and hh.Health > 0 and p then
+                                        local d = (p.Position - root.Position).Magnitude
+                                        if d <= 48 and d < addD then addD = d; addName = bossDisplayOf(m) end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if addName then
+                        B.adds = true
+                        B.hunting = false
+                        B.circlePhase = 0
+                        if now - (B.addsLogAt or 0) > 6 then
+                            B.addsLogAt = now
+                            log("Boss hunt: adds nearby (%s, d=%.0f) — pausing circle, Auto-Farm defending", addName, addD)
+                        end
+                        B.status = string.format("adds nearby (%s, %.0f studs) — Auto-Farm defending", addName, addD)
+                        continue
+                    elseif B.adds == true then
+                        B.adds = false
+                        log("Boss hunt: adds cleared — resuming the spawn rotation")
+                    end
                     local natList = {}
                     for _, e in ipairs((State.boss and State.boss.catalog) or FN.bossCatalog()) do
                         if e.kind == "natural" then natList[#natList + 1] = e end
