@@ -1798,6 +1798,7 @@ local function stopAllAutomation(reason, stopParryToo, skipWebhook)
     CONFIG.AutoDodge = false
     CONFIG.AutoAbilities = false
     CONFIG.AutoChants = false
+    CONFIG.PhoneQuestsEnabled = false
     if stopParryToo then CONFIG.AutoParry = false end
     syncToggle("AutoFarm", false)
     syncToggle("AutoMission", false)
@@ -1811,6 +1812,7 @@ local function stopAllAutomation(reason, stopParryToo, skipWebhook)
     syncToggle("AutoDodge", false)
     syncToggle("AutoAbilities", false)
     syncToggle("AutoChants", false)
+    syncToggle("PhoneQuestsEnabled", false)
     if stopParryToo then syncToggle("AutoParry", false) end
     releaseAllVirtual()
     releaseMove("farm")
@@ -6139,6 +6141,7 @@ end
 function FN.investLoop()
     while State.running do
         task.wait(0.7)
+        ensureApi()
         local I = State.invest
         if not CONFIG.AutoInvest then
             I.status = "Off"
@@ -6242,7 +6245,7 @@ function FN.afkLoop()
                 log("StillThere listener attached")
             end
         end
-        if not State.conns.userInput then
+        if not (State.conns.userInputBegan and State.conns.userInputChanged) then
             local okB, cb = pcall(function()
                 return UserInputService.InputBegan:Connect(function()
                     if os.clock() >= (State.afk.nudgeGuardUntil or 0) then State.afk.lastUserInput = os.clock() end
@@ -6253,7 +6256,8 @@ function FN.afkLoop()
                     if os.clock() >= (State.afk.nudgeGuardUntil or 0) then State.afk.lastUserInput = os.clock() end
                 end)
             end)
-            if okB and okC then State.conns.userInput = { cb, cc } end
+            if okB then State.conns.userInputBegan = cb end
+            if okC then State.conns.userInputChanged = cc end
         end
         local autoStill = CONFIG.AutoStillThere == true or CONFIG.AntiAFK == true
         if A.active and autoStill and A.answerAt and os.clock() >= A.answerAt then
@@ -6534,6 +6538,7 @@ end
 function FN.healLoop()
     while State.running do
         task.wait(0.4)
+        ensureApi()
         local H = State.heal
         if not CONFIG.AutoHeal then
             H.status = "Off"
