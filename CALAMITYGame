@@ -233,6 +233,30 @@
 --     curse closer than that range it queues a Dash dodge even with no attack
 --     visual/telegraph (DodgeCooldown paces dashes; red-zone escape takes
 --     priority while a Telegraph zone is on you).
+--
+-- v1.1.21 (2026-12-31 ~17:05 ET, user request: "also make it so you can choose
+-- which to attack for auto kill curses dropdown menu of whos alive and bosses
+-- so it goes to the boss place does a circle around the spawn and waits for it
+-- to spawn basically for the naturally spawning ones and for npc bosses like
+-- choso it goes over to chosos place and does it and for ones you have to talk
+-- to. to start it like mei mei it does that"):
+--   * Combat → Auto-kill curses: new "Auto-kill target (alive targets + bosses)"
+--     dropdown (State.ui.farmPickDropdown), refreshed ~2 s from live data:
+--     Auto (nearest) / living curses & curse-user bosses ("<name> · alive") /
+--     BOSS natural spawns / CHALLENGE talk-to-start bosses / FEAST curse
+--     bosses. Selection is CONFIG.FarmPick.
+--   * Picking a target restricts Auto-Farm to that exact display name —
+--     including CurseUser bosses (Maki, Choso, challenge bosses) that normal
+--     Auto-Farm never attacks (farmTargetAllowed → isBossCandidate + name).
+--   * New bossHuntLoop worker: living pick → travel if far, Auto-Farm chases
+--     and glues above. Natural boss (SpecialEncounters: ReaperMantis,
+--     GiantCentipede, IceSerpent, SpiderMother) not spawned → travel to its
+--     Burst/Land point, circle at BossHuntRadius (18) and wait while picked.
+--     CHALLENGE bosses (Mei Mei, Yuta, Higuruma, Megumi, Maki, Gojo) → walk to
+--     their place (BossWhere / ChallengeGrounds, live Maki at −1560,27,−206)
+--     and fire a Talk/Challenge prompt near them. FEAST bosses (Choso, Sukuna,
+--     Jogo, Hanami) → go to the room anchor when the map exposes one, else
+--     fight them where they stand in the world.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -245,7 +269,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.20"
+local APP_VERSION = "1.1.21"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -509,6 +533,9 @@ local DEFAULT_CONFIG = {
     FarmLowHPStop = true,
     FarmLowHP = 40,
     FarmPriority = "nearest", -- nearest | lowest_hp | boss | threat | mission
+    FarmPick = "", -- v1.1.21: chosen auto-kill target ("" = Auto, nearest); see the Combat picker
+    BossHuntRadius = 18, -- studs: circle radius around a natural boss spawn while waiting
+    BossHuntWaitSec = 180, -- keep circling/waiting for the natural spawn (re-checks forever while picked)
 
     -- Automation
     AutoPickup = false,
@@ -748,6 +775,9 @@ CONFIG.FarmStepSize = clampf(CONFIG.FarmStepSize, 10, 32)
 CONFIG.FarmStepDelay = clampf(CONFIG.FarmStepDelay, 0.12, 0.4)
 CONFIG.FarmCritInterval = clampf(CONFIG.FarmCritInterval, 1.5, 15)
 CONFIG.FarmLowHP = clampf(CONFIG.FarmLowHP, 10, 90)
+CONFIG.BossHuntRadius = clampf(CONFIG.BossHuntRadius, 6, 40)
+CONFIG.BossHuntWaitSec = clampf(CONFIG.BossHuntWaitSec, 30, 900)
+if type(CONFIG.FarmPick) ~= "string" then CONFIG.FarmPick = "" end
 CONFIG.PickupRange = clampf(CONFIG.PickupRange, 6, 70)
 CONFIG.MissionPayReserve = clampf(CONFIG.MissionPayReserve, 0, 100000)
 CONFIG.MissionFightRange = clampf(CONFIG.MissionFightRange, 30, 250)
@@ -1002,6 +1032,11 @@ local State = {
     invest = { status = "Off", total = 0, lastAt = 0, lastStat = "", errors = 0 },
     codex = { status = "Off", ready = 0, total = 0, exp = 0, found = 0, claims = 0, lastClaimAt = 0, lastOpenAt = 0, dataAt = 0, hooked = false, lastResult = "" },
     shrines = { status = "Idle", busy = false, total = 0, known = 0, unlocked = 0 },
+    boss = {
+        catalog = {}, map = {}, list = {}, lastRefresh = 0, status = "Idle (Auto)",
+        hunting = false, wasHunting = false, startedAt = 0, lastLogAt = 0, lastTravelAt = 0,
+        talkAt = 0, targetModel = nil, circlePhase = 0,
+    },
     afk = {
         active = false, choices = {}, correct = "", seenAt = 0, answerAt = nil, count = 0, lastChoice = "", status = "Idle",
         lastUserInput = os.clock(), lastNudgeAt = 0, nudgeCount = 0, nudgeGuardUntil = 0, nudgeKey = "",
@@ -2916,6 +2951,30 @@ local function buildUI()
             setOption("FarmPriority", map[v] or "nearest")
         end,
     })
+    State.ui.farmPickDropdown = Combat:Dropdown({
+        Title = "Auto-kill target (alive targets + bosses)",
+        Desc = "Auto (nearest) keeps normal farming. Pick a living curse/boss and Auto-Farm only hunts that target (chases it and glues above it). BOSS entries are naturally spawning bosses: the hub travels to the place, circles the spawn point and waits for it to appear. CHALLENGE entries are talk-to-start bosses (it walks to their place and uses their talk prompt). FEAST entries are Curse Feast bosses like Choso. The list refreshes from who is alive every ~2 s.",
+        Values = { "Auto (nearest)" },
+        Value = (CONFIG.FarmPick ~= nil and CONFIG.FarmPick ~= "" and CONFIG.FarmPick) or "Auto (nearest)",
+        AllowNone = false,
+        Width = 480,
+        MenuWidth = 680,
+        Callback = function(v)
+            local val = tostring(v or "Auto (nearest)")
+            if val == "Auto (nearest)" then val = "" end
+            setOption("FarmPick", val)
+            State.boss.lastRefresh = 0
+            State.boss.startedAt = os.clock()
+            State.boss.wasHunting = false
+            State.boss.lastLogAt = 0
+            if val == "" then
+                log("Auto-kill target: Auto (nearest)")
+            else
+                local e = State.boss.map and State.boss.map[val]
+                log("Auto-kill target: %s%s", e and e.name or val, e and (" [" .. e.kind .. "]") or "")
+            end
+        end,
+    })
     Combat:Slider({
         Title = "Farm search range (studs)",
         Desc = "Only curses/NPCs within this distance are considered.",
@@ -4816,12 +4875,254 @@ local function isBossLike(model)
         or nm:find("king of curses", 1, true) ~= nil or nm:find("mahoraga", 1, true) ~= nil
 end
 
+-- ── v1.1.21: auto-kill target picker + boss hunter ───────────────────────────
+-- The player can choose what Auto-Farm hunts instead of only "nearest":
+--   • living targets — any curse / curse-user boss currently in World.Entities
+--   • BOSS (natural) — the game's SpecialEncounters with their Burst/Land
+--     points: ReaperMantis (The Cedar Deep), GiantCentipede (The Abandoned
+--     High School), IceSerpent (The Frozen Lake), SpiderMother (The Old
+--     Hospital). The hub travels there, circles the spawn and waits for it.
+--   • CHALLENGE — ChallengeBosses with On=true (Mei Mei, Yuta Okkotsu,
+--     Hiromi Higuruma, Megumi Fushiguro, Maki Zen'in, Satoru Gojo): talk-to-
+--     start bosses. BossWhere() / ChallengeGrounds gives their place when the
+--     game exposes one (live: Maki at −1560, 27, −206 in The Cedar Deep).
+--   • FEAST — Curse Feast curse bosses (Choso, Sukuna, Jogo, Hanami).
+-- The dropdown is refreshed from live data (~2 s) so it shows who is alive.
+local BOSS_NAME_ATTRS = { "CurseName", "CurseUserName", "KaisenName" }
+
+local function bossDisplayOf(model)
+    if not model then return "" end
+    for _, k in ipairs(BOSS_NAME_ATTRS) do
+        local v = model:GetAttribute(k)
+        if type(v) == "string" and v ~= "" then return v end
+    end
+    return tostring(model.Name)
+end
+
+local function isBossCandidate(model)
+    if typeof(model) ~= "Instance" or not model:IsA("Model") then return false end
+    if model == LocalPlayer.Character or Players:GetPlayerFromCharacter(model) then return false end
+    if model:GetAttribute("CivilianName") ~= nil then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    local f = tostring(model:GetAttribute("Faction") or "")
+    if f == "Civilian" then return false end
+    return f == "Curse" or f == "CurseUser" or f == "Kaisen"
+        or model:GetAttribute("CurseName") ~= nil or model:GetAttribute("CurseUserName") ~= nil
+end
+
+-- Resolve a place for a boss entry: the entry's own pos (SpecialEncounters
+-- Burst / BossWhere result), else ChallengeGrounds.<name> BasePart, else a
+-- CurseFeast room model (SukunaRoom/SukunaCave/JogoRoom/HanamiRoom).
+function FN.bossAnchorPos(entry)
+    if type(entry) ~= "table" then return nil end
+    if typeof(entry.pos) == "Vector3" then return entry.pos end
+    local setup = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("Setup")
+    if not setup then return nil end
+    local names = { string.lower(tostring(entry.id or "")), string.lower(tostring(entry.name or "")) }
+    local cg = setup:FindFirstChild("ChallengeGrounds")
+    if cg then
+        for _, c in ipairs(cg:GetChildren()) do
+            local cn = string.lower(c.Name)
+            for _, w in ipairs(names) do
+                if w ~= "" and (cn == w or cn:find(w, 1, true)) then
+                    local p = nil
+                    if c:IsA("BasePart") then p = c.Position
+                    else
+                        local b = c:FindFirstChildWhichIsA("BasePart", true)
+                        if b then p = b.Position end
+                    end
+                    if p then return p end
+                end
+            end
+        end
+    end
+    for _, c in ipairs(setup:GetChildren()) do
+        local cn = string.lower(c.Name)
+        for _, w in ipairs(names) do
+            if w ~= "" and cn:find(w, 1, true) then
+                local b = c:FindFirstChildWhichIsA("BasePart", true)
+                if b then return b.Position end
+            end
+        end
+    end
+    return nil
+end
+
+function FN.bossCatalog()
+    local out, seen = {}, {}
+    local function add(e)
+        if type(e) ~= "table" or type(e.name) ~= "string" or e.name == "" then return end
+        local key = tostring(e.kind) .. "|" .. e.name
+        if seen[key] then return end
+        seen[key] = true
+        e.key = key
+        out[#out + 1] = e
+    end
+    local titan = ReplicatedStorage:FindFirstChild("Titan")
+    if not titan then return out end
+    local okSE, SE = pcall(function() return require(titan:FindFirstChild("SpecialEncounters")) end)
+    if okSE and type(SE) == "table" and type(SE.PLACES) == "table" then
+        for place, info in pairs(SE.PLACES) do
+            if type(info) == "table" and info.Encounter then
+                local def = (type(SE.ENCOUNTERS) == "table" and SE.ENCOUNTERS[info.Encounter]) or {}
+                local pos = nil
+                if typeof(info.Burst) == "Vector3" then pos = info.Burst
+                elseif typeof(info.Land) == "CFrame" then pos = info.Land.Position end
+                add({ kind = "natural", name = tostring(def.Name or info.Encounter), place = tostring(place),
+                    pos = pos, hp = def.Health, grade = def.Grade, recommend = def.Recommend, title = def.Title })
+            end
+        end
+    end
+    local okCB, CB = pcall(function() return require(titan:FindFirstChild("ChallengeBosses")) end)
+    if okCB and type(CB) == "table" and type(CB.List) == "table" then
+        local bw = nil
+        local okBW, bwm = pcall(function() return require(titan:FindFirstChild("BossWhere")) end)
+        if okBW and type(bwm) == "function" then bw = bwm end
+        for i, b in ipairs(CB.List) do
+            if type(b) == "table" and b.Name and b.On ~= false then
+                local pos = nil
+                if bw and b.Id then
+                    local okp, p = pcall(bw, b.Id)
+                    if okp and typeof(p) == "Vector3" then pos = p end
+                end
+                add({ kind = "challenge", name = tostring(b.Name), id = tostring(b.Id or ""), pos = pos,
+                    title = b.Title, order = i })
+            end
+        end
+    end
+    local okCF, CF = pcall(function() return require(titan:FindFirstChild("CurseFeast")) end)
+    if okCF and type(CF) == "table" and type(CF.K) == "table" and type(CF.K.Extract) == "table"
+        and type(CF.K.Extract.CurseBosses) == "table" then
+        local nice = { choso = "Choso", sukuna = "Sukuna", jogo = "Jogo", hanami = "Hanami" }
+        for id, on in pairs(CF.K.Extract.CurseBosses) do
+            if on then
+                add({ kind = "feast", name = nice[tostring(id):lower()] or tostring(id), id = tostring(id) })
+            end
+        end
+    end
+    return out
+end
+
+function FN.bossPickMap()
+    return State.boss.map
+end
+
+-- Resolve CONFIG.FarmPick → entry {kind, name, ...}. Survives reloads: if the
+-- live map is missing the display string, parse the deterministic prefixes.
+function FN.activeFarmPick()
+    local raw = trim(tostring(CONFIG.FarmPick or ""))
+    if raw == "" or raw == "Auto (nearest)" then return nil end
+    local map = State.boss and State.boss.map
+    local e = map and map[raw]
+    if e then return e end
+    local kind, name = "living", raw
+    local n1 = raw:match("^BOSS (.-) · ")
+    local n2 = raw:match("^CHALLENGE (.-) %(talk to start%)")
+    local n3 = raw:match("^FEAST (.-) %(boss%)")
+    if n1 then kind, name = "natural", n1
+    elseif n2 then kind, name = "challenge", n2
+    elseif n3 then kind, name = "feast", n3
+    else name = string.gsub(raw, " · alive$", "") end
+    if kind ~= "living" then
+        local catalog = (State.boss and State.boss.catalog) or FN.bossCatalog()
+        for _, ce in ipairs(catalog) do
+            if ce.name == name and ce.kind == kind then return ce end
+        end
+    end
+    return { kind = kind, name = name, key = kind .. "|" .. name }
+end
+
+-- Refresh the dropdown: "Auto (nearest)", who is alive right now, then the
+-- game's boss lists. dd:Refresh(values) is the WindUI API the market dropdown
+-- already uses.
+function FN.refreshFarmPickList(force)
+    local B = State.boss
+    if not B then return nil end
+    local now = os.clock()
+    if not force and (now - (B.lastRefresh or 0)) < 1.8 then return B.list end
+    B.lastRefresh = now
+    local catalog = FN.bossCatalog()
+    local map, list, seen = {}, {}, {}
+    list[#list + 1] = "Auto (nearest)"
+    local function push(display, entry)
+        if seen[display] then return end
+        seen[display] = true
+        list[#list + 1] = display
+        map[display] = entry
+    end
+    local liveNames = {}
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if ents then
+        for _, m in ipairs(ents:GetChildren()) do
+            if isBossCandidate(m) then
+                local nm = bossDisplayOf(m)
+                if nm ~= "" then liveNames[nm] = true end
+            end
+        end
+    end
+    local liveSorted = {}
+    for nm in pairs(liveNames) do liveSorted[#liveSorted + 1] = nm end
+    table.sort(liveSorted)
+    for _, nm in ipairs(liveSorted) do
+        push(nm .. " · alive", { kind = "living", name = nm })
+    end
+    local function orderKind(e)
+        if e.kind == "natural" then return 1 end
+        if e.kind == "challenge" then return 2 end
+        return 3
+    end
+    table.sort(catalog, function(a, b)
+        if orderKind(a) ~= orderKind(b) then return orderKind(a) < orderKind(b) end
+        return tostring(a.name) < tostring(b.name)
+    end)
+    for _, e in ipairs(catalog) do
+        local display
+        if e.kind == "natural" then
+            display = string.format("BOSS %s · %s (spawn — circle & wait)", e.name, tostring(e.place or "?"))
+        elseif e.kind == "challenge" then
+            display = string.format("CHALLENGE %s (talk to start)", e.name)
+        else
+            display = string.format("FEAST %s (boss)", e.name)
+        end
+        push(display, e)
+    end
+    map["Auto (nearest)"] = nil
+    local changed = false
+    local old = B.list
+    if not old or #old ~= #list then changed = true
+    else
+        for i = 1, #list do if old[i] ~= list[i] then changed = true break end end
+    end
+    B.catalog = catalog
+    B.map = map
+    B.list = list
+    local dd = State.ui and State.ui.farmPickDropdown
+    if changed and dd then
+        pcall(function() dd:Refresh(list) end)
+        local want = trim(tostring(CONFIG.FarmPick or ""))
+        if want ~= "" and map[want] then
+            pcall(function() if dd.Set then dd:Set(want) elseif dd.SetValue then dd:SetValue(want) end end)
+        end
+    end
+    return list
+end
+
 local function farmTargetAllowed(model, job)
     if not model:IsA("Model") then return false, false end
     local hum = model:FindFirstChildOfClass("Humanoid")
     if not hum or hum.Health <= 0 then return false, false end
     if model == LocalPlayer.Character or Players:GetPlayerFromCharacter(model) then return false, false end
     local curse = isCurse(model)
+    -- v1.1.21: an explicit target pick restricts Auto-Farm to that exact
+    -- target by display name — including CurseUser bosses (Maki / Choso /
+    -- Mei Mei / challenge bosses) that normal Auto-Farm never attacks.
+    local pick = FN.activeFarmPick()
+    if pick then
+        if not isBossCandidate(model) then return false, curse end
+        if string.lower(bossDisplayOf(model)) ~= string.lower(tostring(pick.name or "")) then return false, curse end
+        return true, curse
+    end
     -- Jujutsu Tech mission enemies (live 06:10 "The Takeover") are Faction=
     -- "CurseUser" + MissionTarget=<MissionWith> + MissionStage=<n>; "The crowd"
     -- (live 16:32 round 24) tags its revealed curse user with MissionCrowd=
@@ -5066,7 +5367,12 @@ local function farmLoop()
                     State.farm.target = nil
                     State.farm.missionFighting = false
                     if CONFIG.AutoFarm then
-                        State.farm.reason = CONFIG.FarmTargets == "both" and "No curse/NPC in range" or "No curse in range"
+                        local pick = FN.activeFarmPick()
+                        if pick then
+                            State.farm.reason = string.format("Target: %s — %s", pick.name, tostring(State.boss and State.boss.status or "waiting"))
+                        else
+                            State.farm.reason = CONFIG.FarmTargets == "both" and "No curse/NPC in range" or "No curse in range"
+                        end
                     elseif missionAuto then
                         State.farm.reason = "Auto-Mission: no target/threat in range"
                     else
@@ -9563,6 +9869,9 @@ local function refreshStatus(force)
         string.format("%s  •  %s", CONFIG.AutoFarm and "ON" or "OFF", tostring(f.reason or "Off")),
         string.format("Targets: %s  •  priority %s  •  range %d  •  engage %d  •  M1 every %.2fs", CONFIG.FarmTargets == "both" and "curses + NPCs" or "curses only", tostring(CONFIG.FarmPriority), math.floor(CONFIG.FarmRange), math.floor(CONFIG.FarmEngage), CONFIG.AttackInterval),
     }
+    if trim(tostring(CONFIG.FarmPick or "")) ~= "" then
+        farmLines[#farmLines + 1] = string.format("Target pick: %s  •  %s", tostring(CONFIG.FarmPick), tostring(State.boss and State.boss.status or ""))
+    end
     if CONFIG.AutoMission and CONFIG.MissionAutoFight and not CONFIG.AutoFarm then
         farmLines[2] = string.format("Auto-Mission combat: %s  •  engage %d  •  M1 every %.2fs",
             f.missionFighting and ("engaged with " .. tostring(f.targetName)) or "watching for targets/attackers",
@@ -10682,6 +10991,145 @@ State.actions.unlockShrines = function()
     return true
 end
 
+-- ── v1.1.21: boss hunter worker (drives the auto-kill target picker) ────────
+-- living pick: travel toward it if far; Auto-Farm chases / glues / attacks it.
+-- natural boss not alive: travel to its Burst/Land place, circle the spawn
+-- radius and wait for it to appear (keeps waiting while the pick stays set).
+-- challenge (talk-to-start): walk to the place; near the NPC fire its
+-- Talk/Challenge prompt when one exists, then Auto-Farm fights.
+-- feast (Choso etc.): go to the place when the map exposes one; otherwise
+-- wait for the boss to be in the world and fight it where it stands.
+local function bossHuntFindEntity(name)
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if not ents then return nil end
+    local want = string.lower(tostring(name or ""))
+    local best, bestPos, bestHum, bestD = nil, nil, nil, math.huge
+    for _, m in ipairs(ents:GetChildren()) do
+        if m:IsA("Model") and isBossCandidate(m) and string.lower(bossDisplayOf(m)) == want then
+            local hh = m:FindFirstChildOfClass("Humanoid")
+            local p = entityPos(m)
+            if hh and p and hh.Health > 0 then
+                local _, root = getChar()
+                local d = root and (p - root.Position).Magnitude or 0
+                if d < bestD then best, bestPos, bestHum, bestD = m, p, hh, d end
+            end
+        end
+    end
+    return best, bestPos, bestHum, bestD
+end
+
+local function bossHuntNearTalkPrompt(pos, maxDist)
+    local best, bestD = nil, maxDist or 13
+    for p in pairs(getPromptCache()) do
+        if p.Parent and p.Enabled and p:IsA("ProximityPrompt") then
+            local path = p:GetFullName()
+            if not path:find("KaisenLoot", 1, true) and not path:find("BankPrompt", 1, true) then
+                local pp = promptPos(p)
+                local d = pp and (pp - pos).Magnitude or 999
+                if d <= bestD then
+                    local txt = string.lower(tostring(p.ActionText or "") .. " " .. tostring(p.ObjectText or "") .. " " .. tostring(p.Name))
+                    if txt:find("talk", 1, true) or txt:find("challenge", 1, true) or txt:find("duel", 1, true)
+                        or txt:find("accept", 1, true) or txt:find("fight", 1, true) or txt:find("greet", 1, true) then
+                        best, bestD = p, d
+                    end
+                end
+            end
+        end
+    end
+    return best, bestD
+end
+
+local function bossHuntLoop()
+    while State.running do
+        task.wait(0.35)
+        FN.refreshFarmPickList(false)
+        local B = State.boss
+        local pick = (CONFIG.AutoFarm == true) and FN.activeFarmPick() or nil
+        if not pick then
+            B.hunting = false
+            if B.wasHunting then
+                B.wasHunting = false
+                B.status = "Idle (Auto)"
+                B.targetModel = nil
+            end
+            continue
+        end
+        if not B.wasHunting then
+            B.wasHunting = true
+            B.startedAt = os.clock()
+            B.lastLogAt = 0
+            B.lastTravelAt = 0
+            B.talkAt = 0
+            log("Boss hunt: target %s [%s]", pick.name, pick.kind)
+        end
+        local ch, root, hum = getChar()
+        if not (ch and root and hum) or hum.Health <= 0 then
+            B.status = "waiting for character"
+            continue
+        end
+        local now = os.clock()
+        local ent, epos, ehum, edist = bossHuntFindEntity(pick.name)
+        B.targetModel = ent
+        if ent then
+            B.hunting = false
+            B.circlePhase = 0
+            B.status = string.format("%s alive — %d HP, %.0f studs (Auto-Farm engaging)", pick.name, math.floor(ehum.Health), edist or 0)
+            if pick.kind == "challenge" and (edist or 999) <= 14 and now - (B.talkAt or 0) > 4 then
+                local prompt = bossHuntNearTalkPrompt(epos, 13)
+                B.talkAt = now
+                if prompt then
+                    pcall(function() prompt:InputHoldBegin() end)
+                    task.wait(0.12)
+                    pcall(function() prompt:InputHoldEnd() end)
+                    log("Boss hunt: challenge talk prompt fired (%s)", tostring(prompt.ActionText or prompt.Name))
+                end
+            end
+            local travelBeyond = math.max(140, (tonumber(CONFIG.FarmRange) or 130) + 10)
+            if (edist or 0) > travelBeyond and now - (B.lastTravelAt or 0) > 6 then
+                B.lastTravelAt = now
+                log("Boss hunt: %s is %.0f studs away — travelling", pick.name, edist or 0)
+                pcall(function() FN.travelToWaypointPos("boss " .. pick.name, epos, { stopDist = 16, timeout = 40 }) end)
+            end
+        else
+            local anchor = FN.bossAnchorPos(pick)
+            if not anchor then
+                B.hunting = false
+                B.status = string.format("%s not spawned and no map anchor known — waiting where you are", pick.name)
+                if now - (B.lastLogAt or 0) > 20 then
+                    B.lastLogAt = now
+                    log("Boss hunt: %s not in the world and no place anchor — waiting", pick.name)
+                end
+            else
+                local d = (anchor - root.Position).Magnitude
+                if d > 42 then
+                    B.hunting = false
+                    B.circlePhase = 0
+                    B.status = string.format("travelling to %s's place (%.0f, %.0f, %.0f) — %.0f studs", pick.name, anchor.X, anchor.Y, anchor.Z, d)
+                    if now - (B.lastTravelAt or 0) > 6 then
+                        B.lastTravelAt = now
+                        log("Boss hunt: travelling to %s's place (%.0f studs)", pick.name, d)
+                        pcall(function() FN.travelToWaypointPos("boss place " .. pick.name, anchor, { stopDist = 18, timeout = 40 }) end)
+                    end
+                else
+                    B.hunting = true
+                    local radius = clampf(CONFIG.BossHuntRadius, 6, 40)
+                    B.circlePhase = (B.circlePhase or 0) + 0.55
+                    local ang = B.circlePhase * 0.55
+                    root.Anchored = false
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.CFrame = CFrame.new(anchor.X + math.cos(ang) * radius, root.Position.Y, anchor.Z + math.sin(ang) * radius)
+                    local waited = now - (B.startedAt or now)
+                    B.status = string.format("circling %s's spawn (%s) — waiting (%ds)", pick.name, pick.kind, math.floor(waited))
+                    if now - (B.lastLogAt or 0) > 30 then
+                        B.lastLogAt = now
+                        log("Boss hunt: circling %s's spawn for %ds — not spawned yet (HP %d)", pick.name, math.floor(waited), math.floor(hum.Health))
+                    end
+                end
+            end
+        end
+    end
+end
+
 State.actions.gotoNearestSafe = function()
     local _, root, hum = getChar()
     if not (root and hum) then
@@ -11136,6 +11584,7 @@ local okInit, initErr = pcall(function()
     end
     launch("parry", parryLoop)
     launch("farm", farmLoop)
+    launch("bossHunt", bossHuntLoop)
     launch("attach", attachLoop)
     launch("pickup", pickupLoop)
     launch("mission", missionLoop)
