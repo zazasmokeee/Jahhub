@@ -161,6 +161,12 @@ local DEFAULT_CONFIG = {
     AutoHealHP = 55,
     AutoHealInterval = 3,
 
+    -- Anti-AFK: protects the session while idle (default ON; not a gameplay automation)
+    AntiAFK = true,
+    AntiAFKIdleSeconds = 45,
+    AntiAFKInterval = 60,
+    AntiAFKKey = "",
+
     -- Travel
     TravelStep = 20,
     TravelDelay = 0.16,
@@ -260,6 +266,7 @@ local function loadConfig()
                 elseif k == "MarketBuyItem" then maxLen = 48
                 elseif k == "InvestPriority" then maxLen = 160
                 elseif k == "AutoAbilitySlots" then maxLen = 32
+                elseif k == "AntiAFKKey" then maxLen = 24
                 elseif k == "WebhookUrl" then maxLen = 1024 end
                 CONFIG[k] = tostring(v):sub(1, maxLen)
             else
@@ -348,6 +355,9 @@ if CONFIG.ParryMode ~= "burst" and CONFIG.ParryMode ~= "single" and CONFIG.Parry
 CONFIG.ParryDelayMs = clampf(CONFIG.ParryDelayMs, 0, 200)
 CONFIG.AutoHealHP = clampf(CONFIG.AutoHealHP, 10, 95)
 CONFIG.AutoHealInterval = clampf(CONFIG.AutoHealInterval, 1, 15)
+CONFIG.AntiAFKIdleSeconds = clampf(CONFIG.AntiAFKIdleSeconds, 10, 600)
+CONFIG.AntiAFKInterval = clampf(CONFIG.AntiAFKInterval, 10, 600)
+CONFIG.AntiAFKKey = tostring(CONFIG.AntiAFKKey or ""):sub(1, 24)
 if CONFIG.RitualTarget ~= "auto" and not TEN_SHADOWS_SET[CONFIG.RitualTarget] then
     CONFIG.RitualTarget = "auto"
 end
@@ -463,7 +473,10 @@ local State = {
     },
     guide = { status = "Off", lastEntryId = "", lastWalkAt = 0 },
     invest = { status = "Off", total = 0, lastAt = 0, lastStat = "", errors = 0 },
-    afk = { active = false, choices = {}, correct = "", seenAt = 0, answerAt = nil, count = 0, lastChoice = "", status = "Idle" },
+    afk = {
+        active = false, choices = {}, correct = "", seenAt = 0, answerAt = nil, count = 0, lastChoice = "", status = "Idle",
+        lastUserInput = os.clock(), lastNudgeAt = 0, nudgeCount = 0, nudgeGuardUntil = 0, nudgeKey = "",
+    },
     bounty = { status = "Not read yet", lastAt = 0 },
     dodge = { at = nil, lastAt = 0, count = 0 },
     abilities = { status = "Off", count = 0, lastSlot = 0, index = 0, nextAt = 0 },
@@ -2988,16 +3001,51 @@ local function buildUI()
     })
 
     Progression:Section({ Title = "AFK helpers", Opened = true })
+    registerToggle("AntiAFK", Progression, {
+        Title = "Anti-AFK — answer 'Still there?' and tap a harmless unbound key while idle",
+        Desc = "ON by default (requested). Two protections: (1) automatically answers the game's StillThere prompt; (2) if no real keyboard/mouse input has arrived for the idle threshold, taps an unbound key (default ScrollLock) through VirtualInputManager every interval so the client is not left completely idle. It never moves the mouse, never touches the camera and never sends gameplay actions. Turn OFF if you do not want any synthetic input.",
+        Value = CONFIG.AntiAFK == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            setOption("AntiAFK", v == true)
+            if v ~= true then State.afk.answerAt = nil end
+        end,
+    })
     State.ui.afkStatus = Progression:Paragraph({ Title = "AFK / Still-There", Desc = "Idle." })
+    State.ui.antiAfkStatus = Progression:Paragraph({ Title = "Anti-AFK", Desc = "Anti-AFK is starting…" })
+    Progression:Slider({
+        Title = "Anti-AFK idle threshold (seconds)",
+        Desc = "How long without real input before the first nudge. Default 45s.",
+        Step = 5,
+        Value = { Min = 10, Max = 300, Default = math.floor(CONFIG.AntiAFKIdleSeconds) },
+        Callback = function(v) setOption("AntiAFKIdleSeconds", v) end,
+    })
+    Progression:Slider({
+        Title = "Anti-AFK nudge interval (seconds)",
+        Desc = "How often to nudge while still idle. Default 60s.",
+        Step = 5,
+        Value = { Min = 10, Max = 300, Default = math.floor(CONFIG.AntiAFKInterval) },
+        Callback = function(v) setOption("AntiAFKInterval", v) end,
+    })
+    Progression:Dropdown({
+        Title = "Anti-AFK nudge key",
+        Desc = "Unbound keys only. ScrollLock is the default; if Roblox does not expose a key on your client the hub falls through to the next safe key in the list (ScrollLock → Pause → PrintScreen → Insert → Home → End).",
+        Values = { "ScrollLock", "Pause", "PrintScreen", "Insert", "Home", "End" },
+        Value = CONFIG.AntiAFKKey ~= "" and CONFIG.AntiAFKKey or "ScrollLock",
+        AllowNone = false,
+        Width = 320,
+        MenuWidth = 320,
+        Callback = function(v) setOption("AntiAFKKey", tostring(v or ""):sub(1, 24)) end,
+    })
     registerToggle("AutoStillThere", Progression, {
         Title = "Auto-answer the 'Still there?' anti-AFK prompt",
-        Desc = "OFF by default. The game sends the prompt text and the correct choice over the StillThere RemoteEvent; when enabled, the hub waits about 0.5-1s and sends that correct choice back (the same thing the F6/F7/F8 button does). Nothing is sent while no prompt is open. Stops on panic/low HP/life loss and resets OFF on reload.",
+        Desc = "OFF by default, but Anti-AFK (above) also answers this prompt while it is ON. The game sends the prompt text and the correct choice over the StillThere RemoteEvent; when enabled, the hub waits about 0.5-1s and sends that correct choice back (the same thing the F6/F7/F8 button does). Nothing is sent while no prompt is open. Auto Still-There itself resets OFF on reload.",
         Value = CONFIG.AutoStillThere == true,
         Callback = function(v) if not State.uiSyncing then setOption("AutoStillThere", v == true) end end,
     })
     Progression:Paragraph({
         Title = "AFK notes",
-        Desc = "StillThere is mapped from the game's StillThere LocalScript: OnClientEvent(choicesTable, correctString) opens 'Still there?'; the buttons call StillThere:FireServer(choice) and the server closes it with an empty event. The hub does not click the game's window and does not send keys — it only returns the correct choice while the prompt is open. The separate AfkBath module (bathhouse AFK state) could not be read before the client closed, so no bathhouse-specific actions are included rather than guessing its remote.",
+        Desc = "StillThere is mapped from the game's StillThere LocalScript: OnClientEvent(choicesTable, correctString) opens 'Still there?'; the buttons call StillThere:FireServer(choice) and the server closes it with an empty event. The hub does not click the game's window. Anti-AFK adds a keyboard-only idle nudge (an unbound key through VirtualInputManager) after the idle threshold; it tracks real input through UserInputService and ignores the synthetic tap window so one nudge does not reset the idle timer. No mouse movement or camera input is used. The separate AfkBath module (bathhouse AFK state) could not be read, so no bathhouse-specific actions are included rather than guessing its remote.",
     })
 
     Progression:Section({ Title = "Bounty boards (read-only)", Opened = true })
@@ -6138,17 +6186,18 @@ end
 
 function FN.stillThereEvent(choices, correct)
     local A = State.afk
+    local auto = CONFIG.AutoStillThere == true or CONFIG.AntiAFK == true
     if type(choices) == "table" then
         A.active = true
         A.choices = choices
         A.correct = type(correct) == "string" and correct or (choices[1] and tostring(choices[1]) or "")
         A.seenAt = os.clock()
         A.answerAt = nil
-        if CONFIG.AutoStillThere == true and A.correct ~= "" then
+        if auto and A.correct ~= "" then
             A.answerAt = os.clock() + 0.45 + math.random() * 0.55
             A.status = "Prompt open — will answer '" .. A.correct .. "'"
         else
-            A.status = "Prompt open — Auto Still-There is OFF; answer it manually."
+            A.status = "Prompt open — Auto Still-There and Anti-AFK are OFF; answer it manually."
         end
     else
         A.active = false
@@ -6165,9 +6214,22 @@ function FN.getStillThereRemote()
     return API.StillThereRemote
 end
 
+function FN.antiAfkKey()
+    local names = { "ScrollLock", "Pause", "PrintScreen", "Insert", "Home", "End" }
+    if type(CONFIG.AntiAFKKey) == "string" and CONFIG.AntiAFKKey ~= "" then
+        table.insert(names, 1, CONFIG.AntiAFKKey)
+    end
+    for _, name in ipairs(names) do
+        local ok, k = pcall(function() return Enum.KeyCode[name] end)
+        if ok and k ~= nil then return k end
+    end
+    return nil
+end
+
 function FN.afkLoop()
     while State.running do
         task.wait(0.15)
+        local A = State.afk
         local rem = FN.getStillThereRemote()
         if rem and not State.conns.stillThere then
             local ok, conn = pcall(function()
@@ -6180,8 +6242,21 @@ function FN.afkLoop()
                 log("StillThere listener attached")
             end
         end
-        local A = State.afk
-        if A.active and CONFIG.AutoStillThere == true and A.answerAt and os.clock() >= A.answerAt then
+        if not State.conns.userInput then
+            local okB, cb = pcall(function()
+                return UserInputService.InputBegan:Connect(function()
+                    if os.clock() >= (State.afk.nudgeGuardUntil or 0) then State.afk.lastUserInput = os.clock() end
+                end)
+            end)
+            local okC, cc = pcall(function()
+                return UserInputService.InputChanged:Connect(function()
+                    if os.clock() >= (State.afk.nudgeGuardUntil or 0) then State.afk.lastUserInput = os.clock() end
+                end)
+            end)
+            if okB and okC then State.conns.userInput = { cb, cc } end
+        end
+        local autoStill = CONFIG.AutoStillThere == true or CONFIG.AntiAFK == true
+        if A.active and autoStill and A.answerAt and os.clock() >= A.answerAt then
             A.answerAt = nil
             local target = A.correct
             if rem and target ~= "" then
@@ -6194,6 +6269,36 @@ function FN.afkLoop()
                     log("StillThere: answered '%s'", target)
                 else
                     A.status = "Failed to send the Still-There answer"
+                end
+            end
+        end
+        if CONFIG.AntiAFK == true then
+            local now = os.clock()
+            local idleFor = now - (A.lastUserInput or now)
+            if idleFor >= CONFIG.AntiAFKIdleSeconds and now - (A.lastNudgeAt or 0) >= CONFIG.AntiAFKInterval then
+                local key = FN.antiAfkKey()
+                if key then
+                    local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+                    if okVim and vim then
+                        A.lastNudgeAt = now
+                        A.nudgeGuardUntil = now + 0.6
+                        A.nudgeKey = key.Name
+                        local okDown = pcall(function() vim:SendKeyEvent(true, key, false, game) end)
+                        task.delay(0.08, function()
+                            pcall(function() vim:SendKeyEvent(false, key, false, game) end)
+                        end)
+                        if okDown then
+                            A.nudgeCount = (A.nudgeCount or 0) + 1
+                            A.status = string.format("Anti-AFK nudge #%d (%s) after %.0fs idle", A.nudgeCount, tostring(key.Name), idleFor)
+                            log("Anti-AFK nudge (%s) after %.0fs idle", tostring(key.Name), idleFor)
+                        else
+                            A.status = "Anti-AFK key nudge failed to send"
+                        end
+                    else
+                        A.status = "Anti-AFK: VirtualInputManager unavailable"
+                    end
+                else
+                    A.status = "Anti-AFK: no safe unbound key available"
                 end
             end
         end
@@ -6890,8 +6995,8 @@ local function refreshStatus(force)
         local A = State.afk
         local choiceParts = {}
         for _, c in ipairs(type(A.choices) == "table" and A.choices or {}) do choiceParts[#choiceParts + 1] = tostring(c) end
-        local aText = string.format("Auto Still-There: %s\nPrompt: %s%s\nAnswered this session: %d  •  last: %s\n%s",
-            CONFIG.AutoStillThere and "ON" or "OFF",
+        local aText = string.format("Still-There auto-answer: %s (Auto Still-There %s  •  Anti-AFK %s)\nPrompt: %s%s\nAnswered this session: %d  •  last: %s\n%s",
+            (CONFIG.AutoStillThere or CONFIG.AntiAFK) and "ON" or "OFF", CONFIG.AutoStillThere and "ON" or "OFF", CONFIG.AntiAFK and "ON" or "OFF",
             A.active and "OPEN" or "not open",
             A.active and (" — choices: " .. table.concat(choiceParts, ", ") .. "  •  correct: " .. tostring(A.correct)) or "",
             A.count or 0, A.lastChoice ~= "" and tostring(A.lastChoice) or "none",
@@ -6899,6 +7004,18 @@ local function refreshStatus(force)
         if State._lastAfkText ~= aText then
             State._lastAfkText = aText
             setDesc(State.ui.afkStatus, aText)
+        end
+    end
+    if State.ui.antiAfkStatus then
+        local A = State.afk
+        local idleFor = os.clock() - (A.lastUserInput or os.clock())
+        local keyText = A.nudgeKey ~= "" and tostring(A.nudgeKey) or (CONFIG.AntiAFKKey ~= "" and tostring(CONFIG.AntiAFKKey) or "auto")
+        local aaText = string.format("Anti-AFK: %s  •  key %s\nIdle %.0fs  •  nudge after %ds idle, then every %ds  •  nudges this session: %d\n%s",
+            CONFIG.AntiAFK and "ON" or "OFF", keyText, idleFor, math.floor(CONFIG.AntiAFKIdleSeconds), math.floor(CONFIG.AntiAFKInterval),
+            A.nudgeCount or 0, tostring(A.status or "Idle"))
+        if State._lastAntiAfkText ~= aaText then
+            State._lastAntiAfkText = aaText
+            setDesc(State.ui.antiAfkStatus, aaText)
         end
     end
     if State.ui.bountyStatus then
