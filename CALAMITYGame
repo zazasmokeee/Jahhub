@@ -3,9 +3,11 @@
 -- Auto-pickup, player/curse ESP, reactive auto-parry, curse farming, Kagemura
 -- work automation, unanchored step travel and an experimental under-map hover.
 --
--- SAFETY: every automation toggle starts OFF in every session. On a perma
--- character the default low-HP stop (40 HP) disables Auto-Farm and Auto-Mission,
--- and losing a life disables all automation. Read the Field tab before enabling.
+-- SAFETY: v1.1.12 — the options you choose, INCLUDING the automation toggles,
+-- are saved to CalamityGameHub_options.json and restored when the Field Kit
+-- loads again (hot reload, rejoin). On a perma character the default low-HP
+-- stop (40 HP) disables Auto-Farm/Auto-Mission and losing a life disables all
+-- automation; those stops are saved too. Read the Field tab before enabling.
 --
 -- This module does not call admin, purchase, gift or profile-write remotes.
 -- It uses the same VirtualKeys input path as the game's keyboard controls.
@@ -79,6 +81,29 @@
 --    Estate the retreat was skipped InCombat, AutoDodge/AutoParry/AutoHeal
 --    stayed ON, AutoFarm/AutoMission/AutoAbilities/AutoPickup turned OFF; after
 --    re-arming offence the fight resumed and the job turned in at 12:51:42.
+--
+-- v1.1.12 (2026-12-31 ~13:16 ET) — option persistence (user request: "make it
+-- so it saves ur options that you choose"):
+--  * saveConfig() now writes the REAL live CONFIG instead of a copy that forced
+--    every AUTOMATION_KEYS entry to false. Both load-time loops that forced
+--    automation toggles OFF (after loadConfig and in boot) are removed, so the
+--    toggles and settings chosen in the UI are restored on every reload/rejoin.
+--  * syncToggle() now saves, and stopAllAutomation()/retreat-end/applyToggle()
+--    all go through it or setOption(), so safety stops (panic, low HP, life
+--    loss, hover auto-return, profile load, Safe Mode) persist the state they
+--    changed instead of leaving a stale "ON" in the options file.
+--  * Boot logs "Options restored: automation ON — <keys>" when saved toggles
+--    come back ON; diagnostics Config= now shows the live config.
+--
+-- v1.1.13 (2026-12-31 ~13:19 ET) — "Above" attach now faces DOWN at the target
+-- (user feedback: "if its top attach its facing down so your character is
+-- actually facing the thing so your attacks can hit — use rabbit as an example";
+-- live Rabbit Escape ritual: character glued 8 studs above Prime Rabbit but
+-- facing horizontally, so M1s missed). `facePositionPitched` aims the
+-- character's CFrame down at the target (with a small horizontal bias because a
+-- straight-down lookAt is degenerate); it is used by Auto-Farm/Auto-Mission
+-- combat, the Zen'in ritual fight and the 30 ms attach hold whenever
+-- AttackPosition == "above". "Behind" and "Default" keep the flat facePosition.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -91,7 +116,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.11"
+local APP_VERSION = "1.1.13"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -527,16 +552,19 @@ FN.INVEST_PRESETS = {
 }
 for k, v in pairs(DEFAULT_CONFIG) do CONFIG[k] = v end
 
-local function sanitizedConfigCopy()
+-- v1.1.12: save the live CONFIG exactly as chosen — automation toggles included.
+-- (Before v1.1.12 this wrote a "sanitized" copy that forced every AUTOMATION_KEYS
+-- entry to false, which is why the user's chosen toggles were lost on every
+-- reload / rejoin.)
+local function configCopy()
     local copy = {}
     for k, v in pairs(CONFIG) do copy[k] = v end
-    for _, k in ipairs(AUTOMATION_KEYS) do copy[k] = false end
     return copy
 end
 
 local function saveConfig()
     if typeof(writefile) ~= "function" then return false end
-    local ok = pcall(writefile, OPTIONS_FILE, HttpService:JSONEncode(sanitizedConfigCopy()))
+    local ok = pcall(writefile, OPTIONS_FILE, HttpService:JSONEncode(configCopy()))
     return ok
 end
 
@@ -571,7 +599,9 @@ local function loadConfig()
 end
 
 loadConfig()
-for _, k in ipairs(AUTOMATION_KEYS) do CONFIG[k] = false end
+-- v1.1.12: saved automation toggles are restored — no force-off after load.
+-- Safety stops (panic / low HP / life loss) still disable automation in the live
+-- session and persist that OFF state (stopAllAutomation -> syncToggle -> saveConfig).
 CONFIG.UIScale = clampf(CONFIG.UIScale, 70, 140)
 CONFIG.EspRange = clampf(CONFIG.EspRange, 30, 1000)
 CONFIG.EspMaxTargets = clampf(CONFIG.EspMaxTargets, 10, 160)
@@ -1472,6 +1502,27 @@ local function facePosition(targetPos)
     end
 end
 
+-- v1.1.13: "Above" attach — look DOWN at the target so the character is actually
+-- facing the thing and attacks from overhead can land. A straight-down lookAt is
+-- degenerate (direction parallel to the default up vector), so bias the aim
+-- point slightly along the character's current horizontal facing.
+local function facePositionPitched(targetPos)
+    if typeof(targetPos) ~= "Vector3" then return end
+    local _, root = getChar()
+    if not root then return end
+    local pos = root.Position
+    local delta = targetPos - pos
+    if delta.Magnitude < 0.5 then return end
+    local lv = root.CFrame.LookVector
+    local flat = Vector3.new(lv.X, 0, lv.Z)
+    if flat.Magnitude < 0.1 then flat = Vector3.new(0, 0, -1) end
+    flat = flat.Unit
+    local aim = targetPos + flat * 0.8
+    local dir = aim - pos
+    if dir.Magnitude < 0.1 then return end
+    root.CFrame = CFrame.lookAt(pos, pos + dir.Unit)
+end
+
 -- Camera-aware attack positioning. The camera is READ ONLY here: the hub never
 -- writes Workspace.CurrentCamera. The game aims M1 along the current camera's
 -- LookVector (ClientInput), so an enemy beside or behind the current view gets
@@ -1780,6 +1831,10 @@ local function syncToggle(key, value)
         pcall(obj.SetValue, obj, value == true)
     end
     State.uiSyncing = false
+    -- v1.1.12: persist the state this sync represents (stopAllAutomation, hover
+    -- auto-return, retreat-end AutoParry disable, profile/Safe Mode) so a reload
+    -- cannot restore a stale ON toggle.
+    saveConfig()
 end
 
 local function applyToggle(key, target)
@@ -2546,7 +2601,7 @@ local function buildUI()
     State.ui.fieldStatus = Field:Paragraph({ Title = "Character, job and automation", Desc = "Gathering live state…" })
     State.ui.safetyBox = Field:Paragraph({
         Title = "Perma-death safety",
-        Desc = "All automation toggles start OFF every session. Low-HP stop defaults to 40 HP and turns off Auto-Farm and Auto-Mission; losing a life turns off every automation toggle. Panic key: F9 (if 'Panic to safe zone' is ON it also steps to the nearest known safe area). This hub only sends the same input actions and gameplay prompts a player can use; it never calls admin, purchase, gift or profile-write remotes.",
+        Desc = "v1.1.12: your chosen options — automation toggles included — are saved to CalamityGameHub_options.json and restored on reload/rejoin. Low-HP stop defaults to 40 HP and turns off Auto-Farm and Auto-Mission; losing a life turns off every automation toggle; those stops are saved as OFF. Panic key: F9 (if 'Panic to safe zone' is ON it also steps to the nearest known safe area). This hub only sends the same input actions and gameplay prompts a player can use; it never calls admin, purchase, gift or profile-write remotes.",
     })
     Field:Button({
         Title = "PANIC — stop automation + step to safe zone (F9)",
@@ -2845,7 +2900,7 @@ local function buildUI()
     })
     State.ui.attackPosDropdown = Combat:Dropdown({
         Title = "Attack positioning",
-        Desc = "Default: walk to the target and swing. Behind: walk behind the target (target's back) so its front hitbox does not reach you, then stay glued there (sticky hold, unanchored). Above: hover overhead and attack from above so only your hitbox connects, held in place so you do not fall. Applies to Auto-Farm, Auto-Mission combat and the Zen'in ritual fight.",
+        Desc = "Default: walk to the target and swing. Behind: walk behind the target (target's back) so its front hitbox does not reach you, then stay glued there (sticky hold, unanchored). Above: hover overhead, face DOWN at the target (v1.1.13) so overhead attacks actually hit, held in place so you do not fall. Applies to Auto-Farm, Auto-Mission combat and the Zen'in ritual fight.",
         Values = { "Default (closest)", "Behind the target (back attack)", "Above the target (overhead attack)" },
         Value = CONFIG.AttackPosition == "behind" and "Behind the target (back attack)" or (CONFIG.AttackPosition == "above" and "Above the target (overhead attack)" or "Default (closest)"),
         AllowNone = false,
@@ -3017,7 +3072,7 @@ local function buildUI()
     })
     registerToggle("MissionAssassinateCivilians", Automation, {
         Title = "Assassinate civilians with Crouch + M1 (experimental)",
-        Desc = "OFF by default and reset OFF every session. For a non-hostile civilian Kaisen mission target (hit/collection), holds the virtual Crouch action, taps M1, then releases Crouch. The game's M1 module returns the 'Assassinate' attack type only while Crouching and not InCombat, so this may work where plain M1 did not; it is unverified because the live client was not available for a test. Does not move the camera (M1 direction still follows your camera, so aim at the target yourself).",
+        Desc = "OFF by default; the toggle is saved with the other options (restored on reload). For a non-hostile civilian Kaisen mission target (hit/collection), holds the virtual Crouch action, taps M1, then releases Crouch. The game's M1 module returns the 'Assassinate' attack type only while Crouching and not InCombat, so this may work where plain M1 did not; it is unverified because the live client was not available for a test. Does not move the camera (M1 direction still follows your camera, so aim at the target yourself).",
         Value = CONFIG.MissionAssassinateCivilians == true,
         Callback = function(v) if not State.uiSyncing then setOption("MissionAssassinateCivilians", v == true) end end,
     })
@@ -3177,7 +3232,7 @@ local function buildUI()
     State.ui.ritualStatus = Zenin:Paragraph({ Title = "Ritual monitor", Desc = "Off." })
     registerToggle("AutoZeninRitual", Zenin, {
         Title = "Auto Zen'in Ten Shadows ritual",
-        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Parry stays as set. Never touches the camera. Default OFF and resets OFF every session.",
+        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Parry stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles.",
         Value = CONFIG.AutoZeninRitual == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -3833,7 +3888,7 @@ local function buildUI()
     Settings:Section({ Title = "General", Opened = true })
     State.ui.settingsInfo = Settings:Paragraph({
         Title = APP_NAME .. "  v" .. APP_VERSION,
-        Desc = "PlaceId " .. tostring(game.PlaceId) .. (IS_GAMEPLAY and " (gameplay)" or " (not a recognised gameplay place)") .. "\nAll automation starts OFF every session. Options saved to " .. OPTIONS_FILE .. ".",
+        Desc = "PlaceId " .. tostring(game.PlaceId) .. (IS_GAMEPLAY and " (gameplay)" or " (not a recognised gameplay place)") .. "\nOptions (automation toggles included, v1.1.12) are saved to " .. OPTIONS_FILE .. " and restored on reload/rejoin.",
     })
     Settings:Slider({
         Title = "UI scale (%)",
@@ -3982,7 +4037,7 @@ local function buildUI()
     end
     Settings:Paragraph({
         Title = "Hotkey notes",
-        Desc = "F6/F7/F8 also answer CALAMITY's vanilla 'Still here?' AFK prompt while that prompt is visible; rebind if you want to avoid the overlap. F10-F12 are not used by the default CALAMITY controls. The hub's hotkey layer only fires for the game window and skips focused text boxes. Auto-Parry, Auto-Farm, Auto-Pickup and Auto-Mission start OFF; a hotkey turns them ON or OFF and updates the visible toggle.",
+        Desc = "F6/F7/F8 also answer CALAMITY's vanilla 'Still here?' AFK prompt while that prompt is visible; rebind if you want to avoid the overlap. F10-F12 are not used by the default CALAMITY controls. The hub's hotkey layer only fires for the game window and skips focused text boxes. A hotkey turns the matching toggle ON or OFF, updates the visible toggle and saves the choice with the other options.",
     })
 
     Settings:Section({ Title = "Notifications — Discord webhook", Opened = false })
@@ -4864,6 +4919,8 @@ local function attachLoop()
             root.Anchored = false
             root.AssemblyLinearVelocity = Vector3.zero
             root.CFrame = root.CFrame + delta
+            -- v1.1.13: while glued overhead, keep facing down at the target.
+            if mode == "above" then facePositionPitched(tpos) end
             if not A.active or A.target ~= target or A.mode ~= mode then
                 A.count = (A.count or 0) + 1
                 local nm = tostring(target:GetAttribute("CurseName") or target:GetAttribute("KaisenName") or target.Name)
@@ -5012,7 +5069,7 @@ local function farmLoop()
                         if not weaponReady then
                             State.farm.reason = string.format("Equipping / drawing weapon before attacking %s", name)
                         else
-                            facePosition(pos)
+                            if posMode == "above" then facePositionPitched(pos) else facePosition(pos) end
                         end
                         if State.parry.burstUntil > now + 0.02 and CONFIG.AutoParry then
                             State.farm.reason = string.format("Guarding / parrying %s", name)
@@ -7857,7 +7914,9 @@ function FN.ritualLoop()
                         local weaponReady = FN.ensureWeaponEquipped()
                         local chNow = LocalPlayer.Character
                         if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
-                        if weaponReady then facePosition(tpos) end
+                        if weaponReady then
+                            if posMode == "above" then facePositionPitched(tpos) else facePosition(tpos) end
+                        end
                         if not weaponReady then
                             R.status = string.format("Ritual %s — equipping/drawing weapon before attacking %s", ritualName, tname)
                         else
@@ -9541,7 +9600,7 @@ local function buildDiagnostics()
         tostring(LocalPlayer:GetAttribute("Area")), tostring(LocalPlayer:GetAttribute("Region")), tostring(getYen()))
     add("UnderworldJob=%s", tostring(LocalPlayer:GetAttribute("UnderworldJob")))
     add("GuideNext=%s", tostring(LocalPlayer:GetAttribute("GuideNext")))
-    add("Config=%s", HttpService:JSONEncode(sanitizedConfigCopy()))
+    add("Config=%s", HttpService:JSONEncode(configCopy()))
     add("Parry: swings=%d bursts=%d parries=%d lastEnemy=%s lastVisual=%s", State.parry.swings, State.parry.bursts, State.parry.parries, State.parry.lastEnemy, State.parry.lastVisual)
     add("Farm: reason=%s target=%s hp=%s dist=%s", State.farm.reason, State.farm.targetName, tostring(State.farm.targetHP), tostring(State.farm.targetDist))
     add("Pickup: reason=%s count=%d last=%s", State.pickup.reason, State.pickup.count, State.pickup.lastPrompt)
@@ -10633,7 +10692,17 @@ local okInit, initErr = pcall(function()
     -- nothing, while F7/F10 worked and hotkey("pickup") worked when called directly;
     -- F6/F7/F8 are also CALAMITY's Still-There answer keys). Migrate the old default.
     if CONFIG.HotkeyPickup == "F8" then CONFIG.HotkeyPickup = "F5" end
-    for _, k in ipairs(AUTOMATION_KEYS) do CONFIG[k] = false end
+    -- v1.1.12: restore the saved automation toggles (no force-off) and report
+    -- which ones came back ON. saveConfig() below rewrites the full-config format.
+    do
+        local restoredOn = {}
+        for _, k in ipairs(AUTOMATION_KEYS) do
+            if CONFIG[k] == true then restoredOn[#restoredOn + 1] = k end
+        end
+        if #restoredOn > 0 then
+            log("Options restored: automation ON — %s", table.concat(restoredOn, ", "))
+        end
+    end
     State.startedAt = os.clock()
     State.session.startYen = tonumber(LocalPlayer:GetAttribute("Yen")) or getYen()
     State.session.startExp = tonumber(LocalPlayer:GetAttribute("Exp"))
