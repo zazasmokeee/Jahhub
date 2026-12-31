@@ -16,6 +16,20 @@
 --    so AutoGuide and every prompt-based helper lost prompts that still existed.
 --  * AutoGuide now watches the "Story" and "TutorialCaveTalk" dialogue GUIs, so
 --    Jujutsu Tech story NPCs (Gojo's StoryTalk) are driven to the end of the talk.
+--
+-- v1.1.9 (2026-12-31 ~10:00 ET) — live cleanup-job fixes from Round 15:
+--  * Auto-Farm / Auto-Mission no longer target curses inside a safe zone
+--    (damage is blocked there). Live: a Fly Head (20 HP) in the Black Market
+--    stayed at 100% for >1 min while M1s fired, stalling the cleanup job.
+--    `findCurseNear`, `selectFarmTarget` and the mission Kaisen scans now
+--    skip positions where safeZoneAt(pos) is true.
+--  * A job that is ready to hand in (State "bring"/last row "Bring it to
+--    Kagemura") now outranks Auto-Mission auto-combat, so the character
+--    walks back to Kagemura instead of fighting safe-zone curses.
+--  * Auto-Mission's "get work" now asks Kagemura through his in-person
+--    StandingTalk dialogue ("GOT ANY WORK?"). Live: Standing:FireServer
+--    ("Work") alone produced no UnderworldJob in three tries, while the
+--    dialogue reply created job w133 "The cleanup" immediately.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -28,7 +42,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.8"
+local APP_VERSION = "1.1.9"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -4613,7 +4627,7 @@ local function selectFarmTarget(rootPos, job)
             if allow then
                 local pos = entityPos(model)
                 local hum = model:FindFirstChildOfClass("Humanoid")
-                if pos and hum and hum.Health > 0 then
+                if pos and hum and hum.Health > 0 and not safeZoneAt(pos) then
                     local d = (pos - rootPos).Magnitude
                     if d <= range then
                         local score = d
@@ -4926,7 +4940,8 @@ local function findCurseNear(point, radius)
             local pos = entityPos(model)
             if pos and hum and hum.Health > 0 then
                 local d = (pos - point).Magnitude
-                if d <= radius and d < bestD then
+                -- v1.1.9: skip curses inside a safe zone (damage is blocked there).
+                if d <= radius and d < bestD and not safeZoneAt(pos) then
                     best, bestPos, bestHum, bestD = model, pos, hum, d
                     bestName = tostring(model:GetAttribute("CurseName") or model.Name)
                 end
@@ -5005,7 +5020,7 @@ selectMissionAutoTarget = function(rootPos, job, now)
             if model:IsA("Model") and isKaisen(model) and not isKaisenYielded(model) and isKaisenHostile(model) then
                 local hum = model:FindFirstChildOfClass("Humanoid")
                 local pos = entityPos(model)
-                if pos and hum and hum.Health > 0 then
+                if pos and hum and hum.Health > 0 and not safeZoneAt(pos) then
                     local d = (pos - rootPos).Magnitude
                     if d <= fightRange and d < bestD then
                         best, bestPos, bestHum, bestD = model, pos, hum, d
@@ -5032,7 +5047,7 @@ selectMissionAutoTarget = function(rootPos, job, now)
             if model:IsA("Model") and isKaisen(model) and isKaisenYielded(model) then
                 local hum = model:FindFirstChildOfClass("Humanoid")
                 local pos = entityPos(model)
-                if pos and hum and hum.Health > 0 then
+                if pos and hum and hum.Health > 0 and not safeZoneAt(pos) then
                     local d = (pos - rootPos).Magnitude
                     if d <= fightRange and d < ybestD then
                         ybest, ybestPos, ybestHum, ybestD = model, pos, hum, d
@@ -5565,6 +5580,76 @@ function FN.firePhoneJob(job)
     return ok
 end
 
+-- v1.1.9: live Underworld jobs are handed out through Kagemura's in-person
+-- Talk dialogue ("GOT ANY WORK?"), not through Standing:FireServer("Work")
+-- (three live requests produced no job). Drive the dialogue one step per
+-- mission tick: fire the StandingTalk prompt, advance with E, click the
+-- work-like reply, then wait for UnderworldJob to appear.
+function FN.kagemuraAskWork()
+    local _, root = getChar()
+    if not root then return false end
+    local now = os.clock()
+    local stage = tostring(State.mission.workAskStage or "")
+    local info = readDialogue("Standing")
+    if stage == "asked" then
+        -- Reply already clicked; let the server set UnderworldJob. Advance the
+        -- dialogue if it is still open; never re-ask inside this window.
+        if info and info.open then
+            if #info.choices > 0 then
+                for _, choice in ipairs(info.choices) do
+                    local tl = string.lower(tostring(choice.text or ""))
+                    if tl:find("work", 1, true) or tl:find("job", 1, true) then
+                        if fireButton(choice.button) then return true end
+                    end
+                end
+            end
+            if FN.tapKeyCode then FN.tapKeyCode(Enum.KeyCode.E, 0.07) end
+            clickDialogueAdvance("Standing")
+        end
+        return true
+    end
+    if info and info.open then
+        if #info.choices > 0 then
+            for _, choice in ipairs(info.choices) do
+                local tl = string.lower(tostring(choice.text or ""))
+                if tl:find("work", 1, true) or tl:find("job", 1, true) or tl:find("errand", 1, true) then
+                    if fireButton(choice.button) then
+                        State.mission.workAskStage = "asked"
+                        State.mission.workAskAt = now
+                        State.mission.workAskUntil = now + 6
+                        log("Kagemura work dialogue: chose '%s'", tostring(choice.text))
+                        return true
+                    end
+                end
+            end
+            -- Reply words can still be fading in on the first tick; retry next
+            -- tick instead of falling through to the dismiss branch.
+            return true
+        end
+        if FN.tapKeyCode then FN.tapKeyCode(Enum.KeyCode.E, 0.07) end
+        clickDialogueAdvance("Standing")
+        State.mission.workAskStage = "advance"
+        return true
+    end
+    if stage == "talk" and State.mission.workAskAt and (now - State.mission.workAskAt) <= 3 then
+        -- The Talk prompt was just fired; one E tap opens Kagemura's replies.
+        if not State.mission.workTapAt or (now - State.mission.workTapAt) >= 0.7 then
+            State.mission.workTapAt = now
+            if FN.tapKeyCode then FN.tapKeyCode(Enum.KeyCode.E, 0.07) end
+        end
+        return true
+    end
+    local prompt, pd = findKagemuraPrompt(root.Position)
+    if not prompt then return false end
+    firePromptHelper(prompt)
+    State.mission.workAskStage = "talk"
+    State.mission.workAskAt = now
+    State.mission.workTapAt = nil
+    State.mission.workAskUntil = now + 9
+    log("Kagemura work dialogue: Talk prompt fired (d=%.1f)", tonumber(pd) or -1)
+    return true
+end
+
 function FN.phoneStatusText()
     local lines = {}
     local board = FN.getCTBoard()
@@ -5632,6 +5717,28 @@ local function missionThink()
         State.mission.fieldHold = false
         releaseMove("mission")
         State.mission.phase = "idle"
+        -- v1.1.9: while Auto-Mission is asking Kagemura for work, drive his
+        -- Talk dialogue ("GOT ANY WORK?") instead of dismissing it.
+        if CONFIG.AutoMission and CONFIG.MissionAutoStart and now <= (State.mission.workAskUntil or 0)
+            and (State.mission.workAskStage == "talk" or State.mission.workAskStage == "advance" or State.mission.workAskStage == "asked") then
+            local okAsk = FN.kagemuraAskWork()
+            State.mission.phase = "get_work"
+            -- Hold the no-job branch inside the ask window even when this step
+            -- cannot act yet, so the dialogue is never dismissed half-way.
+            if okAsk then
+                State.mission.status = "Asking Kagemura for work (Talk dialogue)"
+            else
+                State.mission.status = "Asking Kagemura for work (waiting for the Talk prompt)"
+            end
+            return
+        end
+        -- v1.1.9: asked Kagemura but no job arrived (e.g. "Nothing right now") —
+        -- back off before asking again so the dialogue is not retried every 12s.
+        if State.mission.workAskStage == "asked" and now > (State.mission.workAskUntil or 0) then
+            State.mission.workAskStage = nil
+            State.mission.workAskUntil = 0
+            State.mission.nextWorkAt = math.max(State.mission.nextWorkAt or 0, now + 30)
+        end
         if readDialogue("KaisenTalk") and readDialogue("KaisenTalk").open then
             if State.mission.phase ~= "dismiss_dialogue" then State.mission.dismissStartedAt = now end
             State.mission.phase = "dismiss_dialogue"
@@ -5713,11 +5820,27 @@ local function missionThink()
                 end
             end
             if now >= (State.mission.nextWorkAt or 0) then
-                local fired = FN.firePhoneJob(jobCand)
+                local fired = false
+                local viaDialogue = false
+                if jobCand.id == "work" and jobCand.remote == "Standing" then
+                    -- v1.1.9: the live "get work" path is Kagemura's in-person
+                    -- Talk dialogue; Standing("Work") alone produced no job.
+                    State.mission.workAskStage = nil
+                    State.mission.workAskUntil = 0
+                    fired = FN.kagemuraAskWork()
+                    viaDialogue = fired == true
+                    if not fired then fired = FN.firePhoneJob(jobCand) end
+                else
+                    fired = FN.firePhoneJob(jobCand)
+                end
                 if fired then
                     State.mission.lastStartAt = now
                     State.mission.nextWorkAt = now + 12.0
-                    State.mission.status = string.format("Requested phone quest: %s (%s:%s) — retry in 12s if it does not start", tostring(jobCand.label), tostring(jobCand.remote), tostring(jobCand.action))
+                    if viaDialogue then
+                        State.mission.status = "Asking Kagemura for work — Talk dialogue (GOT ANY WORK?); retry in 12s"
+                    else
+                        State.mission.status = string.format("Requested phone quest: %s (%s:%s) — retry in 12s if it does not start", tostring(jobCand.label), tostring(jobCand.remote), tostring(jobCand.action))
+                    end
                 else
                     State.mission.nextWorkAt = now + 6.0
                     State.mission.status = string.format("Phone quest request failed to fire for %s — is the %s remote available?", tostring(jobCand.label), tostring(jobCand.remote))
@@ -5763,7 +5886,12 @@ local function missionThink()
     -- lock and let it chase/attack instead of starting another travel segment.
     -- Dialogues above keep priority; yielded debtors stop being selected so the
     -- yield menu can be handled.
-    if State.farm.missionFighting and State.farm.target and CONFIG.MissionAutoFight and CONFIG.AutoMission then
+    -- v1.1.9: a job ready to turn in must outrank auto-combat. Live: after the
+    -- cleanup curse died and the object was picked up (State "bring", all field
+    -- rows done), Auto-Mission kept fighting a "Last Train" in the market safe
+    -- zone instead of walking to Kagemura.
+    if State.farm.missionFighting and State.farm.target and CONFIG.MissionAutoFight and CONFIG.AutoMission
+        and not missionIsTurnIn(job, pin) then
         State.mission.phase = "auto_combat"
         State.mission.fieldHold = true
         releaseMove("mission")
@@ -5846,6 +5974,16 @@ local function missionThink()
         end
         if not row3 then
             State.mission.phase = "cleanup_pickup"
+            -- v1.1.9: the drop can be well away from where the character stands
+            -- (live w141: State "loose", rows xx, pin moved to (249.8, 33.5,
+            -- -2743.1) while the hub waited at the old pin (376, 37, -2698)).
+            -- Walk to the live pin first; only sweep/wait once we are there.
+            if pin and (pin - root.Position).Magnitude > 16 then
+                releaseMove("mission")
+                local ok, reason = runTo(pin + Vector3.new(0, 2.5, 0), 7, 8, "mission")
+                State.mission.status = string.format("%s • %s • moving to the dropped object (%s)", tostring(job.Title), remainTxt, tostring(reason))
+                return
+            end
             releaseMove("mission")
             State.mission.fieldHold = true
             local prompt = pickupSweep(38, true)
@@ -9696,10 +9834,23 @@ State.actions.takePhoneJob = function()
         log("Manual phone quest request skipped: %s", tostring(why))
         return false
     end
-    local ok = FN.firePhoneJob(cand)
+    local ok
+    local viaDialogue = false
+    if cand.id == "work" and cand.remote == "Standing" then
+        -- v1.1.9: ask Kagemura in person (Talk -> GOT ANY WORK?); Standing("Work")
+        -- alone produced no job in live tests.
+        State.mission.workAskStage = nil
+        State.mission.workAskUntil = 0
+        ok = FN.kagemuraAskWork()
+        viaDialogue = ok == true
+        if not ok then ok = FN.firePhoneJob(cand) end
+    else
+        ok = FN.firePhoneJob(cand)
+    end
     if ok then
         State.mission.nextWorkAt = os.clock() + 12.0
-        State.mission.status = string.format("Requested phone quest: %s (%s:%s)", tostring(cand.label), tostring(cand.remote), tostring(cand.action))
+        State.mission.status = viaDialogue and "Asking Kagemura for work — Talk dialogue (GOT ANY WORK?)"
+            or string.format("Requested phone quest: %s (%s:%s)", tostring(cand.label), tostring(cand.remote), tostring(cand.action))
     else
         State.mission.status = "Phone quest request failed to fire — check the remote"
     end
