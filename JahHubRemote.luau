@@ -29,8 +29,8 @@ local PIXEL_LEGENDS_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/
 -- attack positions, InCombat-aware safety guards, and UNCONDITIONAL SELF-REPLACE
 -- (executing the module always removes the previous hub, its workers, listeners
 -- and leftover WindUI/ESP UI before booting).
-local CALAMITY_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/a76d1f7097b8c20daebe1ad199cb86f1b8c1ffda/"
-local CALAMITY_GAME_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/a76d1f7097b8c20daebe1ad199cb86f1b8c1ffda/"
+local CALAMITY_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/385b304d00a553b4338c93571ba7471b5bd61d7d/"
+local CALAMITY_GAME_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/385b304d00a553b4338c93571ba7471b5bd61d7d/"
 local REGISTRY = {}
 
 REGISTRY[10773648168] = {
