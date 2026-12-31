@@ -28,7 +28,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.7"
+local APP_VERSION = "1.1.8"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7725,6 +7725,32 @@ end
 
 function FN.guideCurrentEntry()
     local list = getGuide()
+    -- v1.1.8: skip quest offers the player has already accepted. Live 07:08:
+    -- AutoGuide picked "Fine." on Tomoe's offer, QuestBook.o gained "tomoe",
+    -- yet GuideNext kept the questoffer_tomoe step — AutoGuide then walked
+    -- back and re-opened her offer on a loop. QuestBook is a JSON attribute
+    -- {"q":[...],"u":false,"o":["tomoe",...]}; "o" are the accepted offers.
+    local accepted = {}
+    local okQB, qb = pcall(function()
+        local raw = LocalPlayer:GetAttribute("QuestBook")
+        if type(raw) ~= "string" or raw == "" then return nil end
+        return HttpService:JSONDecode(raw)
+    end)
+    if okQB and type(qb) == "table" then
+        for _, key in ipairs(type(qb.o) == "table" and qb.o or {}) do
+            if type(key) == "string" and key ~= "" then accepted[string.lower(key)] = true end
+        end
+        for _, q in ipairs(type(qb.q) == "table" and qb.q or {}) do
+            local qid = type(q) == "string" and q or (type(q) == "table" and (q.Id or q.id or q.Key or q.key) or nil)
+            if type(qid) == "string" and qid ~= "" then accepted[string.lower(qid)] = true end
+        end
+    end
+    local function alreadyAccepted(e)
+        local id = tostring(e and e.Id or "")
+        local who = string.match(id, "^questoffer_(.+)$")
+        return who ~= nil and accepted[string.lower(who)] == true
+    end
+    local firstAny = nil
     local firstPinned, firstPin = nil, nil
     local bestTalk, bestTalkPin = nil, nil
     local function isTalk(e)
@@ -7732,7 +7758,8 @@ function FN.guideCurrentEntry()
         return kind == "talk" or (type(e.Who) == "string" and e.Who ~= "") or tostring(e.Icon or "") == "offer"
     end
     for _, entry in ipairs(list) do
-        if type(entry) == "table" then
+        if type(entry) == "table" and not alreadyAccepted(entry) then
+            if not firstAny then firstAny = entry end
             local pin = nil
             local pt = entry.Pin
             if type(pt) == "table" then
@@ -7747,7 +7774,7 @@ function FN.guideCurrentEntry()
     end
     if bestTalk then return bestTalk, bestTalkPin end
     if firstPinned then return firstPinned, firstPin end
-    return list[1], nil
+    return firstAny, nil
 end
 
 FN.GUIDE_TALK_GUIS = { "PlaceTalk", "KaisenTalk", "Standing", "MissionUI", "Dialogue", "Story", "TutorialCaveTalk" }
