@@ -118,6 +118,8 @@ local DEFAULT_CONFIG = {
     RitualDodgeDelayMs = 50,
     RitualDodgeRange = 28,
     RitualChain = true,
+    RitualSummons = true, -- tap a TAMED Ten Shadows tool (e.g. Divine Dogs) during the ritual fight
+    RitualSummonInterval = 4, -- seconds between tamed-shikigami taps
 
     -- Category 5: travel / ESP / player safety
     WaypointsJson = "{}",
@@ -147,6 +149,12 @@ local DEFAULT_CONFIG = {
     DodgeDelayMs = 40,
     DodgeRange = 24,
     DodgeCooldown = 1.0,
+    DangerEscape = true, -- red Telegraph zones: step out of the shape (Auto-Dodge / ritual dodge)
+    DangerPad = 5, -- extra margin (studs) around red shapes
+    AutoEquipWeapon = true, -- equip/draw a Weapon item before attacking (only used when attack automation runs)
+    AttackPosition = "default", -- default | behind | above
+    AutoChargeCE = false, -- opt-in safe charge while idle; releases on movement/threat
+    AutoChargeSafeRadius = 45,
     AutoAbilities = false,
     AutoAbilitySlots = "2,3,4",
     AutoAbilityInterval = 5,
@@ -160,6 +168,7 @@ local DEFAULT_CONFIG = {
     HiddenHop = 8,
     HiddenAvoidRadius = 26,
     HiddenAirHeight = 10,
+    HiddenBypassWalls = true,
 
     -- Category 1: hardening
     ParryMode = "burst", -- burst | single | hold
@@ -209,7 +218,7 @@ local AUTOMATION_KEYS = {
     "AutoZeninRitual", "PhoneQuestsEnabled", "AutoSellHeads", "AutoBuyMarket",
     "AutoGuide", "AutoInvest", "AutoStillThere",
     "AutoDodge", "AutoAbilities", "AutoChants",
-    "AutoHeal", "MissionAssassinateCivilians",
+    "AutoHeal", "MissionAssassinateCivilians", "AutoChargeCE",
 }
 
 local ESP_KEYS = { "EspPlayers", "EspCurses", "EspNPCs", "EspPickups", "EspMission" }
@@ -322,6 +331,7 @@ CONFIG.TravelDelay = clampf(CONFIG.TravelDelay, 0.12, 0.4)
 CONFIG.UnderMapDepth = clampf(CONFIG.UnderMapDepth, -120, 0)
 CONFIG.UnderMapSpeed = clampf(CONFIG.UnderMapSpeed, 20, 220)
 CONFIG.RitualDodgeDelayMs = clampf(CONFIG.RitualDodgeDelayMs, 0, 250)
+CONFIG.RitualSummonInterval = clampf(CONFIG.RitualSummonInterval or 4, 2, 30)
 CONFIG.RitualDodgeRange = clampf(CONFIG.RitualDodgeRange, 8, 60)
 CONFIG.PlayerScanRange = clampf(CONFIG.PlayerScanRange, 30, 1000)
 CONFIG.PickupMinValue = clampf(CONFIG.PickupMinValue, 0, 1000000)
@@ -412,6 +422,9 @@ if not FARM_PRIORITIES[tostring(CONFIG.FarmPriority or "")] then CONFIG.FarmPrio
 CONFIG.DodgeDelayMs = clampf(CONFIG.DodgeDelayMs, 0, 250)
 CONFIG.DodgeRange = clampf(CONFIG.DodgeRange, 8, 60)
 CONFIG.DodgeCooldown = clampf(CONFIG.DodgeCooldown, 0.3, 5)
+CONFIG.AutoChargeSafeRadius = clampf(CONFIG.AutoChargeSafeRadius, 10, 150)
+if CONFIG.AttackPosition ~= "behind" and CONFIG.AttackPosition ~= "above" then CONFIG.AttackPosition = "default" end
+CONFIG.DangerPad = clampf(CONFIG.DangerPad, 2, 14)
 CONFIG.AutoAbilityInterval = clampf(CONFIG.AutoAbilityInterval, 1, 60)
 CONFIG.ChantDelayMs = clampf(CONFIG.ChantDelayMs, 0, 2000)
 do
@@ -559,6 +572,9 @@ local State = {
     },
     bounty = { status = "Not read yet", lastAt = 0 },
     dodge = { at = nil, lastAt = 0, count = 0 },
+    charge = { status = "Off", holding = false, startedAt = 0, lastResult = "" },
+    weapon = { ready = false, equippedItem = "", weapon = "", lastError = "", nextCheckAt = 0 },
+    danger = { zones = {}, seen = 0, escapes = 0, lastKind = "", lastAt = 0, lastEscapeAt = 0, activeNow = false, hooked = false, status = "Off", lastLogAt = 0 },
     hidden = { status = "Off", hops = 0, lastAt = 0, lastMode = "", rewinds = 0, lastOff = 0, aroundHops = 0, airHops = 0 },
     abilities = { status = "Off", count = 0, lastSlot = 0, index = 0, nextAt = 0 },
     chants = { pending = {}, status = "Idle", count = 0, last = "" },
@@ -680,6 +696,7 @@ end
 
 local API = {
     VirtualKeys = nil,
+    Telegraph = nil,
     VisualPacket = nil,
     Standing = nil,
     StandingRemote = nil,
@@ -1183,6 +1200,42 @@ local function facePosition(targetPos)
     end
 end
 
+-- Camera-aware attack positioning. The camera is READ ONLY here: the hub never
+-- writes Workspace.CurrentCamera. The game aims M1 along the current camera's
+-- LookVector (ClientInput), so an enemy beside or behind the current view gets
+-- missed even when the character faces it. Standing on the camera-facing side
+-- of the target (target - flatCameraForward * d) puts the target straight ahead
+-- in the existing view, so the character's swings travel toward it without
+-- moving the camera. If the camera can't be read / looks straight up or down,
+-- callers fall back to their previous approach.
+function FN.cameraFlatForward()
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local ok, cf = pcall(function() return cam.CFrame end)
+    if not ok or not cf then return nil end
+    local lv = cf.LookVector
+    local m = math.sqrt(lv.X * lv.X + lv.Z * lv.Z)
+    if m < 0.25 then return nil end
+    return Vector3.new(lv.X / m, 0, lv.Z / m)
+end
+
+function FN.cameraAlignedGoal(targetPos, dist)
+    local fwd = FN.cameraFlatForward()
+    if not fwd or typeof(targetPos) ~= "Vector3" then return nil end
+    local d = dist or 4.2
+    return Vector3.new(targetPos.X - fwd.X * d, targetPos.Y, targetPos.Z - fwd.Z * d), fwd
+end
+
+function FN.cameraAlignedTo(targetPos, rootPos, minCos)
+    local fwd = FN.cameraFlatForward()
+    if not fwd then return true end
+    if typeof(targetPos) ~= "Vector3" or not rootPos then return false end
+    local dx, dz = targetPos.X - rootPos.X, targetPos.Z - rootPos.Z
+    local m = math.sqrt(dx * dx + dz * dz)
+    if m < 0.01 then return true end
+    return (dx * fwd.X + dz * fwd.Z) / m >= (minCos or 0.55)
+end
+
 -- Move by one unanchored CFrame step. Anchored movement is intentionally not
 -- used: the live server rewind test showed anchored warps get corrected, while
 -- unanchored steps are accepted (24 studs / 0.15s verified across the map).
@@ -1258,33 +1311,84 @@ function FN.hiddenStep(cur, goal, d, stopDist, owner, opts)
     else
         H.airBaseY = nil
     end
-    local duration = math.clamp(travel / speed, 0.2, 1.2)
+    -- Thick-wall bypass: a tween that crosses a solid ends inside it, where the
+    -- client WallGuard / physics pushes the character back out. Measure the
+    -- part's far face along the same line and clear the whole obstacle in ONE
+    -- unanchored jump instead. WallGuard ignores single-frame moves beyond its
+    -- velocity budget (2 + 1.7*speed*dt), so the jump is not swept/pushed back.
+    local bypass = false
+    local jumpTo = nextPos
+    local jumpTravel = travel
+    if CONFIG.HiddenBypassWalls ~= false then
+        local _, r0 = getChar()
+        if r0 then
+            local origin = r0.Position
+            local away = nextPos - origin
+            local dist = away.Magnitude
+            if dist > 0.6 then
+                local hdir = away.Unit
+                local rp = RaycastParams.new()
+                rp.FilterType = Enum.RaycastFilterType.Exclude
+                rp.FilterDescendantsInstances = { LocalPlayer.Character }
+                rp.RespectCanCollide = true
+                rp.IgnoreWater = true
+                local hit = workspace:Raycast(origin + hdir * 0.35, hdir * (dist + 1.5), rp)
+                if hit and hit.Instance and hit.Instance.Anchored and not hit.Instance:IsA("Seat") and not hit.Instance:IsA("VehicleSeat") then
+                    local blocked = not (hit.Instance:GetAttribute("WallGuardIgnore") or CollectionService:HasTag(hit.Instance, "VeilWall"))
+                    local model = hit.Instance:FindFirstAncestorOfClass("Model")
+                    if model and model:FindFirstChildOfClass("Humanoid") then blocked = false end
+                    if blocked then
+                        local include = RaycastParams.new()
+                        include.FilterType = Enum.RaycastFilterType.Include
+                        include.FilterDescendantsInstances = { hit.Instance }
+                        include.RespectCanCollide = true
+                        local far = workspace:Raycast(hit.Position + hdir * 0.2, hdir * 60, include)
+                        local exitDist = far and (far.Position - origin).Magnitude or ((hit.Position - origin).Magnitude + 1)
+                        if exitDist < 0.6 then exitDist = (hit.Position - origin).Magnitude + 1 end
+                        local clearTo = exitDist + 2.4
+                        if clearTo <= math.min(d, 24) then
+                            jumpTo = origin + hdir * clearTo
+                            jumpTravel = clearTo
+                            bypass = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local duration = bypass and 0.05 or math.clamp(travel / speed, 0.2, 1.2)
     if not claimMove(owner, duration + 0.4) then return d, "busy" end
     local _, root = getChar()
     if not root then return nil, "no character" end
-    local look = Vector3.new(goal.X, nextPos.Y, goal.Z)
+    local destPos = bypass and jumpTo or nextPos
+    local look = Vector3.new(goal.X, destPos.Y, goal.Z)
     local targetCF
-    if (look - nextPos).Magnitude > 0.25 then
-        targetCF = CFrame.lookAt(nextPos, look)
+    if (look - destPos).Magnitude > 0.25 then
+        targetCF = CFrame.lookAt(destPos, look)
     else
-        targetCF = root.CFrame - root.CFrame.Position + nextPos
+        targetCF = root.CFrame - root.CFrame.Position + destPos
     end
     root.Anchored = false
     root.AssemblyLinearVelocity = Vector3.zero
-    local okT, tween = pcall(function()
-        return TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = targetCF })
-    end)
-    if okT and tween then
-        local okPlay = pcall(function() tween:Play() end)
-        if okPlay then
-            task.wait(duration + 0.04)
+    if bypass then
+        root.CFrame = targetCF
+        task.wait(0.06)
+    else
+        local okT, tween = pcall(function()
+            return TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = targetCF })
+        end)
+        if okT and tween then
+            local okPlay = pcall(function() tween:Play() end)
+            if okPlay then
+                task.wait(duration + 0.04)
+            else
+                root.CFrame = targetCF
+                task.wait(0.06)
+            end
         else
             root.CFrame = targetCF
             task.wait(0.06)
         end
-    else
-        root.CFrame = targetCF
-        task.wait(0.06)
     end
     -- A superseded manual hop was overridden mid-tween by the newer travel, so
     -- its off-target distance is meaningless. Skip the counters and the pullback
@@ -1295,19 +1399,20 @@ function FN.hiddenStep(cur, goal, d, stopDist, owner, opts)
     if not superseded then
         H.hops = (H.hops or 0) + 1
         H.lastAt = os.clock()
-        H.lastMode = avoiding and route or "direct"
+        H.lastMode = bypass and "wall-jump" or (avoiding and route or "direct")
         if avoiding then
             if route == "air" then H.airHops = (H.airHops or 0) + 1 else H.aroundHops = (H.aroundHops or 0) + 1 end
         end
         if root2 then
-            local off = (root2.Position - nextPos).Magnitude
+            local off = (root2.Position - destPos).Magnitude
             H.lastOff = off
-            if off > math.max(5, travel * 0.7) then
+            local hopTravel = bypass and jumpTravel or travel
+            if off > math.max(5, hopTravel * 0.7) then
                 H.rewinds = (H.rewinds or 0) + 1
                 H.status = string.format("Hop %d ended %.1f studs off target — possible server pullback", H.hops, off)
-                log("Hidden tween: possible pullback (off=%.1f, target=%s)", off, tostring(nextPos))
+                log("Hidden tween: possible pullback (off=%.1f, target=%s)", off, tostring(destPos))
             else
-                H.status = string.format("Hop %d: %.1f studs in %.2fs (%s), off by %.1f", H.hops, travel, duration, avoiding and route or "direct", off)
+                H.status = string.format("Hop %d: %.1f studs in %.2fs (%s), off by %.1f", H.hops, hopTravel, bypass and 0.06 or duration, bypass and "wall-jump" or (avoiding and route or "direct"), off)
             end
         end
     end
@@ -1582,6 +1687,17 @@ local function startSafeRetreat(reason)
     if not (ch and root and hum) or hum.Health <= 0 then return "no_character" end
     if safeZoneAt(root.Position) then return "already_safe" end
     local targetPos, targetName = nearestSafePoint(root.Position)
+    if FN.isInCombat and FN.isInCombat() then
+        State.lastPanic = "safe-zone entry blocked: InCombat"
+        log("Panic retreat skipped: InCombat — the game's SafeZoneBarrier will not let you enter a safe zone while fighting")
+        queueWebhook(
+            "Panic retreat blocked",
+            string.format("Cannot retreat to %s while InCombat: the game's safe-zone barrier prevents entry in a fight. Automation is stopped; HP %s.", tostring(targetName), tostring(hum and math.floor(hum.Health) or "?")),
+            0xEF6C68,
+            "safety"
+        )
+        return "in_combat"
+    end
     local startDist = (targetPos - root.Position).Magnitude
     State.retreat.active = true
     State.retreat.startedAt = os.clock()
@@ -1597,10 +1713,12 @@ local function startSafeRetreat(reason)
     )
     task.spawn(function()
         local arrived = false
+        local abortCombat = false
         local t0 = os.clock()
         while State.running and os.clock() - t0 < 20 do
             local ch2, root2, hum2 = getChar()
             if not (ch2 and root2 and hum2) or hum2.Health <= 0 then break end
+            if FN.isInCombat and FN.isInCombat() then abortCombat = true break end
             if safeZoneAt(root2.Position) then arrived = true break end
             -- Same flat-goal idea as gotoNearestSafe: the safe-zone marker can
             -- be far above the floor, so measure horizontal distance instead.
@@ -1626,7 +1744,7 @@ local function startSafeRetreat(reason)
             )
         else
             State.lastPanic = "panic: retreat incomplete (" .. targetName .. ")"
-            log("Panic retreat incomplete (%s)", tostring(reason))
+            log("Panic retreat incomplete (%s)%s", tostring(reason), abortCombat and " — entered InCombat; safe-zone barrier blocked entry" or "")
             queueWebhook(
                 "Panic retreat incomplete",
                 string.format("Could not reach %s. Automation is stopped; HP %s.", targetName, tostring(hum3 and math.floor(hum3.Health) or "?")),
@@ -2417,9 +2535,45 @@ local function buildUI()
         Value = { Min = 0.3, Max = 5, Default = CONFIG.DodgeCooldown },
         Callback = function(v) setOption("DodgeCooldown", v) end,
     })
+    registerToggle("DangerEscape", Combat, {
+        Title = "Step out of red attack zones (Telegraph circles / cones / lanes)",
+        Desc = "ON by default when Auto-Dodge (or RitualAutoDodge during a ritual) is armed. Hooks the game's shared Telegraph.Zone/Lane renderer to read the real shape and impact time, then steps the character out of the expanded shape with unanchored 24-stud steps (no Dash needed). Wall/floor checks pick a safe direction; the old directionless Dash is suppressed while a red zone is on you. Covers ground AoE like Max Elephant Barge (lane) and Leap (circle).",
+        Value = CONFIG.DangerEscape ~= false,
+        Callback = function(v) if not State.uiSyncing then setOption("DangerEscape", v == true) end end,
+    })
+    Combat:Slider({
+        Title = "Red-zone safety margin (studs)",
+        Desc = "Extra distance around the drawn red shape that is treated as dangerous. Default 5.",
+        Step = 1,
+        Value = { Min = 2, Max = 14, Default = math.floor(CONFIG.DangerPad) },
+        Callback = function(v) setOption("DangerPad", v) end,
+    })
     Combat:Paragraph({
         Title = "Auto-dodge notes",
         Desc = "The game's PerfectDodge config uses a 0.14s window; pressing Dash inside the incoming-attack window triggers the perfect dodge. This hub can only see the same attack visuals Auto-Parry uses and cannot read the server's exact hit time, so treat the delay/range as tunable. No camera or movement input is sent beyond the Dash action itself. Auto-dodge is separate from the Zen'in ritual's auto-dodge (Zen'in tab).",
+    })
+
+    Combat:Section({ Title = "Attack setup (weapon & attack position)", Opened = true })
+    registerToggle("AutoEquipWeapon", Combat, {
+        Title = "Equip & draw your weapon before attacking",
+        Desc = "ON by default (only acts while Auto-Farm / Auto-Mission / ritual fighting is attacking). If your bag has a Weapon item (e.g. Katana) and you are unarmed, the hub equips it via the game's UseItem action, then draws it with the Weapon key (Z) when HasWeapon is not true. Verified live: UseItem(katana) → Weapon=Katana, Z → HasWeapon=true.",
+        Value = CONFIG.AutoEquipWeapon ~= false,
+        Callback = function(v) if not State.uiSyncing then setOption("AutoEquipWeapon", v == true) end end,
+    })
+    State.ui.attackPosDropdown = Combat:Dropdown({
+        Title = "Attack positioning",
+        Desc = "Default: walk to the target and swing. Behind: walk behind the target (target's back) so its front hitbox does not reach you. Above: hover overhead and attack from above so only your hitbox connects. Applies to Auto-Farm, Auto-Mission combat and the Zen'in ritual fight.",
+        Values = { "Default (closest)", "Behind the target (back attack)", "Above the target (overhead attack)" },
+        Value = CONFIG.AttackPosition == "behind" and "Behind the target (back attack)" or (CONFIG.AttackPosition == "above" and "Above the target (overhead attack)" or "Default (closest)"),
+        AllowNone = false,
+        Width = 420,
+        MenuWidth = 480,
+        Callback = function(v)
+            local pos = tostring(v or "")
+            if pos == "Behind the target (back attack)" then setOption("AttackPosition", "behind")
+            elseif pos == "Above the target (overhead attack)" then setOption("AttackPosition", "above")
+            else setOption("AttackPosition", "default") end
+        end,
     })
 
     Combat:Section({ Title = "Auto abilities (hotbar rotation)", Opened = true })
@@ -2777,6 +2931,19 @@ local function buildUI()
         Value = CONFIG.RitualAutoFight == true,
         Callback = function(v) if not State.uiSyncing then setOption("RitualAutoFight", v == true) end end,
     })
+    registerToggle("RitualSummons", Zenin, {
+        Title = "Use tamed shikigami during the ritual (e.g. Divine Dogs)",
+        Desc = "During the taming ritual, also taps the hotbar key of a TAMED Ten Shadows tool (never the untamed target or another untamed tool) so your tamed shikigami help fight the prime. Default ON; each cast costs Cursed Energy.",
+        Value = CONFIG.RitualSummons ~= false,
+        Callback = function(v) if not State.uiSyncing then setOption("RitualSummons", v == true) end end,
+    })
+    Zenin:Slider({
+        Title = "Ritual shikigami summon interval (seconds)",
+        Desc = "How often to tap the tamed shikigami's hotbar key during the ritual. 2-15s; default 4s.",
+        Step = 0.5,
+        Value = { Min = 2, Max = 15, Default = math.floor(CONFIG.RitualSummonInterval or 4) },
+        Callback = function(v) setOption("RitualSummonInterval", v) end,
+    })
     registerToggle("RitualAutoDodge", Zenin, {
         Title = "Auto-dodge ritual attacks (Dash / Perfect Dodge)",
         Desc = "During a taming ritual, enemy Swing/Indicator visuals queue a Dash tap (virtual 'Dash', keybind Q) after a short delay to hit the game's Perfect Dodge window (~0.14s). Character input only; the camera is never moved.",
@@ -3026,6 +3193,12 @@ local function buildUI()
             State.hidden.status = v and "Waiting for movement" or "Off"
             State.hidden.airBaseY = nil
         end,
+    })
+    registerToggle("HiddenBypassWalls", TravelTab, {
+        Title = "Hidden mode — bypass thick walls & floors (single-frame jump)",
+        Desc = "ON by default while hidden mode is used. When a hop would enter an anchored wall, the whole obstacle is cleared in one unanchored jump (up to 24 studs) instead of tweening into it — the client WallGuard / collision would otherwise push you back out. Thin-wall crossings and open-air hops still tween normally. Turn OFF to test plain tweening.",
+        Value = CONFIG.HiddenBypassWalls ~= false,
+        Callback = function(v) if not State.uiSyncing then setOption("HiddenBypassWalls", v == true) end end,
     })
     State.ui.hiddenRouteDropdown = TravelTab:Dropdown({
         Title = "Hidden route",
@@ -3316,6 +3489,34 @@ local function buildUI()
     Progression:Paragraph({
         Title = "AFK notes",
         Desc = "StillThere is mapped from the game's StillThere LocalScript: OnClientEvent(choicesTable, correctString) opens 'Still there?'; the buttons call StillThere:FireServer(choice) and the server closes it with an empty event. The hub does not click the game's window. Anti-AFK adds a keyboard-only idle nudge (an unbound key through VirtualInputManager) after the idle threshold; it tracks real input through UserInputService and ignores the synthetic tap window so one nudge does not reset the idle timer. No mouse movement or camera input is used. The separate AfkBath module (bathhouse AFK state) could not be read, so no bathhouse-specific actions are included rather than guessing its remote.",
+    })
+
+    Progression:Section({ Title = "Cursed Energy auto-charge (idle & safe only)", Opened = true })
+    registerToggle("AutoChargeCE", Progression, {
+        Title = "Auto-charge Cursed Energy — only while standing still and safe",
+        Desc = "OFF by default. Holds Charge (C) to refill Cursed Energy while you are not moving, not in a menu, with no hostile within the safe radius and no recent attack visual. It releases the instant you move, a fight starts or a hostile gets close, so it does not slow or stun you mid-fight. The Zen'in ritual charges on its own before starting. Verified mechanic: Charge (C) raises CursedEnergy at ~30+/s while CursedCharging=true.",
+        Value = CONFIG.AutoChargeCE == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            setOption("AutoChargeCE", v == true)
+            if v ~= true then
+                pcall(function() FN.setChargeKey(false) end)
+                State.charge.holding = false
+                State.charge.status = "Off"
+            end
+        end,
+    })
+    Progression:Slider({
+        Title = "Auto-charge safe radius (studs)",
+        Desc = "Stop charging while any hostile curse/NPC is within this distance. Default 45.",
+        Step = 5,
+        Value = { Min = 10, Max = 150, Default = math.floor(CONFIG.AutoChargeSafeRadius) },
+        Callback = function(v) setOption("AutoChargeSafeRadius", v) end,
+    })
+    State.ui.chargeStatus = Progression:Paragraph({ Title = "Auto-charge Cursed Energy", Desc = "Off." })
+    Progression:Paragraph({
+        Title = "Auto-charge notes",
+        Desc = "Charging slows movement (game: ChargeWalkSpeed 0.25), so this helper only charges at rest. Holding the key is checked every ~0.12s; releasing is immediate on movement, menu, low HP, hostile proximity, recent Swing/Indicator visual, or when Auto-Farm/Auto-Mission/Auto-ZeninRitual/hover is active. It never touches the camera.",
     })
 
     Progression:Section({ Title = "Bounty boards (read-only)", Opened = true })
@@ -3847,6 +4048,130 @@ local function startParryBurst(seconds)
     if not wasActive then State.parry.bursts = State.parry.bursts + 1 end
 end
 
+-- ── Weapon equip / draw helpers ─────────────────────────────────────────────
+-- Confirmed live: UseItem:InvokeServer("katana", nil) equips the inventory
+-- weapon (Weapon becomes "Katana", WeaponItem="katana"), and the Weapon action
+-- (Z, VirtualKeys "Weapon") toggles HasWeapon (drawn / sheathed). M1 attacks
+-- require the weapon to be drawn; some ability tools also sheathe it.
+function FN.drawWeaponNow()
+    local ch = LocalPlayer.Character
+    if not ch then return false end
+    if ch:GetAttribute("HasWeapon") == true then return true end
+    if not API.VirtualKeys then ensureApi() end
+    local vk = API.VirtualKeys
+    if vk and type(vk.Press) == "function" then
+        pcall(function() vk.Press("Weapon", true) end)
+        task.delay(0.08, function() pcall(function() vk.Press("Weapon", false) end) end)
+    else
+        local g = (type(getgenv) == "function" and getgenv()) or {}
+        if type(g.keypress) == "function" then pcall(g.keypress, 90) end
+        task.delay(0.08, function()
+            local g2 = (type(getgenv) == "function" and getgenv()) or {}
+            if type(g2.keyrelease) == "function" then pcall(g2.keyrelease, 90) end
+        end)
+    end
+    task.wait(0.18)
+    return ch:GetAttribute("HasWeapon") == true
+end
+
+function FN.ensureWeaponEquipped()
+    local W = State.weapon
+    local ch, root, hum = getChar()
+    if not (ch and hum) or hum.Health <= 0 then return false end
+    if W.characterRef ~= ch then
+        W.characterRef = ch
+        W.ready = false
+        W.equippedItem = ""
+        W.weapon = ""
+        W.equipBackoffUntil = 0
+        W.nextCheckAt = 0
+    end
+    local now = os.clock()
+    if now < (W.nextCheckAt or 0) and W.ready == true then
+        if ch:GetAttribute("HasWeapon") == true then return true end
+        W.ready = false -- weapon was sheathed inside the cache window
+    end
+    W.nextCheckAt = now + 0.6
+    if CONFIG.AutoEquipWeapon == false then W.ready = true; return true end
+    local cur = tostring(ch:GetAttribute("Weapon") or "Fist")
+    local equippedItem = tostring(LocalPlayer:GetAttribute("WeaponItem") or "")
+    -- Equip a Weapon item from the bag only when unarmed and nothing is equipped.
+    if cur == "Fist" and equippedItem == "" and now >= (W.equipBackoffUntil or 0) then
+        local inv = LocalPlayer:FindFirstChild("Inventory")
+        local pickId, pickName = nil, nil
+        if inv and API.Items and type(API.Items.Get) == "function" then
+            local candidates = {}
+            for id, count in pairs(inv:GetAttributes()) do
+                if type(count) == "number" and count > 0 then
+                    local ok, def = pcall(API.Items.Get, id)
+                    if ok and type(def) == "table" and (tostring(def.Kind or "") == "Weapon"
+                        or (type(def.Use) == "table" and def.Use.Equip ~= nil and def.Use.Equip ~= false)) then
+                        candidates[#candidates + 1] = { id = tostring(def.Id or id), name = tostring(def.Name or id), value = tonumber(def.Value) or 0 }
+                    end
+                end
+            end
+            table.sort(candidates, function(a, b)
+                if a.id == "katana" and b.id ~= "katana" then return true end
+                if b.id == "katana" and a.id ~= "katana" then return false end
+                return a.value > b.value
+            end)
+            if candidates[1] then pickId, pickName = candidates[1].id, candidates[1].name end
+        end
+        if pickId and API.UseItemRemote then
+            local t0 = os.clock()
+            local ok, res = pcall(function() return API.UseItemRemote:InvokeServer(pickId, nil) end)
+            task.wait(0.2)
+            cur = tostring(ch:GetAttribute("Weapon") or "Fist")
+            equippedItem = tostring(LocalPlayer:GetAttribute("WeaponItem") or "")
+            if equippedItem == pickId or cur ~= "Fist" then
+                W.lastEquip = pickId
+                W.lastError = ""
+                log("Weapon: equipped %s (res=%s, %.2fs) — WeaponItem=%s Weapon=%s", tostring(pickName or pickId), tostring(res), os.clock() - t0, equippedItem, cur)
+            else
+                W.lastError = tostring(res or "refused")
+                log("Weapon: equip %s failed (ok=%s res=%s)", tostring(pickId), tostring(ok), tostring(res):sub(1, 80))
+                W.equipBackoffUntil = os.clock() + 3.0
+            end
+        else
+            W.lastError = pickId and "UseItem remote unavailable" or "no Weapon item in bag"
+        end
+    end
+    -- Attacks need the weapon drawn (HasWeapon=true); Z toggles draw/sheathe.
+    local drawn = ch:GetAttribute("HasWeapon") == true
+    if not drawn then
+        drawn = FN.drawWeaponNow()
+        if drawn then log("Weapon: drawn %s (HasWeapon=true)", tostring(ch:GetAttribute("Weapon") or cur)) end
+    end
+    W.ready = drawn
+    if not drawn then W.lastError = "could not draw weapon" end
+    W.equippedItem = tostring(LocalPlayer:GetAttribute("WeaponItem") or "")
+    W.weapon = tostring(ch:GetAttribute("Weapon") or "")
+    W.nextCheckAt = math.max(os.clock() + 0.6, W.equipBackoffUntil or 0)
+    return drawn
+end
+
+-- InCombat is a Behavior on the replicated Entity, not a player/character
+-- attribute (live probe: attribute is nil). Read the same source as the game's
+-- SafeZoneBarrier so retreat / charge decisions match the real game state.
+function FN.isInCombat()
+    local ok, ER = pcall(function()
+        return require(ReplicatedStorage:WaitForChild("Entity", 5):WaitForChild("Replicators", 5):WaitForChild("EntityReplicator", 5))
+    end)
+    if ok and type(ER) == "table" then
+        local ent = ER.Entity
+        local beh = ent and ent.Behavior
+        if beh then
+            if type(beh.GetBehavior) == "function" then
+                local ok2, res = pcall(function() return beh:GetBehavior("InCombat") end)
+                if ok2 then return res ~= nil end
+            end
+            if type(beh.Behaviors) == "table" then return beh.Behaviors.InCombat ~= nil end
+        end
+    end
+    local ch = LocalPlayer.Character
+    return (ch and ch:GetAttribute("InCombat") == true) or LocalPlayer:GetAttribute("InCombat") == true
+end
+
 local function onCombatVisual(pkt)
     if type(pkt) ~= "table" then return end
     local visual = pkt.Visual
@@ -3861,6 +4186,7 @@ local function onCombatVisual(pkt)
     local involvedLocal = false
     if ch and (attacker == ch or props.Victim == ch or props.Target == ch or props.Body == ch) then involvedLocal = true end
     local enemyOK = isEnemyCombatant(attacker)
+    if isAttackVisual and enemyOK then State.lastAttackVisualAt = os.clock() end
     local distance = math.huge
     if enemyOK then
         local pos = entityPos(attacker)
@@ -3868,14 +4194,16 @@ local function onCombatVisual(pkt)
         if pos and root then distance = (pos - root.Position).Magnitude end
     end
     if isAttackVisual and enemyOK and CONFIG.AutoZeninRitual == true and CONFIG.RitualAutoDodge == true
-        and State.ritual and State.ritual.active and distance <= clampf(CONFIG.RitualDodgeRange, 8, 60) then
+        and State.ritual and State.ritual.active and distance <= clampf(CONFIG.RitualDodgeRange, 8, 60)
+        and not (CONFIG.AutoParry == true and distance <= clampf(CONFIG.ParryRange, 6, 60)) then
         State.ritual.dodgeAt = os.clock() + clampf(CONFIG.RitualDodgeDelayMs, 0, 250) / 1000
         addParryRecent(string.format("ritual dodge queued: %s @%.0f", vname, distance))
         return
     end
     if isAttackVisual and enemyOK and CONFIG.AutoDodge == true
         and not (State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true)
-        and distance <= clampf(CONFIG.DodgeRange, 8, 60) then
+        and distance <= clampf(CONFIG.DodgeRange, 8, 60)
+        and not (CONFIG.AutoParry == true and distance <= clampf(CONFIG.ParryRange, 6, 60)) then
         State.dodge.at = os.clock() + clampf(CONFIG.DodgeDelayMs, 0, 250) / 1000
         addParryRecent(string.format("dodge queued: %s @%.0f", vname, distance))
         return
@@ -4171,7 +4499,12 @@ local function farmLoop()
                 pressVirtual("M1", false)
             elseif CONFIG.FarmLowHPStop and hum.Health <= CONFIG.FarmLowHP then
                 State.farm.missionFighting = false
-                stopAllAutomation(string.format("low HP (%d/%d)", math.floor(hum.Health), math.floor(hum.MaxHealth or 100)), false)
+                local hpReason = string.format("low HP (%d/%d)", math.floor(hum.Health), math.floor(hum.MaxHealth or 100))
+                if CONFIG.LowHPRetreat == true and not State.retreat.active and type(State.actions.panic) == "function" then
+                    State.actions.panic(hpReason, true)
+                else
+                    stopAllAutomation(hpReason, false)
+                end
             else
                 local job = CONFIG.AutoMission and getJob() or nil
                 local target, pos, thum, name, dist
@@ -4207,24 +4540,76 @@ local function farmLoop()
                     State.farm.targetHP = thum and thum.Health or 0
                     State.farm.targetDist = dist or 0
                     local engage = clampf(CONFIG.FarmEngage, 4, 14)
-                    if dist and dist > engage then
-                        State.farm.reason = string.format("Approaching %s (%.0f studs)", name, dist)
+                    local posMode = tostring(CONFIG.AttackPosition or "default")
+                    if State.farm.positionTarget ~= target then
+                        State.farm.positionTarget = target
+                        State.farm.positionSince = now
+                    end
+                    local goal, goalStop = pos, engage
+                    local attackOK = dist ~= nil and dist <= engage
+                    if posMode == "behind" and pos then
+                        local hrp = target:FindFirstChild("HumanoidRootPart")
+                        local lv = hrp and hrp.CFrame.LookVector or target:GetPivot().LookVector
+                        local fx, fz = lv.X, lv.Z
+                        local fm = math.sqrt(fx * fx + fz * fz)
+                        if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
+                        goal = Vector3.new(pos.X - fx * 3.2, pos.Y, pos.Z - fz * 3.2)
+                        goalStop = 2.0
+                        local gd = (root.Position - goal).Magnitude
+                        local behind = ((root.Position.X - pos.X) * fx + (root.Position.Z - pos.Z) * fz) < -0.5
+                        local fallback = (now - (State.farm.positionSince or now)) > 3.5
+                        attackOK = (((gd <= 2.8 and behind) or fallback) and (dist or 99) <= 11)
+                    elseif posMode == "above" and pos then
+                        goal = Vector3.new(pos.X, pos.Y + 8.0, pos.Z)
+                        goalStop = 1.5
+                        local horiz = math.sqrt((root.Position.X - pos.X) ^ 2 + (root.Position.Z - pos.Z) ^ 2)
+                        attackOK = (root.Position.Y - pos.Y) >= 4.5 and horiz <= 4.5 and (dist or 99) <= 11
+                    end
+                    -- Default: approach from the camera's forward side (camera read only)
+                    -- so the target is in the existing view and M1s actually land.
+                    if posMode ~= "behind" and posMode ~= "above" and pos then
+                        local camGoal, camFwd = FN.cameraAlignedGoal(pos, 4.2)
+                        if camFwd then
+                            goal = camGoal
+                            goalStop = 1.6
+                            attackOK = (dist or 99) <= math.max(engage, 9.0) and FN.cameraAlignedTo(pos, root.Position, 0.4)
+                        end
+                    end
+                    if not attackOK then
+                        if posMode == "behind" then
+                            State.farm.reason = string.format("Positioning behind %s — %.0f studs", name, dist or 0)
+                        elseif posMode == "above" then
+                            State.farm.reason = string.format("Hovering above %s — %.0f studs away, %.1f studs up", name, dist or 0, root.Position.Y - (pos and pos.Y or root.Position.Y))
+                        elseif FN.cameraFlatForward() then
+                            State.farm.reason = string.format("Aligning %s in view (camera untouched) — %.0f studs", name, dist or 0)
+                        else
+                            State.farm.reason = string.format("Approaching %s (%.0f studs)", name, dist or 0)
+                        end
                         if moveBlocked("farm") then
                             -- Mission travel owns the move lock right now. Keep the
                             -- target flagged so the in-flight runTo yields immediately.
                             State.farm.reason = "Waiting for mission travel"
                         elseif now >= State.farm.nextMoveAt then
-                            local _, reason = stepToward(pos, engage, "farm", { face = true, step = CONFIG.FarmStepSize, delay = CONFIG.FarmStepDelay })
-                            State.farm.nextMoveAt = now + clampf(CONFIG.FarmStepDelay, 0.12, 0.4)
+                            local _, reason = stepToward(goal, goalStop, "farm", { face = posMode ~= "above", step = CONFIG.FarmStepSize, delay = CONFIG.FarmStepDelay })
+                            State.farm.nextMoveAt = now + (posMode == "above" and 0.05 or clampf(CONFIG.FarmStepDelay, 0.12, 0.4))
                             if reason == "blocked" or reason == "busy" then
                                 State.farm.reason = "Waiting for movement lock"
                             end
                         end
                     else
-                        State.farm.reason = string.format("Attacking %s (%.0f%% HP)", name, thum and (thum.Health / math.max(thum.MaxHealth, 1) * 100) or 0)
-                        facePosition(pos)
+                        State.farm.reason = string.format("Attacking %s%s (%.0f%% HP)", name, posMode == "behind" and " from behind" or (posMode == "above" and " from above" or ""), thum and (thum.Health / math.max(thum.MaxHealth, 1) * 100) or 0)
+                        local weaponReady = FN.ensureWeaponEquipped()
+                        local chNow = LocalPlayer.Character
+                        if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
+                        if not weaponReady then
+                            State.farm.reason = string.format("Equipping / drawing weapon before attacking %s", name)
+                        else
+                            facePosition(pos)
+                        end
                         if State.parry.burstUntil > now + 0.02 and CONFIG.AutoParry then
                             State.farm.reason = string.format("Guarding / parrying %s", name)
+                        elseif not weaponReady then
+                            -- Wait until the weapon is actually equipped and drawn.
                         else
                             if now >= State.farm.nextAttackAt then
                                 local tgt = State.farm.target
@@ -4691,7 +5076,9 @@ local function handleKaisenDialogue(job, now)
         return true
     end
     if now - State.mission.lastDialogAdvanceAt >= 0.55 then
-        if clickDialogueAdvance("KaisenTalk") then State.mission.lastDialogAdvanceAt = now end
+        State.mission.lastDialogAdvanceAt = now
+        if FN.tapKeyCode then FN.tapKeyCode(Enum.KeyCode.E, 0.07) end
+        clickDialogueAdvance("KaisenTalk")
     end
     return true
 end
@@ -4720,7 +5107,9 @@ local function handleStandingDialogue(job, now)
         return true
     end
     if now - State.mission.lastDialogAdvanceAt >= 0.55 then
-        if clickDialogueAdvance("Standing") then State.mission.lastDialogAdvanceAt = now end
+        State.mission.lastDialogAdvanceAt = now
+        if FN.tapKeyCode then FN.tapKeyCode(Enum.KeyCode.E, 0.07) end
+        clickDialogueAdvance("Standing")
     end
     return true
 end
@@ -4729,7 +5118,11 @@ end
 -- Kagemura's "Good. I'll take that." line after a successful turn-in).
 local function dismissDialogue(guiName, now)
     local info = readDialogue(guiName)
-    if not info or not info.open then return nil end
+    if not info or not info.open then
+        State.mission.dismissStartedAt = nil
+        State.mission.dismissPresses = 0
+        return nil
+    end
     local started = State.mission.dismissStartedAt or 0
     if started == 0 then
         started = now
@@ -4751,13 +5144,21 @@ local function dismissDialogue(guiName, now)
         end
         return "Waiting for a safe way to close the dialogue"
     end
-    if now - started < 4.0 then
+    if now - started < 6.0 then
         if now - State.mission.lastDialogAdvanceAt >= 0.55 then
-            if clickDialogueAdvance(guiName) then State.mission.lastDialogAdvanceAt = now end
+            State.mission.lastDialogAdvanceAt = now
+            State.mission.dismissPresses = (State.mission.dismissPresses or 0) + 1
+            if FN.tapKeyCode then FN.tapKeyCode(Enum.KeyCode.E, 0.07) end
+            clickDialogueAdvance(guiName)
+            if State.mission.dismissPresses >= 5 then
+                State.mission.dismissPresses = 0
+                if FN.tapKeyCode then FN.tapKeyCode(Enum.KeyCode.Q, 0.07) end
+            end
         end
         return "Closing the completed-job dialogue"
     end
-    return "Job complete — press E (or click the dialogue) to close Kagemura's final line. Auto-Mission resumes after it closes."
+    if FN.tapKeyCode then FN.tapKeyCode(Enum.KeyCode.Q, 0.07) end
+    return "Job complete — closing Kagemura's final line (E/Q). Auto-Mission resumes after it closes."
 end
 
 local function openKagemuraTurnIn(job, pin, root, now)
@@ -4766,6 +5167,9 @@ local function openKagemuraTurnIn(job, pin, root, now)
         if now - State.mission.lastPromptAt >= 1.8 then
             State.mission.lastPromptAt = now
             pulsePrompt(prompt, prompt.HoldDuration or 0)
+            task.delay(0.18, function()
+                if State.running then pcall(function() firePromptHelper(prompt) end) end
+            end)
             log("Prompted Kagemura (%.1f studs)", d)
         end
         return "At Kagemura — opening turn-in dialogue"
@@ -5550,6 +5954,8 @@ local ESP_COLORS = {
     npc = Color3.fromRGB(104, 224, 158),
     pickup = Color3.fromRGB(255, 212, 92),
     mission = Color3.fromRGB(244, 186, 104),
+    ritual = Color3.fromRGB(212, 132, 255),
+    boss = Color3.fromRGB(255, 196, 84),
 }
 
 local function newEspEntry()
@@ -5623,22 +6029,27 @@ local function newEspEntry()
 end
 
 local function hideEspEntry(e)
+    e.smoothPos = nil
     e.frame.Visible = false
     e.nameLabel.Visible = false
     e.distLabel.Visible = false
     e.hpBack.Visible = false
     if e.arrow then e.arrow.Visible = false end
+    -- Keep visibility caches in sync so the next per-frame draw re-shows it.
+    local c = e.cache
+    if c then
+        c.fv, c.nv, c.dv, c.hv, c.av = false, false, false, false, false
+    end
 end
 
-local function renderEsp()
+local function collectEspTargets()
     local cam = workspace.CurrentCamera
-    if not (cam and State.esp.gui and State.esp.gui.Parent) then return end
-    local viewport = cam.ViewportSize
+    if not (cam and State.esp.gui and State.esp.gui.Parent) then return nil end
     local _, root = getChar()
     local myPos = root and root.Position or Vector3.zero
     local maxRange = clampf(CONFIG.EspRange, 30, 1000)
     local targets = {}
-    local counts = { player = 0, curse = 0, npc = 0, pickup = 0, mission = 0 }
+    local counts = { player = 0, curse = 0, npc = 0, pickup = 0, mission = 0, ritual = 0, boss = 0 }
     local function addTarget(key, kind, pos, name, opts)
         if typeof(pos) ~= "Vector3" then return end
         local d = root and (pos - myPos).Magnitude or 0
@@ -5646,11 +6057,18 @@ local function renderEsp()
         local boss = opts.boss == true and CONFIG.EspBossMarkers == true
         local label = tostring(name or kind)
         if boss then label = "★ " .. label end
+        local distPlain = string.format("%d studs", math.floor(d))
+        local distWithHp = distPlain
+        if opts.hpFrac ~= nil then
+            distWithHp = distPlain .. string.format("  •  %d%%", math.floor(clampf(opts.hpFrac, 0, 1) * 100 + 0.5))
+        end
         targets[#targets + 1] = {
             key = key, kind = kind, pos = pos, name = label,
             dist = d, color = boss and Color3.fromRGB(255, 215, 100) or opts.color, hpFrac = opts.hpFrac, height = opts.height or 5.2,
             score = opts.score or d, isBox = opts.isBox ~= false,
             boss = boss,
+            rootRef = opts.rootRef, short34 = label:sub(1, 34), short40 = label:sub(1, 40),
+            distPlain = distPlain, distWithHp = distWithHp,
         }
     end
 
@@ -5665,20 +6083,25 @@ local function renderEsp()
                     local frac = hum.MaxHealth > 0 and math.clamp(hum.Health / hum.MaxHealth, 0, 1) or 1
                     addTarget("P_" .. tostring(pl.UserId), "player", hrp.Position,
                         string.format("%s (@%s)", pl.DisplayName, pl.Name),
-                        { color = ESP_COLORS.player, hpFrac = frac, height = 5.3 })
+                        { color = ESP_COLORS.player, hpFrac = frac, height = 5.3, rootRef = hrp })
                     counts.player = counts.player + 1
                 end
             end
         end
     end
 
+    local ritualActive = tostring(LocalPlayer:GetAttribute("ShadowRitual") or "") ~= ""
     local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
-    if ents and (CONFIG.EspCurses or CONFIG.EspNPCs) then
+    if ents and (CONFIG.EspCurses or CONFIG.EspNPCs or ritualActive) then
         for _, model in ipairs(ents:GetChildren()) do
             if model:IsA("Model") then
                 local curse = isCurse(model)
                 local npc = isKaisen(model) and not curse
-                if (curse and CONFIG.EspCurses) or (npc and CONFIG.EspNPCs) then
+                local ritual = (not curse and not npc) and FN.ritualPrimeLike(model)
+                local boss = (not curse and not npc and not ritual) and isBossLike(model)
+                local show = (curse and CONFIG.EspCurses) or (npc and CONFIG.EspNPCs)
+                    or ((ritual or boss) and (CONFIG.EspCurses or CONFIG.EspNPCs or ritualActive))
+                if show then
                     if not isPlayerCharacter(model) and not (CONFIG.EspShowLocal == false and model == LocalPlayer.Character) then
                         local pos = entityPos(model)
                         local hum = model:FindFirstChildOfClass("Humanoid")
@@ -5687,15 +6110,27 @@ local function renderEsp()
                             if curse then
                                 local nm = tostring(model:GetAttribute("CurseName") or model.Name)
                                 addTarget("C_" .. tostring(model), "curse", pos, nm,
-                                    { color = ESP_COLORS.curse, hpFrac = frac, height = 5.5, boss = isBossLike(model) })
+                                    { color = ESP_COLORS.curse, hpFrac = frac, height = 5.5, boss = isBossLike(model), rootRef = model:FindFirstChild("HumanoidRootPart") })
                                 counts.curse = counts.curse + 1
-                            else
+                            elseif npc then
                                 local nm = tostring(model:GetAttribute("KaisenName") or model.Name)
                                 local role = tostring(model:GetAttribute("KaisenTitle") or "")
                                 if role ~= "" then nm = nm .. " · " .. role end
                                 addTarget("N_" .. tostring(model), "npc", pos, nm,
-                                    { color = ESP_COLORS.npc, hpFrac = frac, height = 5.2, boss = isBossLike(model) })
+                                    { color = ESP_COLORS.npc, hpFrac = frac, height = 5.2, boss = isBossLike(model), rootRef = model:FindFirstChild("HumanoidRootPart") })
                                 counts.npc = counts.npc + 1
+                            elseif ritual then
+                                local nm = tostring(model:GetAttribute("CurseName") or model:GetAttribute("KaisenName") or model.Name)
+                                addTarget("R_" .. tostring(model), "ritual", pos, nm,
+                                    { color = ESP_COLORS.ritual, hpFrac = frac, height = 6.0, boss = isBossLike(model), rootRef = model:FindFirstChild("HumanoidRootPart") })
+                                counts.ritual = counts.ritual + 1
+                            else
+                                local nm = tostring(model:GetAttribute("CurseName") or model:GetAttribute("KaisenName") or model.Name)
+                                local role = tostring(model:GetAttribute("KaisenTitle") or "")
+                                if role ~= "" then nm = nm .. " · " .. role end
+                                addTarget("B_" .. tostring(model), "boss", pos, nm,
+                                    { color = ESP_COLORS.boss, hpFrac = frac, height = 6.2, boss = true, rootRef = model:FindFirstChild("HumanoidRootPart") })
+                                counts.boss = counts.boss + 1
                             end
                         end
                     end
@@ -5732,22 +6167,61 @@ local function renderEsp()
     end
 
     table.sort(targets, function(a, b) return a.score < b.score end)
+    return targets, counts
+end
+
+-- Draws all cached targets using the current camera. Runs every RenderStepped
+-- (from espLoop's connection) so boxes/arrows move smoothly with the camera,
+-- while target positions are refreshed by collectEspTargets at ~24 Hz. World
+-- positions are eased between refreshes to hide server replication steps.
+local function drawEspTargets(dt)
+    local cam = workspace.CurrentCamera
+    if not (cam and State.esp.gui and State.esp.gui.Parent) then return end
+    local viewport = cam.ViewportSize
+    local targets = State.esp.targets
+    if not targets then return end
+    dt = math.clamp(tonumber(dt) or (1 / 60), 0.001, 0.1)
     local maxTargets = math.floor(clampf(CONFIG.EspMaxTargets, 10, 160))
     local used = {}
+    local nowDraw = os.clock()
     for i = 1, math.min(#targets, maxTargets) do
         local t = targets[i]
-        local vp = cam:WorldToViewportPoint(t.pos)
+        local e = State.esp.entries[t.key]
+        if not e then
+            e = newEspEntry()
+            e.cache = {}
+            e.smoothPos = t.pos
+            State.esp.entries[t.key] = e
+        end
+        if not e.cache then e.cache = {} end
+        -- Follow the live root part every frame (the scan list only refreshes
+        -- the target set / names / counts), then ease out replication steps.
+        local basePos = t.pos
+        local rr = t.rootRef
+        if rr and rr.Parent then basePos = rr.Position end
+        if e.smoothPos == nil then e.smoothPos = basePos end
+        -- Smooth world position. Snap on large jumps (respawn/teleport).
+        local delta = basePos - e.smoothPos
+        local dm = delta.Magnitude
+        if dm > 30 then
+            e.smoothPos = basePos
+        elseif dm > 0.0005 then
+            e.smoothPos = e.smoothPos + delta * (1 - math.exp(-dt * 25))
+        end
+        local pos = e.smoothPos
+        local c = e.cache
+        local vp = cam:WorldToViewportPoint(pos)
         local sx, sy, sz = vp.X, vp.Y, vp.Z
-        if sz > 0.5 then
-            local topY, botY, halfW
-            if t.isBox then
+        if t.isBox then
+            if sz > 0.5 then
                 local height = math.clamp(t.height or 5.2, 2, 14)
-                local topPos = t.pos + Vector3.new(0, height * 0.58, 0)
-                local botPos = t.pos - Vector3.new(0, height * 0.48, 0)
+                local topPos = pos + Vector3.new(0, height * 0.58, 0)
+                local botPos = pos - Vector3.new(0, height * 0.48, 0)
                 local tvp = cam:WorldToViewportPoint(topPos)
                 local bvp = cam:WorldToViewportPoint(botPos)
-                local tx, ty, tz = tvp.X, tvp.Y, tvp.Z
-                local bx, by, bz = bvp.X, bvp.Y, bvp.Z
+                local ty, tz = tvp.Y, tvp.Z
+                local by, bz = bvp.Y, bvp.Z
+                local topY, botY
                 if tz > 0.2 and bz > 0.2 then
                     topY, botY = ty, by
                 else
@@ -5755,92 +6229,116 @@ local function renderEsp()
                 end
                 if botY < topY then topY, botY = botY, topY end
                 local h = math.max(14, botY - topY)
-                halfW = math.clamp(h * 0.38, 12, 150)
-                if topY > viewport.Y + 60 or botY < -60 or sx < -halfW - 20 or sx > viewport.X + halfW + 20 then
-                    -- offscreen: keep the box hidden for now
-                else
-                    if not used[t.key] then
-                        local e = State.esp.entries[t.key]
-                        if not e then
-                            e = newEspEntry()
-                            State.esp.entries[t.key] = e
-                        end
-                        used[t.key] = true
-                        local left = sx - halfW
-                        local top = topY
+                local halfW = math.clamp(h * 0.38, 12, 150)
+                if not (topY > viewport.Y + 60 or botY < -60 or sx < -halfW - 20 or sx > viewport.X + halfW + 20) then
+                    used[t.key] = true
+                    e.lastSeen = nowDraw
+                    local left = sx - halfW
+                    local top = topY
+                    if c.fx ~= left or c.fy ~= top then
+                        c.fx, c.fy = left, top
                         e.frame.Position = UDim2.fromOffset(left, top)
-                        e.frame.Size = UDim2.fromOffset(halfW * 2, h)
-                        e.frame.Visible = true
-                        if e.arrow then e.arrow.Visible = false end
-                        e.stroke.Color = t.color
-                        e.nameLabel.Text = t.name:sub(1, 34)
-                        e.nameLabel.TextColor3 = t.color
-                        e.nameLabel.Position = UDim2.fromOffset(sx, top - 4)
-                        e.nameLabel.Size = UDim2.fromOffset(math.max(120, halfW * 2), 18)
-                        e.nameLabel.Visible = true
-                        if CONFIG.EspDistance then
-                            e.distLabel.Text = string.format("%d studs", math.floor(t.dist))
-                            e.distLabel.Position = UDim2.fromOffset(sx, top + h + 3)
-                            e.distLabel.Size = UDim2.fromOffset(100, 14)
-                            e.distLabel.Visible = true
-                        else
-                            e.distLabel.Visible = false
-                        end
-                        if CONFIG.EspHealth and t.hpFrac ~= nil then
-                            e.hpBack.Position = UDim2.fromOffset(left, top + h + 2)
-                            e.hpBack.Size = UDim2.fromOffset(math.max(24, halfW * 2), 3)
-                            e.hpBack.Visible = true
-                            e.hpFill.Size = UDim2.new(clampf(t.hpFrac, 0, 1), 0, 1, 0)
-                            if t.hpFrac > 0.6 then
-                                e.hpFill.BackgroundColor3 = Color3.fromRGB(107, 208, 155)
-                            elseif t.hpFrac > 0.3 then
-                                e.hpFill.BackgroundColor3 = Color3.fromRGB(240, 190, 100)
-                            else
-                                e.hpFill.BackgroundColor3 = Color3.fromRGB(239, 100, 100)
-                            end
-                        else
-                            e.hpBack.Visible = false
-                        end
                     end
-                end
-            else
-                -- Marker-only ESP (pickups, mission pin): diamond-ish small box + label.
-                if sx > -80 and sx < viewport.X + 80 and sy > -40 and sy < viewport.Y + 40 then
-                    if not used[t.key] then
-                        local e = State.esp.entries[t.key]
-                        if not e then
-                            e = newEspEntry()
-                            State.esp.entries[t.key] = e
+                    if c.fw ~= halfW * 2 or c.fh ~= h then
+                        c.fw, c.fh = halfW * 2, h
+                        e.frame.Size = UDim2.fromOffset(halfW * 2, h)
+                    end
+                    if c.fv ~= true then c.fv = true; e.frame.Visible = true end
+                    if e.arrow and c.av ~= false then c.av = false; e.arrow.Visible = false end
+                    if c.strokeColor ~= t.color then c.strokeColor = t.color; e.stroke.Color = t.color end
+                    if c.strokeW ~= 1.6 then c.strokeW = 1.6; e.stroke.Thickness = 1.6 end
+                    local nameText = t.short34
+                    if c.nt ~= nameText then c.nt = nameText; e.nameLabel.Text = nameText end
+                    if c.nc ~= t.color then c.nc = t.color; e.nameLabel.TextColor3 = t.color end
+                    if c.nx ~= sx or c.ny ~= top - 4 then
+                        c.nx, c.ny = sx, top - 4
+                        e.nameLabel.Position = UDim2.fromOffset(sx, top - 4)
+                    end
+                    local nw = math.max(120, halfW * 2)
+                    if c.nw ~= nw then c.nw = nw; e.nameLabel.Size = UDim2.fromOffset(nw, 18) end
+                    if c.nv ~= true then c.nv = true; e.nameLabel.Visible = true end
+                    local distText = CONFIG.EspHealth and t.distWithHp or t.distPlain
+                    if CONFIG.EspDistance then
+                        if c.dt ~= distText then c.dt = distText; e.distLabel.Text = distText end
+                        if c.dx ~= sx or c.dy ~= top + h + 3 then
+                            c.dx, c.dy = sx, top + h + 3
+                            e.distLabel.Position = UDim2.fromOffset(sx, top + h + 3)
                         end
-                        used[t.key] = true
-                        local w = 14
-                        e.frame.Position = UDim2.fromOffset(sx - w / 2, sy - w / 2)
-                        e.frame.Size = UDim2.fromOffset(w, w)
-                        e.frame.Visible = true
-                        if e.arrow then e.arrow.Visible = false end
-                        e.stroke.Color = t.color
-                        e.stroke.Thickness = 1.8
-                        e.nameLabel.Text = t.name:sub(1, 40)
-                        e.nameLabel.TextColor3 = t.color
-                        e.nameLabel.Position = UDim2.fromOffset(sx, sy - 14)
-                        e.nameLabel.Size = UDim2.fromOffset(220, 18)
-                        e.nameLabel.Visible = true
-                        if CONFIG.EspDistance then
-                            e.distLabel.Text = string.format("%d studs", math.floor(t.dist))
-                            e.distLabel.Position = UDim2.fromOffset(sx, sy + 10)
-                            e.distLabel.Size = UDim2.fromOffset(100, 14)
-                            e.distLabel.Visible = true
+                        if c.dw ~= 150 then c.dw = 150; e.distLabel.Size = UDim2.fromOffset(150, 14) end
+                        if c.dv ~= true then c.dv = true; e.distLabel.Visible = true end
+                    elseif c.dv ~= false then
+                        c.dv = false; e.distLabel.Visible = false
+                    end
+                    if CONFIG.EspHealth and t.hpFrac ~= nil then
+                        if c.hx ~= left or c.hy ~= top + h + 2 then
+                            c.hx, c.hy = left, top + h + 2
+                            e.hpBack.Position = UDim2.fromOffset(left, top + h + 2)
+                        end
+                        local bw = math.max(24, halfW * 2)
+                        if c.hw ~= bw then c.hw = bw; e.hpBack.Size = UDim2.fromOffset(bw, 3) end
+                        if c.hv ~= true then c.hv = true; e.hpBack.Visible = true end
+                        local frac = clampf(t.hpFrac, 0, 1)
+                        if c.hfv ~= frac then c.hfv = frac; e.hpFill.Size = UDim2.new(frac, 0, 1, 0) end
+                        local hpColor
+                        if frac > 0.6 then
+                            hpColor = Color3.fromRGB(107, 208, 155)
+                        elseif frac > 0.3 then
+                            hpColor = Color3.fromRGB(240, 190, 100)
                         else
-                            e.distLabel.Visible = false
+                            hpColor = Color3.fromRGB(239, 100, 100)
                         end
-                        e.hpBack.Visible = false
+                        if c.hfc ~= hpColor then c.hfc = hpColor; e.hpFill.BackgroundColor3 = hpColor end
+                    elseif c.hv ~= false then
+                        c.hv = false; e.hpBack.Visible = false
                     end
                 end
             end
+        else
+            -- Marker-only ESP (pickups, mission pin): small box + label.
+            if sx > -80 and sx < viewport.X + 80 and sy > -40 and sy < viewport.Y + 40 then
+                used[t.key] = true
+                e.lastSeen = nowDraw
+                local w = 14
+                local left, top = sx - w / 2, sy - w / 2
+                if c.fx ~= left or c.fy ~= top then
+                    c.fx, c.fy = left, top
+                    e.frame.Position = UDim2.fromOffset(left, top)
+                end
+                if c.fw ~= w or c.fh ~= w then
+                    c.fw, c.fh = w, w
+                    e.frame.Size = UDim2.fromOffset(w, w)
+                end
+                if c.fv ~= true then c.fv = true; e.frame.Visible = true end
+                if e.arrow and c.av ~= false then c.av = false; e.arrow.Visible = false end
+                if c.strokeColor ~= t.color then c.strokeColor = t.color; e.stroke.Color = t.color end
+                if c.strokeW ~= 1.8 then c.strokeW = 1.8; e.stroke.Thickness = 1.8 end
+                local nameText = t.short40
+                if c.nt ~= nameText then c.nt = nameText; e.nameLabel.Text = nameText end
+                if c.nc ~= t.color then c.nc = t.color; e.nameLabel.TextColor3 = t.color end
+                if c.nx ~= sx or c.ny ~= sy - 14 then
+                    c.nx, c.ny = sx, sy - 14
+                    e.nameLabel.Position = UDim2.fromOffset(sx, sy - 14)
+                end
+                if c.nw ~= 220 then c.nw = 220; e.nameLabel.Size = UDim2.fromOffset(220, 18) end
+                if c.nv ~= true then c.nv = true; e.nameLabel.Visible = true end
+                local distText = t.distPlain
+                if CONFIG.EspDistance then
+                    if c.dt ~= distText then c.dt = distText; e.distLabel.Text = distText end
+                    if c.dx ~= sx or c.dy ~= sy + 10 then
+                        c.dx, c.dy = sx, sy + 10
+                        e.distLabel.Position = UDim2.fromOffset(sx, sy + 10)
+                    end
+                    if c.dw ~= 100 then c.dw = 100; e.distLabel.Size = UDim2.fromOffset(100, 14) end
+                    if c.dv ~= true then c.dv = true; e.distLabel.Visible = true end
+                elseif c.dv ~= false then
+                    c.dv = false; e.distLabel.Visible = false
+                end
+                if c.hv ~= false then c.hv = false; e.hpBack.Visible = false end
+            end
         end
     end
-    -- Offscreen arrows: point toward targets that are behind the camera or
-    -- outside the viewport, clamped to an ellipse inside the screen edges.
+    -- Offscreen arrows: point toward targets behind the camera or outside the
+    -- viewport, clamped to an ellipse inside the screen edges.
     if CONFIG.EspArrows then
         local cx, cy = viewport.X * 0.5, viewport.Y * 0.5
         local rx = math.max(40, cx - 64)
@@ -5851,43 +6349,89 @@ local function renderEsp()
                 local e = State.esp.entries[t.key]
                 if not e then
                     e = newEspEntry()
+                    e.cache = {}
+                    e.smoothPos = t.pos
                     State.esp.entries[t.key] = e
                 end
+                if not e.cache then e.cache = {} end
                 used[t.key] = true
-                local rel = cam.CFrame:PointToObjectSpace(t.pos)
+                e.lastSeen = nowDraw
+                local c = e.cache
+                local pos = e.smoothPos or t.pos
+                local rel = cam.CFrame:PointToObjectSpace(pos)
                 local dir = Vector2.new(rel.X, -rel.Y)
                 if rel.Z > 0 then dir = Vector2.new(-rel.X, rel.Y) end
                 if dir.Magnitude < 0.001 then dir = Vector2.new(0, 1) end
                 dir = dir.Unit
                 local ex = clampf(cx + dir.X * rx, 26, viewport.X - 26)
                 local ey = clampf(cy + dir.Y * ry, 26, viewport.Y - 26)
-                e.frame.Visible = false
-                e.nameLabel.Visible = false
-                e.distLabel.Visible = false
-                e.hpBack.Visible = false
+                if c.fv ~= false then c.fv = false; e.frame.Visible = false end
+                if c.nv ~= false then c.nv = false; e.nameLabel.Visible = false end
+                if c.dv ~= false then c.dv = false; e.distLabel.Visible = false end
+                if c.hv ~= false then c.hv = false; e.hpBack.Visible = false end
                 if e.arrow then
-                    e.arrow.Visible = true
-                    e.arrow.Position = UDim2.fromOffset(ex, ey)
-                    e.arrow.Rotation = math.deg(math.atan2(dir.Y, dir.X))
-                    e.arrow.TextColor3 = t.color
-                    e.arrow.Text = t.boss and "★▶" or "▶"
+                    if c.av ~= true then c.av = true; e.arrow.Visible = true end
+                    if c.ax ~= ex or c.ay ~= ey then
+                        c.ax, c.ay = ex, ey
+                        e.arrow.Position = UDim2.fromOffset(ex, ey)
+                    end
+                    local rot = math.deg(math.atan2(dir.Y, dir.X))
+                    if c.ar ~= rot then c.ar = rot; e.arrow.Rotation = rot end
+                    if c.ac ~= t.color then c.ac = t.color; e.arrow.TextColor3 = t.color end
+                    local at = t.boss and "★▶" or "▶"
+                    if c.at ~= at then c.at = at; e.arrow.Text = at end
                 end
             end
         end
     end
     for key, e in pairs(State.esp.entries) do
-        if not used[key] then hideEspEntry(e) end
+        if not used[key] then
+            if e.lastSeen and nowDraw - e.lastSeen > 30 then
+                -- Drop entries for targets that have been gone for a while so
+                -- the hide loop and GUI instance count stay bounded.
+                for _, obj in ipairs({ e.frame, e.nameLabel, e.distLabel, e.hpBack, e.arrow }) do
+                    if obj then pcall(function() obj:Destroy() end) end
+                end
+                State.esp.entries[key] = nil
+            else
+                hideEspEntry(e)
+            end
+        end
     end
+end
+
+local function renderEsp()
+    local targets, counts = collectEspTargets()
+    if not targets then return end
+    State.esp.targets = targets
     State.esp.counts = counts
-    State.esp.lastCount = 0
-    for _, n in pairs(counts) do State.esp.lastCount = State.esp.lastCount + n end
+    local total = 0
+    for _, n in pairs(counts) do total = total + n end
+    State.esp.lastCount = total
     State.esp.lastUpdate = os.clock()
 end
 
 local function espLoop()
+    -- One persistent per-frame renderer; it only draws while ESP is enabled.
+    if not State.conns.espRender then
+        State.conns.espRender = RunService.RenderStepped:Connect(function(dt)
+            if not State.running then return end
+            if not (State.esp.enabled and State.esp.gui and State.esp.gui.Parent and State.esp.targets) then return end
+            if CONFIG.EspPlayers or CONFIG.EspCurses or CONFIG.EspNPCs or CONFIG.EspPickups or CONFIG.EspMission then
+                local ok, err = pcall(drawEspTargets, dt)
+                if not ok then
+                    local now = os.clock()
+                    if CONFIG.VerboseLog and now - (State.esp.lastErrorLog or 0) > 2.0 then
+                        State.esp.lastErrorLog = now
+                        log("ESP draw error: %s", tostring(err))
+                    end
+                end
+            end
+        end)
+    end
     while State.running do
         local any = CONFIG.EspPlayers or CONFIG.EspCurses or CONFIG.EspNPCs or CONFIG.EspPickups or CONFIG.EspMission
-        task.wait(any and (1 / 24) or 0.3)
+        task.wait(any and 0.08 or 0.3)
         local now = os.clock()
         if any and State.esp.gui and State.esp.gui.Parent then
             local ok, err = pcall(renderEsp)
@@ -5900,8 +6444,9 @@ local function espLoop()
             if State.esp.enabled then
                 for _, e in pairs(State.esp.entries) do hideEspEntry(e) end
                 State.esp.enabled = false
+                State.esp.targets = {}
                 State.esp.lastCount = 0
-                State.esp.counts = { player = 0, curse = 0, npc = 0, pickup = 0, mission = 0 }
+                State.esp.counts = { player = 0, curse = 0, npc = 0, pickup = 0, mission = 0, ritual = 0, boss = 0 }
             end
             task.wait(0.2)
         end
@@ -5959,6 +6504,30 @@ function FN.ritualToolSlot(tool)
     return slot
 end
 
+-- First TAMED Ten Shadows tool other than excludeName (e.g. Divine Dogs).
+-- Used during a taming ritual to add damage without pressing the untamed
+-- target (which would only re-open its "press again" prompt) or any other
+-- untamed tool.
+function FN.ritualTamedTool(excludeName)
+    local tamed = tostring(LocalPlayer:GetAttribute("TamedShadows") or "")
+    local ch = LocalPlayer.Character
+    local bp = LocalPlayer:FindFirstChild("Backpack")
+    for _, parent in ipairs({ bp, ch }) do
+        if parent then
+            for _, tool in ipairs(parent:GetChildren()) do
+                if tool:IsA("Tool") and tool:GetAttribute("WeaponClass") == "Ten Shadows" then
+                    local nm = tool.Name
+                    if nm ~= excludeName and FN.ritualShadowTamed(nm, tamed) then
+                        local slot = FN.ritualToolSlot(tool)
+                        if slot then return tool, nm, slot end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function FN.tapRitualHotkey(slot)
     local key = HOTBAR_KEYCODES[tonumber(slot or 0)]
     if not key then return false end
@@ -5997,20 +6566,37 @@ end
 function FN.findRitualPrime(rootPos, maxDist)
     local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
     if not ents or not rootPos then return nil end
+    local limit = maxDist or 120
+    -- Live recon (03:33): the taming ritual spawns a swarm of 16-HP Rabbit
+    -- minions (Faction=Ritual, ShikigamiSkill="Rabbit Escape") plus the real
+    -- objective: a 150-HP model with Boss="Prime Rabbit" and
+    -- BossTitle="Taming ritual". The old nearest-hostile pick always chose a
+    -- minion and never damaged the prime, so prefer the boss explicitly.
+    local bestBoss, bPos, bHum, bName, bDist = nil, nil, nil, "", math.huge
     local best, bestPos, bestHum, bestName, bestDist = nil, nil, nil, "", math.huge
     for _, model in ipairs(ents:GetChildren()) do
-        if model:IsA("Model") and FN.ritualPrimeLike(model) then
+        if model:IsA("Model") then
             local pos = entityPos(model)
             local hum = model:FindFirstChildOfClass("Humanoid")
             if pos and hum and hum.Health > 0 then
                 local d = (pos - rootPos).Magnitude
-                if d <= (maxDist or 120) and d < bestDist then
+                local bossAttr = tostring(model:GetAttribute("Boss") or "")
+                local bossTitle = tostring(model:GetAttribute("BossTitle") or "")
+                local isRitualBoss = bossAttr ~= "" or bossTitle:lower():find("ritual", 1, true) ~= nil
+                local label = tostring(model:GetAttribute("KaisenName") or model:GetAttribute("CurseName") or (bossAttr ~= "" and bossAttr or model.Name))
+                if isRitualBoss then
+                    if d <= math.max(limit, 260) and d < bDist then
+                        bestBoss, bPos, bHum, bDist = model, pos, hum, d
+                        bName = label
+                    end
+                elseif FN.ritualPrimeLike(model) and d <= limit and d < bestDist then
                     best, bestPos, bestHum, bestDist = model, pos, hum, d
-                    bestName = tostring(model:GetAttribute("KaisenName") or model:GetAttribute("CurseName") or model.Name)
+                    bestName = label
                 end
             end
         end
     end
+    if bestBoss then return bestBoss, bPos, bHum, bName, bDist end
     if best then return best, bestPos, bestHum, bestName, bestDist end
     -- Fallback: any nearby non-civilian, non-townsperson living humanoid.
     for _, model in ipairs(ents:GetChildren()) do
@@ -6039,6 +6625,441 @@ function FN.ritualStopConflicts()
     end
 end
 
+-- ── Cursed Energy charge helpers ────────────────────────────────────────────
+-- Confirmed live: holding Charge (C, key code 67; VirtualKeys action "Charge")
+-- raises CursedEnergy at ~30+/s with CursedCharging=true and stops on release.
+-- The Zen'in ritual will not spawn its prime without enough Cursed Energy, so
+-- the ritual loop charges to full first. The optional Auto-Charge helper only
+-- holds Charge while standing still, out of menus and with no threat nearby —
+-- it releases the instant you move, a hostile approaches, or a fight starts,
+-- so it never leaves you slowed/stunned mid-fight.
+function FN.setChargeKey(down)
+    if not API.VirtualKeys then ensureApi() end
+    local vk = API.VirtualKeys
+    if down then
+        if vk and type(vk.Press) == "function" then
+            local ok = pcall(function() vk.Press("Charge", true) end)
+            if ok then return true end
+        end
+        local g = (type(getgenv) == "function" and getgenv()) or {}
+        if type(g.keypress) == "function" then return (pcall(g.keypress, 67)) end
+        return false
+    end
+    local sent = false
+    if vk and type(vk.Press) == "function" then
+        sent = pcall(function() vk.Press("Charge", false) end) or sent
+    end
+    local g = (type(getgenv) == "function" and getgenv()) or {}
+    if type(g.keyrelease) == "function" then pcall(g.keyrelease, 67) end
+    return sent
+end
+
+function FN.chargeLoop()
+    while State.running do
+        local ritualHolding = State.ritual and State.ritual.phase == "charging"
+        task.wait((CONFIG.AutoChargeCE or ritualHolding) and 0.12 or 0.5)
+        local Q = State.charge
+        if ritualHolding then
+            Q.status = "Charging for the ritual (ritual worker holds Charge)"
+            continue
+        end
+        if not CONFIG.AutoChargeCE then
+            if Q.holding then FN.setChargeKey(false) end
+            Q.holding = false
+            Q.status = "Off"
+            continue
+        end
+        local ch, root, hum = getChar()
+        local lp = LocalPlayer
+        local ce = tonumber(lp:GetAttribute("CursedEnergy")) or 0
+        local maxCE = tonumber(lp:GetAttribute("MaxCursedEnergy")) or 0
+        local reason = nil
+        if not (ch and root and hum) or hum.Health <= 0 then
+            reason = "character unavailable"
+        elseif maxCE <= 1 then
+            reason = "no Cursed Energy pool"
+        elseif ce >= maxCE - 0.5 then
+            reason = "full"
+        elseif CONFIG.FarmLowHPStop and hum.Health <= CONFIG.FarmLowHP then
+            reason = "low HP"
+        elseif CONFIG.UnderMapHover or State.hover.active or State.hover.returning then
+            reason = "under-map hover"
+        elseif CONFIG.AutoMission or CONFIG.AutoFarm or CONFIG.AutoZeninRitual then
+            reason = "combat automation active"
+        elseif lp:GetAttribute("InMenu") == true or lp:GetAttribute("InDialogue") == true
+            or lp:GetAttribute("InventoryOpen") == true or lp:GetAttribute("PhoneOpen") == true then
+            reason = "menu open"
+        elseif FN.isInCombat and FN.isInCombat() then
+            reason = "in combat"
+        elseif hum.MoveDirection.Magnitude > 0.12 then
+            reason = "moving"
+        else
+            local st = hum:GetState()
+            if st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall
+                or st == Enum.HumanoidStateType.Climbing or st == Enum.HumanoidStateType.Swimming then
+                reason = "airborne"
+            elseif State.parry and State.parry.lastSwingAt and (os.clock() - State.parry.lastSwingAt) < 1.5 then
+                reason = "recent enemy swing"
+            elseif State.lastAttackVisualAt and (os.clock() - State.lastAttackVisualAt) < 2.0 then
+                reason = "recent attack visual"
+            else
+                local radius = clampf(CONFIG.AutoChargeSafeRadius, 10, 150)
+                local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+                if ents then
+                    for _, model in ipairs(ents:GetChildren()) do
+                        if model:IsA("Model") then
+                            local mhum = model:FindFirstChildOfClass("Humanoid")
+                            if mhum and mhum.Health > 0 then
+                                local mp = entityPos(model)
+                                if mp and (mp - root.Position).Magnitude <= radius
+                                    and (isCurse(model) or (isKaisen(model) and isKaisenHostile(model))) then
+                                    reason = string.format("hostile within %d studs", math.floor(radius))
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if not reason then
+            if not Q.holding then
+                local ok = FN.setChargeKey(true)
+                Q.holding = ok
+                Q.startedAt = os.clock()
+                log("Auto-charge CE: holding Charge (CE %.0f/%.0f)", ce, maxCE)
+            end
+            Q.status = string.format("Charging while idle & safe — CE %.0f/%.0f (stops on movement/threat)", ce, maxCE)
+        else
+            if Q.holding then
+                FN.setChargeKey(false)
+                Q.holding = false
+                log("Auto-charge CE: stopped (%s)", reason)
+            end
+            Q.status = string.format("Idle — not charging (%s) • CE %.0f/%.0f", reason, ce, maxCE)
+        end
+    end
+end
+
+-- ── Red-zone (Telegraph) avoidance ──────────────────────────────────────────
+-- The red ground circles/cones/lanes are drawn by the shared Telegraph module
+-- (Telegraph.Zone / Telegraph.Lane). The hub wraps those functions (calling the
+-- originals unchanged) to capture the real shape + impact time, then steps the
+-- character out of the expanded shape with unanchored 24-stud steps. This is
+-- triggered by Auto-Dodge (normal fights) and by RitualAutoDodge during a ritual.
+local function dangerFlatDir(v)
+    if typeof(v) ~= "Vector3" then return 0, 1, false end
+    local dx, dz = v.X, v.Z
+    local m = math.sqrt(dx * dx + dz * dz)
+    if m < 0.05 then return 0, 1, false end
+    return dx / m, dz / m, true
+end
+
+local function dangerEdgeDistance(rec, x, z)
+    if rec.kind == "circle" then
+        local dx, dz = x - rec.cx, z - rec.cz
+        return math.max(0, math.sqrt(dx * dx + dz * dz) - rec.radius)
+    elseif rec.kind == "lane" then
+        local dx, dz = x - rec.cx, z - rec.cz
+        local along = dx * rec.dx + dz * rec.dz
+        local lateral = math.abs(dx * (-rec.dz) + dz * rec.dx)
+        local outA = math.max(0, -along, along - rec.length)
+        local outL = math.max(0, lateral - rec.halfWidth)
+        return math.sqrt(outA * outA + outL * outL)
+    end
+    return 0
+end
+
+function FN.dangerContains(rec, x, z, pad)
+    pad = pad or 0
+    if rec.kind == "circle" then
+        local dx, dz = x - rec.cx, z - rec.cz
+        local r = rec.radius + pad
+        return dx * dx + dz * dz <= r * r
+    elseif rec.kind == "cone" then
+        local dx, dz = x - rec.cx, z - rec.cz
+        local d = math.sqrt(dx * dx + dz * dz)
+        if d > rec.radius + pad then return false end
+        if d <= 0.001 then return true end
+        local dot = (dx * rec.dx + dz * rec.dz) / d
+        local half = rec.half or 0.6754424205218056
+        return dot >= math.cos(math.min(math.pi, half + pad / math.max(d, 4)))
+    elseif rec.kind == "lane" then
+        local dx, dz = x - rec.cx, z - rec.cz
+        local along = dx * rec.dx + dz * rec.dz
+        local lateral = math.abs(dx * (-rec.dz) + dz * rec.dx)
+        return along >= -pad and along <= rec.length + pad and lateral <= rec.halfWidth + pad
+    end
+    return false
+end
+
+function FN.dangerIngest(kind, props, t0, source)
+    if type(props) ~= "table" then return end
+    local D = State.danger
+    if not D then return end
+    local now = t0 or os.clock()
+    local ch = LocalPlayer.Character
+    local caster = props.Character or props.Caster or props.Attacker or props.By
+    if ch and caster == ch then return end
+    local rec
+    if kind == "zone" then
+        if typeof(props.At) ~= "Vector3" then return end
+        local cone = tostring(props.Shape or ""):lower() == "cone"
+        local size = math.max(1.5, tonumber(cone and props.Length or props.Radius) or 10)
+        local half = 0.6754424205218056
+        local tel = API.Telegraph
+        if tel and type(tel.K) == "table" and tonumber(tel.K.Half) then half = tonumber(tel.K.Half) end
+        local dx, dz = dangerFlatDir(props.Dir)
+        rec = { kind = cone and "cone" or "circle", cx = props.At.X, cz = props.At.Z, y = props.At.Y, radius = size, dx = dx, dz = dz, half = half }
+    elseif kind == "lane" then
+        if typeof(props.From) ~= "Vector3" then return end
+        local dx, dz, okD = dangerFlatDir(props.Dir)
+        if not okD then return end
+        local len = math.max(3, tonumber(props.Len) or 10)
+        local wRaw = tonumber(props.Width)
+        rec = { kind = "lane", cx = props.From.X, cz = props.From.Z, y = props.From.Y, length = len, halfWidth = wRaw and (wRaw + 0.5) or (len * 3 / 18.8 / 2), dx = dx, dz = dz }
+    else
+        return
+    end
+    local time = math.max(0.15, tonumber(props.Time) or 0.8)
+    local late = tonumber(props.Late)
+    local hold = math.max(0, tonumber(props.Hold) or 0)
+    local lands = time + (late or 0)
+    local lasts = (late ~= nil) and 0 or ((hold <= 0.15) and 0 or hold)
+    rec.t0 = now
+    rec.hitAt = now + lands
+    rec.dangerUntil = rec.hitAt + lasts + 0.06
+    rec.expireAt = rec.hitAt + lasts + 0.30
+    rec.id = props.Id ~= nil and tostring(props.Id) or nil
+    rec.source = source or "Telegraph"
+    for i = 1, #D.zones do
+        local z = D.zones[i]
+        local same = false
+        if rec.id and z.id == rec.id then
+            same = math.abs((z.hitAt or 0) - rec.hitAt) < 0.12
+        elseif z.kind == rec.kind then
+            local ddx, ddz = z.cx - rec.cx, z.cz - rec.cz
+            same = ddx * ddx + ddz * ddz < 4 and math.abs((z.hitAt or 0) - rec.hitAt) < 0.12
+        end
+        if same then
+            D.zones[i] = rec
+            D.lastKind = rec.kind
+            D.lastAt = now
+            return
+        end
+    end
+    D.zones[#D.zones + 1] = rec
+    D.seen = (D.seen or 0) + 1
+    D.lastKind = rec.kind
+    D.lastAt = now
+    D.lastSource = rec.source
+    if #D.zones > 24 then table.remove(D.zones, 1) end
+    local _, root = getChar()
+    if root then
+        local pad = clampf(CONFIG.DangerPad, 2, 14)
+        if FN.dangerContains(rec, root.Position.X, root.Position.Z, pad) then
+            local desc = rec.kind == "circle" and string.format("r=%.1f", rec.radius)
+                or (rec.kind == "cone" and string.format("len=%.1f", rec.radius) or string.format("len=%.1f w=%.1f", rec.length, rec.halfWidth))
+            log("Red zone on you: %s (%s) — impact in %.2fs [%s]", rec.kind, desc, math.max(0, rec.hitAt - os.clock()), tostring(rec.source))
+        end
+    end
+end
+
+function FN.dangerOff(id)
+    local D = State.danger
+    if not D or id == nil then return end
+    local sid = tostring(id)
+    for i = #D.zones, 1, -1 do
+        if D.zones[i].id == sid then table.remove(D.zones, i) end
+    end
+end
+
+function FN.dangerPointSafe(px, pz, root, pad)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { LocalPlayer.Character }
+    params.RespectCanCollide = true
+    params.IgnoreWater = true
+    local y = root.Position.Y
+    local origin = Vector3.new(root.Position.X, y + 1.2, root.Position.Z)
+    local target = Vector3.new(px, y + 1.2, pz)
+    local dir = target - origin
+    if dir.Magnitude > 0.5 then
+        local hit = workspace:Raycast(origin, dir, params)
+        if hit and hit.Instance and hit.Instance.Anchored and math.abs(hit.Normal.Y) <= 0.55 then
+            return false
+        end
+    end
+    local down = workspace:Raycast(Vector3.new(px, y + 2.5, pz), Vector3.new(0, -14, 0), params)
+    if not down then return false end
+    return true
+end
+
+function FN.dangerEscapePoint(rec, root, pad)
+    local x, z = root.Position.X, root.Position.Z
+    local D = State.danger
+    local dirs = {}
+    local seen = {}
+    local function addDir(dx, dz)
+        local m = math.sqrt(dx * dx + dz * dz)
+        if m < 0.01 then return end
+        local ux, uz = dx / m, dz / m
+        local k = string.format("%.2f,%.2f", ux, uz)
+        if not seen[k] then seen[k] = true; dirs[#dirs + 1] = { ux, uz } end
+    end
+    if rec.kind == "circle" then addDir(x - rec.cx, z - rec.cz) end
+    if rec.kind == "cone" then
+        addDir(x - rec.cx, z - rec.cz)
+        addDir(-rec.dz, rec.dx); addDir(rec.dz, -rec.dx); addDir(-rec.dx, -rec.dz)
+    end
+    if rec.kind == "lane" then
+        addDir(-rec.dz, rec.dx); addDir(rec.dz, -rec.dx); addDir(rec.dx, rec.dz); addDir(-rec.dx, -rec.dz)
+    end
+    for i = 0, 11 do
+        local a = i * math.pi * 2 / 12
+        addDir(math.cos(a), math.sin(a))
+    end
+    local function anyContains(px, pz)
+        for _, z2 in ipairs(D.zones) do
+            if z2.expireAt and z2.expireAt >= os.clock() - 0.2 and FN.dangerContains(z2, px, pz, pad + 1.0) then return true end
+        end
+        return false
+    end
+    for dist = 3, 34, 2 do
+        for _, d in ipairs(dirs) do
+            local px, pz = x + d[1] * dist, z + d[2] * dist
+            if not anyContains(px, pz) and FN.dangerPointSafe(px, pz, root, pad) then
+                return Vector3.new(px, root.Position.Y, pz), dist
+            end
+        end
+    end
+    return nil
+end
+
+function FN.setupDangerHooks()
+    local D = State.danger
+    if not D then return false end
+    if D.hooked then return true end
+    local ok, Tel = pcall(function() return require(ReplicatedStorage.Utilities.Visuals:WaitForChild("Telegraph", 3)) end)
+    if not (ok and type(Tel) == "table") then return false end
+    API.Telegraph = Tel
+    local setOk = pcall(function()
+        rawset(Tel, "_calDangerCb", FN.dangerIngest)
+        rawset(Tel, "_calDangerOff", FN.dangerOff)
+        if rawget(Tel, "_calDangerWrapped") ~= true then
+            local origZone, origLane, origOff = Tel.Zone, Tel.Lane, Tel.Off
+            if type(origZone) == "function" then
+                Tel.Zone = function(props)
+                    local cb = rawget(Tel, "_calDangerCb")
+                    if cb then pcall(cb, "zone", props, os.clock(), "Telegraph.Zone") end
+                    return origZone(props)
+                end
+            end
+            if type(origLane) == "function" then
+                Tel.Lane = function(props)
+                    local cb = rawget(Tel, "_calDangerCb")
+                    if cb then pcall(cb, "lane", props, os.clock(), "Telegraph.Lane") end
+                    return origLane(props)
+                end
+            end
+            if type(origOff) == "function" then
+                Tel.Off = function(id)
+                    local cb = rawget(Tel, "_calDangerOff")
+                    if cb then pcall(cb, id) end
+                    return origOff(id)
+                end
+            end
+            rawset(Tel, "_calDangerWrapped", true)
+        end
+    end)
+    if not setOk then return false end
+    D.hooked = true
+    log("Red-zone hook attached: Telegraph.Zone/Lane/Off")
+    return true
+end
+
+function FN.dangerTick()
+    local D = State.danger
+    if not D then return end
+    if not D.hooked then FN.setupDangerHooks() end
+    local now = os.clock()
+    for i = #D.zones, 1, -1 do
+        local z = D.zones[i]
+        if not z.expireAt or now > z.expireAt + 0.35 then table.remove(D.zones, i) end
+    end
+    local ritualActive = State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true
+    local armed
+    if ritualActive then
+        armed = CONFIG.RitualAutoDodge == true
+    else
+        armed = CONFIG.AutoDodge == true
+    end
+    if CONFIG.DangerEscape == false or not armed then
+        D.activeNow = false
+        D.status = armed and "Danger-escape disabled (DangerEscape off)" or (ritualActive and "Armed for ritual — RitualAutoDodge is OFF" or "Off (Auto-Dodge off)")
+        return
+    end
+    local ch, root, hum = getChar()
+    if not (root and hum) or hum.Health <= 0 then D.activeNow = false; return end
+    if CONFIG.UnderMapHover or State.hover.active or State.hover.returning then
+        D.activeNow = false
+        D.status = "Paused: under-map hover"
+        return
+    end
+    if LocalPlayer:GetAttribute("InMenu") == true or LocalPlayer:GetAttribute("InDialogue") == true then
+        D.activeNow = false
+        D.status = "Paused: menu/dialogue"
+        return
+    end
+    local pad = clampf(CONFIG.DangerPad, 2, 14)
+    local x, z = root.Position.X, root.Position.Z
+    local active, nearest = nil, math.huge
+    for _, rec in ipairs(D.zones) do
+        if FN.dangerContains(rec, x, z, pad) then
+            local edge = dangerEdgeDistance(rec, x, z)
+            if edge < nearest then nearest = edge; active = rec end
+        end
+    end
+    D.activeNow = active ~= nil
+    if not active then
+        D.status = string.format("Watching — %d red zone(s) seen, none on you", D.seen or 0)
+        return
+    end
+    if now - (D.lastEscapeAt or 0) < 0.05 then return end
+    local escape, dist = FN.dangerEscapePoint(active, root, pad)
+    local timeLeft = math.max(0, (active.dangerUntil or active.hitAt or now) - now)
+    if escape then
+        if State.moveLock and State.moveLock.owner ~= "dodge" and State.moveLock.expires > now then
+            State.moveLock = nil
+        end
+        local _, reason = stepToward(escape, 1.5, "dodge", { face = false, step = 24, delay = 0.05 })
+        D.lastEscapeAt = now
+        D.escapes = (D.escapes or 0) + 1
+        D.lastEscape = escape
+        D.lastMoveReason = reason
+        D.status = string.format("Escaping red %s — stepped %.0f studs to (%.0f, %.0f), %.2fs left", active.kind, dist or 0, escape.X, escape.Z, timeLeft)
+        if now - (D.lastLogAt or 0) > 0.5 then
+            D.lastLogAt = now
+            log("Red-zone escape: %s on you — moved %.0f studs out (%.2fs before impact)", active.kind, dist or 0, timeLeft)
+            addParryRecent(string.format("red %s escape %.0f studs", active.kind, dist or 0))
+        end
+    else
+        D.status = string.format("Red %s on you — no clear escape point found", active.kind)
+        if now - (D.lastLogAt or 0) > 0.8 then
+            D.lastLogAt = now
+            log("Red-zone escape: no clear escape point for %s", active.kind)
+        end
+    end
+end
+
+function FN.dangerLoop()
+    while State.running do
+        local armed = CONFIG.AutoDodge or CONFIG.AutoZeninRitual or CONFIG.RitualAutoDodge
+        task.wait(armed and 0.04 or 0.3)
+        pcall(FN.dangerTick)
+    end
+end
+
 function FN.ritualDodgeLoop()
     while State.running do
         local pendingDodge = (State.dodge and State.dodge.at) or (State.ritual and State.ritual.dodgeAt)
@@ -6047,7 +7068,8 @@ function FN.ritualDodgeLoop()
         local D = State.dodge
         if D and D.at and os.clock() >= D.at then
             D.at = nil
-            if CONFIG.AutoDodge == true and not (State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true) then
+            if CONFIG.AutoDodge == true and not (State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true)
+                and not (State.danger and State.danger.activeNow) then
                 local now = os.clock()
                 if now - (D.lastAt or 0) >= clampf(CONFIG.DodgeCooldown, 0.3, 5) then
                     D.lastAt = now
@@ -6066,7 +7088,8 @@ function FN.ritualDodgeLoop()
         end
         if R and R.dodgeAt and os.clock() >= R.dodgeAt then
             R.dodgeAt = nil
-            if CONFIG.AutoZeninRitual == true and CONFIG.RitualAutoDodge == true and R.active then
+            if CONFIG.AutoZeninRitual == true and CONFIG.RitualAutoDodge == true and R.active
+                and not (State.danger and State.danger.activeNow) then
                 local now = os.clock()
                 if now - (R.lastDodgeAt or 0) >= 0.42 then
                     R.lastDodgeAt = now
@@ -6100,6 +7123,8 @@ function FN.ritualLoop()
         if not enabled then
             if R.active or R.phase ~= "idle" then
                 releaseMove("ritual")
+                FN.setChargeKey(false)
+                R.chargeStartedAt = nil
                 R.dodgeAt = nil
                 R.phase = "idle"
                 R.status = "Off"
@@ -6113,6 +7138,11 @@ function FN.ritualLoop()
         local lp = LocalPlayer
         local ch, root, hum = getChar()
         if not (ch and root and hum) or hum.Health <= 0 then
+            if R.phase == "charging" then
+                FN.setChargeKey(false)
+                R.chargeStartedAt = nil
+                R.phase = "idle"
+            end
             R.status = "Waiting for character"
             task.wait(0.2)
             continue
@@ -6136,6 +7166,10 @@ function FN.ritualLoop()
 
         if type(ritualName) == "string" and ritualName ~= "" then
             if not R.active or R.name ~= ritualName then
+                if R.phase == "charging" then
+                    FN.setChargeKey(false)
+                    R.chargeStartedAt = nil
+                end
                 R.active = true
                 R.name = ritualName
                 R.startedAt = now
@@ -6171,23 +7205,91 @@ function FN.ritualLoop()
                 if CONFIG.RitualAutoFight then
                     R.phase = "combat"
                     local engage = clampf(CONFIG.FarmEngage, 4, 14)
-                    if tdist > engage then
-                        R.status = string.format("Ritual %s — approaching %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
+                    local posMode = tostring(CONFIG.AttackPosition or "default")
+                    -- Tamed-shikigami assist (e.g. Divine Dogs) adds the damage
+                    -- the katana alone lacks (live: M1 ~3-4 vs the 150-HP prime;
+                    -- Dogs + Critical dropped it 150 -> 76 in ~22 s). Only TAMED
+                    -- tools are pressed — never the untamed target or other
+                    -- untamed shadows.
+                    if CONFIG.RitualSummons ~= false and now >= (R.nextSummonAt or 0) and tdist <= 30 then
+                        local ceNow = tonumber(lp:GetAttribute("CursedEnergy")) or 0
+                        local tool2, nm2, slot2 = FN.ritualTamedTool(ritualName)
+                        if tool2 and slot2 and ceNow >= 16 then
+                            R.nextSummonAt = now + clampf(CONFIG.RitualSummonInterval or 4, 2, 30)
+                            local okS = FN.tapRitualHotkey(slot2)
+                            if okS then
+                                log("Ritual assist: tapped %s (slot %s, CE %.0f)", tostring(nm2), tostring(slot2), ceNow)
+                            end
+                        else
+                            R.nextSummonAt = now + 6
+                        end
+                    end
+                    if R.positionTarget ~= target then
+                        R.positionTarget = target
+                        R.positionSince = now
+                    end
+                    local goal, goalStop = tpos, engage
+                    local attackOK = tdist <= engage
+                    if posMode == "behind" and tpos and target then
+                        local hrp = target:FindFirstChild("HumanoidRootPart")
+                        local lv = hrp and hrp.CFrame.LookVector or target:GetPivot().LookVector
+                        local fx, fz = lv.X, lv.Z
+                        local fm = math.sqrt(fx * fx + fz * fz)
+                        if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
+                        goal = Vector3.new(tpos.X - fx * 3.2, tpos.Y, tpos.Z - fz * 3.2)
+                        goalStop = 2.0
+                        local gd = (root.Position - goal).Magnitude
+                        local behind = ((root.Position.X - tpos.X) * fx + (root.Position.Z - tpos.Z) * fz) < -0.5
+                        local fallback = (now - (R.positionSince or now)) > 3.5
+                        attackOK = (((gd <= 2.8 and behind) or fallback) and tdist <= 11)
+                    elseif posMode == "above" and tpos then
+                        goal = Vector3.new(tpos.X, tpos.Y + 8.0, tpos.Z)
+                        goalStop = 1.5
+                        local horiz = math.sqrt((root.Position.X - tpos.X) ^ 2 + (root.Position.Z - tpos.Z) ^ 2)
+                        attackOK = (root.Position.Y - tpos.Y) >= 4.5 and horiz <= 4.5 and tdist <= 11
+                    end
+                    -- Default: move to the camera-facing side of the prime (camera read
+                    -- only) so its M1s travel toward the target without aiming the camera.
+                    if posMode ~= "behind" and posMode ~= "above" and tpos then
+                        local camGoal, camFwd = FN.cameraAlignedGoal(tpos, 4.2)
+                        if camFwd then
+                            goal = camGoal
+                            goalStop = 1.6
+                            attackOK = tdist <= math.max(engage, 9.5) and FN.cameraAlignedTo(tpos, root.Position, 0.4)
+                        end
+                    end
+                    if not attackOK then
+                        if posMode == "behind" then
+                            R.status = string.format("Ritual %s — moving behind %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
+                        elseif posMode == "above" then
+                            R.status = string.format("Ritual %s — rising above %s (%.0f HP, %.1f studs up)", ritualName, tname, thum.Health, root.Position.Y - tpos.Y)
+                        elseif FN.cameraFlatForward() then
+                            R.status = string.format("Ritual %s — aligning %s in view (camera untouched; %.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
+                        else
+                            R.status = string.format("Ritual %s — approaching %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
+                        end
                         if not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
-                            stepToward(tpos, engage, "ritual", { face = true, step = CONFIG.FarmStepSize, delay = CONFIG.FarmStepDelay })
-                            R.nextMoveAt = now + clampf(CONFIG.FarmStepDelay, 0.12, 0.4)
+                            stepToward(goal, goalStop, "ritual", { face = posMode ~= "above", step = CONFIG.FarmStepSize, delay = CONFIG.FarmStepDelay })
+                            R.nextMoveAt = now + (posMode == "above" and 0.05 or clampf(CONFIG.FarmStepDelay, 0.12, 0.4))
                         end
                     else
                         releaseMove("ritual")
-                        facePosition(tpos)
-                        R.status = string.format("Ritual %s — fighting %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
-                        if now >= R.nextAttackAt then
-                            tapVirtual("M1", 0.075)
-                            R.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.2, 1.2)
-                        end
-                        if CONFIG.FarmUseCritical and now >= R.nextCritAt then
-                            tapVirtual("Critical", 0.07)
-                            R.nextCritAt = now + clampf(CONFIG.FarmCritInterval, 1.5, 15)
+                        local weaponReady = FN.ensureWeaponEquipped()
+                        local chNow = LocalPlayer.Character
+                        if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
+                        if weaponReady then facePosition(tpos) end
+                        if not weaponReady then
+                            R.status = string.format("Ritual %s — equipping/drawing weapon before attacking %s", ritualName, tname)
+                        else
+                            R.status = string.format("Ritual %s — fighting %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
+                            if now >= R.nextAttackAt then
+                                tapVirtual("M1", 0.075)
+                                R.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.2, 1.2)
+                            end
+                            if CONFIG.FarmUseCritical and now >= R.nextCritAt then
+                                tapVirtual("Critical", 0.07)
+                                R.nextCritAt = now + clampf(CONFIG.FarmCritInterval, 1.5, 15)
+                            end
                         end
                     end
                 else
@@ -6210,6 +7312,8 @@ function FN.ritualLoop()
             local endedName = R.name
             releaseMove("ritual")
             releaseAllVirtual()
+            FN.setChargeKey(false)
+            R.chargeStartedAt = nil
             R.dodgeAt = nil
             R.enemy = nil
             R.enemyName = ""
@@ -6247,6 +7351,41 @@ function FN.ritualLoop()
             R.wantSlot = 0
             task.wait(0.3)
             continue
+        end
+
+        if R.phase == "charging" then
+            local maxCE2 = tonumber(lp:GetAttribute("MaxCursedEnergy")) or 0
+            local ce2 = tonumber(lp:GetAttribute("CursedEnergy")) or 0
+            local waited = now - (R.chargeStartedAt or now)
+            if maxCE2 <= 1 then
+                FN.setChargeKey(false)
+                R.phase = "idle"
+                R.chargeStartedAt = nil
+                R.nextStartAt = 0
+                task.wait(0.1)
+                continue
+            elseif ce2 >= maxCE2 - 0.5 then
+                FN.setChargeKey(false)
+                R.phase = "idle"
+                R.chargeStartedAt = nil
+                R.nextStartAt = 0
+                log("Ritual pre-charge complete: CE %.0f/%.0f", ce2, maxCE2)
+                task.wait(0.1)
+                continue
+            elseif waited > 12 then
+                FN.setChargeKey(false)
+                R.phase = "idle"
+                R.chargeStartedAt = nil
+                R.nextStartAt = now + 2.0
+                R.lastResult = string.format("Cursed Energy charge timed out at %.0f/%.0f — retrying", ce2, maxCE2)
+                log("Ritual pre-charge timed out: CE %.0f/%.0f", ce2, maxCE2)
+                task.wait(0.2)
+                continue
+            else
+                R.status = string.format("Charging Cursed Energy before the ritual — holding Charge (C): %.0f/%.0f (%.1fs)", ce2, maxCE2, waited)
+                task.wait(0.15)
+                continue
+            end
         end
 
         if type(caught) == "string" and caught ~= "" then
@@ -6327,6 +7466,19 @@ function FN.ritualLoop()
                 continue
             end
             FN.ritualStopConflicts()
+            local maxCEi = tonumber(lp:GetAttribute("MaxCursedEnergy")) or 0
+            local cei = tonumber(lp:GetAttribute("CursedEnergy")) or 0
+            if maxCEi > 1 and cei < maxCEi - 0.5 then
+                R.phase = "charging"
+                R.chargeStartedAt = now
+                R.wantName = ""
+                R.wantSlot = 0
+                FN.setChargeKey(true)
+                R.status = string.format("Charging Cursed Energy before the %s ritual (%.0f/%.0f) — the prime needs energy to spawn; holding Charge (C)", tostring(name), cei, maxCEi)
+                log("Ritual pre-charge: holding Charge for %s (CE %.0f/%.0f)", tostring(name), cei, maxCEi)
+                task.wait(0.12)
+                continue
+            end
             R.wantName = name
             R.wantSlot = FN.ritualToolSlot(tool) or 0
             R.secondPressed = false
@@ -6348,25 +7500,196 @@ end
 
 function FN.guideCurrentEntry()
     local list = getGuide()
-    local first = nil
+    local firstPinned, firstPin = nil, nil
+    local bestTalk, bestTalkPin = nil, nil
+    local function isTalk(e)
+        local kind = tostring(e.PinKind or "")
+        return kind == "talk" or (type(e.Who) == "string" and e.Who ~= "") or tostring(e.Icon or "") == "offer"
+    end
     for _, entry in ipairs(list) do
         if type(entry) == "table" then
-            if not first then first = entry end
-            local pin = entry.Pin
-            if type(pin) == "table" then
-                local x, y, z = tonumber(pin[1]), tonumber(pin[2]), tonumber(pin[3])
-                if x and y and z then return entry, Vector3.new(x, y, z) end
+            local pin = nil
+            local pt = entry.Pin
+            if type(pt) == "table" then
+                local x, y, z = tonumber(pt[1]), tonumber(pt[2]), tonumber(pt[3])
+                if x and y and z then pin = Vector3.new(x, y, z) end
+            end
+            if pin then
+                if not firstPinned then firstPinned, firstPin = entry, pin end
+                if not bestTalk and isTalk(entry) then bestTalk, bestTalkPin = entry, pin end
             end
         end
     end
-    return first, nil
+    if bestTalk then return bestTalk, bestTalkPin end
+    if firstPinned then return firstPinned, firstPin end
+    return list[1], nil
+end
+
+FN.GUIDE_TALK_GUIS = { "PlaceTalk", "KaisenTalk", "Standing", "MissionUI", "Dialogue" }
+
+function FN.tapKeyCode(key, hold)
+    local k = key
+    if type(key) == "string" then k = Enum.KeyCode[key] end
+    if typeof(k) ~= "EnumItem" then return false end
+    local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+    if not okVim or not vim then return false end
+    local ok = pcall(function() vim:SendKeyEvent(true, k, false, game) end)
+    task.spawn(function()
+        task.wait(hold or 0.07)
+        pcall(function() vim:SendKeyEvent(false, k, false, game) end)
+    end)
+    return ok
+end
+
+function FN.guideOpenDialogue()
+    for _, name in ipairs(FN.GUIDE_TALK_GUIS) do
+        local info = readDialogue(name)
+        if info and info.open then return name, info end
+    end
+    return nil, nil
+end
+
+function FN.guideFindTalkPrompt(rootPos, entry, pin)
+    if not rootPos then return nil, math.huge end
+    local who = type(entry) == "table" and tostring(entry.Who or "") or ""
+    local id = type(entry) == "table" and tostring(entry.Id or "") or ""
+    if who ~= "" then
+        local p, dd = findPromptByPath(who, 26, rootPos)
+        if p then return p, dd end
+    end
+    if id == "standing_ct" or string.lower(tostring(entry.Text or "")):find("kagemura", 1, true) then
+        local p, dd = findKagemuraPrompt(rootPos)
+        if p then return p, dd end
+    end
+    local best, bestD = nil, math.huge
+    for prompt in pairs(getPromptCache()) do
+        if prompt.Parent and prompt.Enabled and prompt:IsA("ProximityPrompt") then
+            local path = prompt:GetFullName()
+            local objText = string.lower(trim(prompt.ObjectText))
+            local actText = string.lower(trim(prompt.ActionText))
+            local talkish = prompt:GetAttribute("PlaceTalk") ~= nil
+                or prompt:GetAttribute("KaisenPrompt") == true
+                or path:find("StandingTalk", 1, true) ~= nil
+                or path:find("PlaceTalk", 1, true) ~= nil
+                or path:find("KaisenPrompt", 1, true) ~= nil
+                or actText:find("talk", 1, true) or actText:find("speak", 1, true)
+                or actText:find("greet", 1, true) or actText:find("ask", 1, true)
+                or actText:find("converse", 1, true)
+                or objText:find("talk", 1, true)
+            if talkish then
+                local pos = promptPos(prompt)
+                if pos then
+                    local d = (pos - rootPos).Magnitude
+                    if d <= 26 and d < bestD then best, bestD = prompt, d end
+                end
+            end
+        end
+    end
+    return best, bestD
+end
+
+function FN.guideDriveDialogue(entry, now)
+    local guiName, info = FN.guideOpenDialogue()
+    if not guiName then return nil end
+    local G = State.guide
+    local T = G.talk
+    if T.lastGui ~= guiName then
+        T.lastGui = guiName
+        T.lastText = ""
+        T.presses = 0
+        T.startedAt = now
+        T.lastKeyAt = 0
+        T.lastChoices = nil
+        T.choicesAt = now
+    end
+    local title = tostring(entry and (entry.Text or entry.Id) or "guide step")
+    if now - (T.startedAt or now) > 20 then
+        FN.tapKeyCode(Enum.KeyCode.Q, 0.07)
+        T.lastKeyAt = now
+        G.status = string.format("At guide pin: %s — dialogue timed out; closed it", title)
+        return guiName
+    end
+    if #info.choices > 0 then
+        local key = table.concat(dialogueChoiceTexts(guiName), " | ")
+        if key ~= T.lastChoices then
+            T.lastChoices = key
+            T.choicesAt = now
+            T.choiceCount = 0
+        end
+        if now - (T.lastChoiceAt or 0) >= 0.95 then
+            local patterns
+            if guiName == "Standing" and tostring(entry and entry.Id or "") == "standing_ct" then
+                patterns = { "get work", "work", "job", "errand", "task", "contract", "accept", "i'll", "i will", "i can", "can do", "do it", "deal", "alright", "ok", "okay", "yes", "sure", "continue", "next", "ask", "hello", "talk" }
+            else
+                patterns = { "accept", "take", "examine", "help", "i'll", "i will", "i can", "can do", "do it", "deal", "alright", "yes", "sure", "okay", "ok", "agree", "continue", "next", "talk", "ask", "look" }
+            end
+            local avoid = { "owe", "pay ", "debt", "rob", "inn", "school", "storm", "hunt", "kill", "attack", "fight", "execute", "spare", "loot", "provoke", "leave", "goodbye", "forget", "never mind", "not now", "here's what", "i'm out", "i am out" }
+            local chosen = nil
+            for _, pat in ipairs(patterns) do
+                if chosen then break end
+                for _, choice in ipairs(info.choices) do
+                    local low = choice.text:lower()
+                    local bad = false
+                    for _, a in ipairs(avoid) do
+                        if low:find(a, 1, true) then bad = true break end
+                    end
+                    if not bad and low:find(pat, 1, true) and fireButton(choice.button) then
+                        chosen = choice.text
+                        break
+                    end
+                end
+            end
+            if chosen then
+                T.lastChoiceAt = now
+                T.choiceCount = (T.choiceCount or 0) + 1
+                log("Guide talk (%s): chose '%s'", guiName, chosen)
+                addParryRecent("guide talk: " .. chosen)
+                G.status = string.format("At guide pin: %s — chose '%s'", title, chosen)
+                return guiName
+            elseif now - (T.choicesAt or now) > 2.5 and now - (T.lastChoiceAt or 0) > 1.0 then
+                FN.tapKeyCode(Enum.KeyCode.Q, 0.07)
+                T.lastChoiceAt = now
+                log("Guide talk (%s): no safe choice among [%s] — pressed Q", guiName, key:sub(1, 100))
+                G.status = string.format("At guide pin: %s — no safe dialogue choice; closed it", title)
+            else
+                G.status = string.format("At guide pin: %s — waiting on choices (%s)", title, key:sub(1, 100))
+            end
+            return guiName
+        end
+        return guiName
+    end
+    -- No choices: advance with E (the game's own dialogue advance key), with a
+    -- click fallback and a final Q close if the dialogue stalls on its last line.
+    if now - (T.lastKeyAt or 0) >= 0.35 then
+        T.lastKeyAt = now
+        T.presses = (T.presses or 0) + 1
+        if info.text ~= "" then T.lastText = info.text end
+        FN.tapKeyCode(Enum.KeyCode.E, 0.07)
+        if T.presses % 4 == 3 then clickDialogueAdvance(guiName) end
+        if T.presses >= 10 then
+            FN.tapKeyCode(Enum.KeyCode.Q, 0.07)
+            T.presses = 0
+            log("Guide talk (%s): advancing stalled — pressed Q to close", guiName)
+        end
+    end
+    G.status = string.format("At guide pin: %s — talking (%s, key %d)", title, guiName, T.presses or 0)
+    return guiName
 end
 
 function FN.guideLoop()
+    local lp = LocalPlayer
     while State.running do
         task.wait(CONFIG.AutoGuide and 0.3 or 0.8)
         local G = State.guide
+        if not G.talk then
+            G.talk = { attempts = 0, lastAttemptAt = 0, entryId = "", active = false, presses = 0, lastKeyAt = 0 }
+        end
+        local T = G.talk
+        local now = os.clock()
         if not CONFIG.AutoGuide then
+            if T.active then pcall(FN.tapKeyCode, Enum.KeyCode.Q, 0.07) end
+            T.active = false
+            T.entryId = ""
             G.status = "Off"
             releaseMove("guide")
         elseif CONFIG.AutoMission or CONFIG.AutoFarm then
@@ -6377,6 +7700,17 @@ function FN.guideLoop()
             releaseMove("guide")
         else
             local entry, pin = FN.guideCurrentEntry()
+            local id = entry and tostring(entry.Id or "") or ""
+            if T.entryId ~= id then
+                if T.active then pcall(FN.tapKeyCode, Enum.KeyCode.Q, 0.07) end
+                T.entryId = id
+                T.attempts = 0
+                T.lastAttemptAt = 0
+                T.active = false
+                T.lastText = ""
+                T.lastGui = nil
+                T.debtLogged = false
+            end
             if not entry then
                 G.status = "No GuideNext step right now — waiting for the game to offer one."
                 G.lastEntryId = ""
@@ -6386,20 +7720,117 @@ function FN.guideLoop()
                 local _, root, hum = getChar()
                 if not (root and hum) or hum.Health <= 0 then
                     G.status = "Waiting for character"
+                elseif CONFIG.FarmLowHPStop and hum.Health <= CONFIG.FarmLowHP then
+                    G.status = string.format("Low HP (%d/%d) — AutoGuide stopped", math.floor(hum.Health), math.floor(hum.MaxHP or hum.MaxHealth or 100))
+                    log("AutoGuide stopped: low HP (%d/%d)", math.floor(hum.Health), math.floor(hum.MaxHealth or 100))
+                    applyToggle("AutoGuide", false)
                 else
                     local d = (pin - root.Position).Magnitude
                     local title = tostring(entry.Text or entry.Id or "Guide step")
-                    local id = tostring(entry.Id or "")
                     if G.lastEntryId ~= id then
                         G.lastEntryId = id
                         log("Guide step: %s (%s, %.0f studs)", title, tostring(entry.PinKind or "?"), d)
                     end
-                    if d <= 6.5 then
-                        G.status = string.format("At guide pin: %s — %s (%.0f studs). Interact or wait for the step to change.", title, tostring(entry.Sub or ""), d)
-                        G.lastWalkAt = os.clock()
+                    local guiName = FN.guideDriveDialogue(entry, now)
+                    if guiName then
+                        T.active = true
+                    elseif d <= 6.5 then
+                        G.lastWalkAt = now
+                        releaseMove("guide")
+                        T.active = false
+                        local kind = tostring(entry.PinKind or "")
+                        local talkStep = kind == "talk" or (type(entry.Who) == "string" and entry.Who ~= "")
+                            or tostring(entry.Icon or "") == "offer" or id == "standing_ct"
+                        if talkStep then
+                            local jobNow = lp:GetAttribute("UnderworldJob")
+                            local kageStep = id == "standing_ct" or (type(pin) == "Vector3" and (pin - KAGEMURA_PIN).Magnitude <= 25)
+                            local boardNow = kageStep and FN.getCTBoard and FN.getCTBoard() or nil
+                            local kageDebt = type(boardNow) == "table" and (boardNow.debt == true or (tonumber(boardNow.debt) or 0) > 0)
+                            if kageStep and kageDebt and (jobNow == nil or tostring(jobNow) == "") then
+                                T.active = false
+                                T.attempts = 4
+                                T.lastAttemptAt = now
+                                G.status = string.format("At guide pin: %s — Kagemura work blocked by outstanding debt (CTBoard.debt=true). Pay him manually; AutoGuide never auto-pays debt.", title)
+                                if not T.debtLogged then
+                                    T.debtLogged = true
+                                    log("Guide talk: Kagemura work blocked by outstanding debt — not auto-paying; pay manually")
+                                end
+                            elseif kageStep and (T.attempts or 0) >= 1 and (jobNow == nil or tostring(jobNow) == "") and now - (T.lastAttemptAt or 0) >= 2.2 then
+                                -- Live: Kagemura's Standing menu offers TABLE / OWE / OUT / LEAVE
+                                -- (no Get work option). The guide says "Your phone's Get work, or
+                                -- ask him": use the same Standing("Work") the phone button sends.
+                                ensureApi()
+                                local rem = API.StandingRemote
+                                if not rem then
+                                    local titan = ReplicatedStorage:FindFirstChild("Titan")
+                                    local remotes = titan and titan:FindFirstChild("Remotes")
+                                    rem = remotes and remotes:FindFirstChild("Standing")
+                                end
+                                if rem then
+                                    local okW = pcall(function() rem:FireServer("Work") end)
+                                    T.attempts = (T.attempts or 0) + 1
+                                    T.lastAttemptAt = now
+                                    T.active = false
+                                    log("Guide talk: requested work via Standing(Work) — phone Get work path (attempt %d, ok=%s)", T.attempts, tostring(okW))
+                                    G.status = string.format("At guide pin: %s — asked for work via the phone's Get work (Standing Work)", title)
+                                end
+                            elseif now - (T.lastAttemptAt or 0) >= 2.5 and (T.attempts or 0) < 4 then
+                                local prompt, pd = FN.guideFindTalkPrompt(root.Position, entry, pin)
+                                if prompt then
+                                    local pp = promptPos(prompt)
+                                    if pp then pd = (pp - root.Position).Magnitude end
+                                    if (pd or 0) > 3.4 and pp then
+                                        releaseMove("guide")
+                                        stepToward(pp, 2.2, "guide", { face = true, step = math.min(CONFIG.TravelStep, 10), delay = CONFIG.TravelDelay })
+                                        G.status = string.format("At guide pin: %s — approaching talk prompt (%.0f studs)", title, pd or 0)
+                                    else
+                                        releaseMove("guide")
+                                        if pp then facePosition(pp) end
+                                        local fired = pulsePrompt(prompt, prompt.HoldDuration or 0.1)
+                                        -- Standing prompts ignore InputHoldBegin/End in live tests;
+                                        -- fireproximityprompt (after the pulse) opens the dialogue.
+                                        task.delay(0.18, function()
+                                            if State.running then pcall(function() firePromptHelper(prompt) end) end
+                                        end)
+                                        if not fired then firePromptHelper(prompt) end
+                                        T.lastAttemptAt = now
+                                        T.attempts = (T.attempts or 0) + 1
+                                        T.active = true
+                                        T.startedAt = now
+                                        T.presses = 0
+                                        T.lastKeyAt = 0
+                                        T.lastText = ""
+                                        T.lastGui = nil
+                                        T.lastChoices = nil
+                                        T.lastChoiceAt = 0
+                                        T.choicesAt = now
+                                        log("Guide talk: fired '%s' prompt at guide pin '%s' (attempt %d, %.0f studs)", tostring(prompt.ObjectText or prompt.ActionText or prompt.Name), title, T.attempts, pd or 0)
+                                        G.status = string.format("At guide pin: %s — fired talk prompt, waiting for dialogue", title)
+                                    end
+                                else
+                                    T.lastAttemptAt = now
+                                    local kageDist = pin and (pin - KAGEMURA_PIN).Magnitude or 999
+                                    if (id == "standing_ct" or kageDist <= 25) and API.StandingRemote then
+                                        pcall(function() API.StandingRemote:FireServer("Hello") end)
+                                        T.attempts = (T.attempts or 0) + 1
+                                        T.lastAttemptAt = now
+                                        log("Guide talk: Kagemura prompt not found — Standing Hello fallback (attempt %d)", T.attempts)
+                                        G.status = string.format("At guide pin: %s — asked Kagemura to talk (Hello fallback)", title)
+                                    else
+                                        G.status = string.format("At guide pin: %s — no talk prompt found nearby (navigation only)", title)
+                                    end
+                                end
+                            else
+                                if (T.attempts or 0) >= 4 and now - (T.lastAttemptAt or 0) > 12 then T.attempts = 0 end
+                                G.status = string.format("At guide pin: %s — waiting for the dialogue/guide to advance (%.0f studs)", title, d)
+                            end
+                        else
+                            G.status = string.format("At guide pin: %s — %s (%.0f studs). This step kind is navigation only; interact manually if needed.", title, tostring(entry.Sub or ""), d)
+                        end
                     else
+                        T.active = false
                         G.status = string.format("Walking to guide pin: %s (%s) — %.0f studs away", title, tostring(entry.PinKind or "?"), d)
-                        G.lastWalkAt = os.clock()
+                        G.lastWalkAt = now
                         local ok, reason = runTo(pin + Vector3.new(0, 2.5, 0), 6, 12, "guide")
                         if not ok and CONFIG.AutoGuide then
                             G.status = string.format("Guide walk stopped: %s — %s (%.0f studs)", title, tostring(reason), d)
@@ -6723,6 +8154,7 @@ function FN.abilityLoop()
                     local idx = ((A.index or 0) % #list) + 1
                     A.index = idx
                     local slot = list[idx]
+                    pcall(FN.ensureWeaponEquipped)
                     local ok = FN.tapRitualHotkey(slot)
                     if ok then
                         A.count = (A.count or 0) + 1
@@ -6854,13 +8286,21 @@ function FN.healLoop()
                     local inv = LocalPlayer:FindFirstChild("Inventory")
                     local best, bestScore = nil, math.huge
                     if inv and inv:IsA("Configuration") then
-                        local missing = 1 - math.clamp(hp / math.max(1, maxHP), 0, 1)
                         for id, count in inv:GetAttributes() do
                             if type(count) == "number" and count > 0 then
                                 local ok, def = pcall(API.Items.Get, id)
                                 if ok and type(def) == "table" and type(def.Use) == "table" and type(def.Use.Heal) == "number" and def.Use.Heal > 0 then
-                                    local waste = math.max(0, def.Use.Heal - missing)
-                                    local score = waste + (type(def.Use.Over) == "number" and def.Use.Over > 0 and 0.15 or 0)
+                                    -- Live 03:27: the old waste-only scoring always picked
+                                    -- Bandage roll (12%) over the First-Aid Kit (40%) at low
+                                    -- HP, and HP fell 38 -> 1 under ritual swarm damage.
+                                    -- Pick the largest effective heal, with a mild penalty
+                                    -- for overheal (so a small item is still used when the
+                                    -- missing HP is tiny).
+                                    local deficit = math.max(0, maxHP - hp)
+                                    local healAmt = def.Use.Heal * maxHP
+                                    local overHeal = math.max(0, healAmt - deficit)
+                                    local effective = healAmt - overHeal
+                                    local score = -effective + overHeal * 0.35
                                     if score < bestScore then
                                         best = { id = id, name = tostring(def.Name or id), heal = def.Use.Heal }
                                         bestScore = score
@@ -7195,9 +8635,9 @@ local function refreshStatus(force)
     if CONFIG.EspNPCs then layers[#layers + 1] = "NPCs" end
     if CONFIG.EspPickups then layers[#layers + 1] = "pickups" end
     if CONFIG.EspMission then layers[#layers + 1] = "mission pin" end
-    FN.setStatusDesc("esp", State.ui.espStatus, string.format("Active layers: %s\nDrawn targets: %d  •  range %d  •  cap %d\nboxes: players %d • curses %d • NPCs %d • pickups %d • mission %d",
+    FN.setStatusDesc("esp", State.ui.espStatus, string.format("Active layers: %s\nDrawn targets: %d  •  range %d  •  cap %d\nboxes: players %d • curses %d • NPCs %d • ritual %d • bosses %d • pickups %d • mission %d",
         #layers > 0 and table.concat(layers, ", ") or "none", State.esp.lastCount or 0, math.floor(CONFIG.EspRange), math.floor(CONFIG.EspMaxTargets),
-        counts.player or 0, counts.curse or 0, counts.npc or 0, counts.pickup or 0, counts.mission or 0))
+        counts.player or 0, counts.curse or 0, counts.npc or 0, counts.ritual or 0, counts.boss or 0, counts.pickup or 0, counts.mission or 0))
 
     if State.ui.webhookInfo then
         local w = State.webhook
@@ -7335,6 +8775,17 @@ local function refreshStatus(force)
             setDesc(State.ui.antiAfkStatus, aaText)
         end
     end
+    if State.ui.chargeStatus then
+        local q = State.charge
+        local ceNow = tonumber(LocalPlayer:GetAttribute("CursedEnergy")) or 0
+        local maxNow = tonumber(LocalPlayer:GetAttribute("MaxCursedEnergy")) or 0
+        local qText = string.format("Auto-charge: %s  •  holding Charge: %s  •  CE %.0f/%.0f  •  safe radius %d\n%s",
+            CONFIG.AutoChargeCE and "ON" or "OFF", q.holding and "YES" or "no", ceNow, maxNow, math.floor(CONFIG.AutoChargeSafeRadius), tostring(q.status or "Off"))
+        if State._lastChargeText ~= qText then
+            State._lastChargeText = qText
+            setDesc(State.ui.chargeStatus, qText)
+        end
+    end
     if State.ui.bountyStatus then
         local bText = tostring(State.bounty.status or "Not scanned yet.")
         if State._lastBountyText ~= bText then
@@ -7350,9 +8801,9 @@ local function refreshStatus(force)
         end
     end
     if State.ui.dodgeStatus then
-        local dText = string.format("Auto-dodge: %s  •  range %d  •  delay %dms  •  cooldown %.1fs\nDash dodges this session: %d  •  camera is never moved",
+        local dText = string.format("Auto-dodge: %s  •  range %d  •  delay %dms  •  cooldown %.1fs\nDash dodges this session: %d  •  camera is never moved\nRed zones seen: %d  •  escape steps: %d  •  %s",
             CONFIG.AutoDodge and "ON" or "OFF", math.floor(CONFIG.DodgeRange), math.floor(CONFIG.DodgeDelayMs), CONFIG.DodgeCooldown,
-            State.dodge.count or 0)
+            State.dodge.count or 0, State.danger.seen or 0, State.danger.escapes or 0, tostring(State.danger.status or "Off"))
         if State._lastDodgeText ~= dText then
             State._lastDodgeText = dText
             setDesc(State.ui.dodgeStatus, dText)
@@ -7632,6 +9083,7 @@ local function rebuildUI()
         State.esp.gui = nil
     end
     State.esp.entries = {}
+    State.esp.targets = {}
     local ok, err = pcall(buildUI)
     State.uiRebuilding = false
     State.uiSyncing = false
@@ -8082,6 +9534,13 @@ State.actions.gotoNearestSafe = function()
         State.lastStatusRefresh = 0
         return true
     end
+    if FN.isInCombat and FN.isInCombat() then
+        State.waypointNotice = "can't enter a safe zone while InCombat — the game's barrier blocks it"
+        if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
+        log("Nearest safe zone: blocked while InCombat")
+        State.lastStatusRefresh = 0
+        return false
+    end
     -- SafeZone.At centers can sit far above the walkable floor (The Black
     -- Market's is Y=24 while the plaza is ~13.6). Travel stops within 4 studs,
     -- so use a flat goal at the zone's XZ: arrival depends on horizontal reach
@@ -8324,6 +9783,8 @@ State.actions.panic = function(reason, forceRetreat)
         stopAllAutomation(reason, true)
         if res == "already_safe" then
             log("Panic: already inside a safe zone; all automation stopped")
+        elseif res == "in_combat" then
+            log("Panic: safe-zone retreat blocked while InCombat — the game's barrier prevents entering a safe zone in a fight; all automation stopped")
         elseif res == "busy" then
             log("Panic: a safe-zone retreat is already running")
         else
@@ -8471,6 +9932,8 @@ local okInit, initErr = pcall(function()
     launch("guide", FN.guideLoop)
     launch("invest", FN.investLoop)
     launch("afk", FN.afkLoop)
+    launch("charge", FN.chargeLoop)
+    launch("danger", FN.dangerLoop)
     launch("abilities", FN.abilityLoop)
     launch("chants", FN.chantLoop)
     launch("heal", FN.healLoop)
