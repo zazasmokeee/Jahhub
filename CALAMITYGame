@@ -257,6 +257,21 @@
 --     and fire a Talk/Challenge prompt near them. FEAST bosses (Choso, Sukuna,
 --     Jogo, Hanami) → go to the room anchor when the map exposes one, else
 --     fight them where they stand in the world.
+--
+-- v1.1.22 (2026-12-31 ~17:08 ET, user: "try different bosses if its taking too
+-- long that means that it alr spawned" + "track if the boss is ready to spawn
+-- or not or sumn to prevent doing this for a long time"):
+--   * Natural boss hunt now reads the game's SpecialEncounters.K.PlaceCooldown
+--     readiness map (live after the Reaper Mantis fight: The Cedar Deep = 1800
+--     → not ready) and SKIPS places on cooldown instead of circling them for
+--     a long time.
+--   * BossRotate (default ON) + BossTrySeconds (default 40): rotate through the
+--     READY natural spawn places (Reaper Mantis / Giant Centipede / Ice
+--     Serpent / Spider Mother), circle each for BossTrySeconds, then try the
+--     next one. Whichever natural boss is actually up (streamed entity) is
+--     engaged and fought; if every place is on cooldown the hub waits and
+--     re-checks readiness every loop instead of circling. The status line
+--     shows the current place, circle countdown and skipped (cooldown) bosses.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -269,7 +284,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.21"
+local APP_VERSION = "1.1.22"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -536,6 +551,8 @@ local DEFAULT_CONFIG = {
     FarmPick = "", -- v1.1.21: chosen auto-kill target ("" = Auto, nearest); see the Combat picker
     BossHuntRadius = 18, -- studs: circle radius around a natural boss spawn while waiting
     BossHuntWaitSec = 180, -- keep circling/waiting for the natural spawn (re-checks forever while picked)
+    BossRotate = true, -- v1.1.22: try other natural bosses when the picked one is on cooldown / not spawning
+    BossTrySeconds = 40, -- seconds to circle one natural spawn place before rotating on
 
     -- Automation
     AutoPickup = false,
@@ -777,6 +794,7 @@ CONFIG.FarmCritInterval = clampf(CONFIG.FarmCritInterval, 1.5, 15)
 CONFIG.FarmLowHP = clampf(CONFIG.FarmLowHP, 10, 90)
 CONFIG.BossHuntRadius = clampf(CONFIG.BossHuntRadius, 6, 40)
 CONFIG.BossHuntWaitSec = clampf(CONFIG.BossHuntWaitSec, 30, 900)
+CONFIG.BossTrySeconds = clampf(CONFIG.BossTrySeconds, 15, 120)
 if type(CONFIG.FarmPick) ~= "string" then CONFIG.FarmPick = "" end
 CONFIG.PickupRange = clampf(CONFIG.PickupRange, 6, 70)
 CONFIG.MissionPayReserve = clampf(CONFIG.MissionPayReserve, 0, 100000)
@@ -2975,6 +2993,19 @@ local function buildUI()
             end
         end,
     })
+    registerToggle("BossRotate", Combat, {
+        Title = "Try other natural bosses when the picked one isn't ready",
+        Desc = "ON by default for BOSS entries. Uses the game's SpecialEncounters.K.PlaceCooldown as a readiness check: a place that is on cooldown is skipped (no pointless circling), the hub travels to the other natural spawn places, circles each ready one for the 'circle time per place', and engages whichever natural boss is actually up. If every place is on cooldown it waits and re-checks instead of circling.",
+        Value = CONFIG.BossRotate ~= false,
+        Callback = function(v) if not State.uiSyncing then setOption("BossRotate", v == true) end end,
+    })
+    Combat:Slider({
+        Title = "Boss hunt: circle time per place (seconds)",
+        Desc = "How long to circle one READY natural spawn place before trying the next boss. Default 40s. Skipped (cooldown) places take 0s.",
+        Step = 5,
+        Value = { Min = 15, Max = 120, Default = math.floor(CONFIG.BossTrySeconds) },
+        Callback = function(v) setOption("BossTrySeconds", v) end,
+    })
     Combat:Slider({
         Title = "Farm search range (studs)",
         Desc = "Only curses/NPCs within this distance are considered.",
@@ -5008,6 +5039,34 @@ function FN.bossPickMap()
     return State.boss.map
 end
 
+-- v1.1.22: the game's SpecialEncounters.K.PlaceCooldown tracks which natural
+-- boss places are on cooldown (live: after the Reaper Mantis fight
+-- The Cedar Deep = 1800). A place with an entry is NOT ready to spawn; the
+-- hunter skips it and tries the other natural bosses instead of circling
+-- forever. Other natural places (no entry) are ready.
+function FN.bossPlaceReady(entry)
+    if type(entry) ~= "table" or entry.kind ~= "natural" then return true, "ready" end
+    local titan = ReplicatedStorage:FindFirstChild("Titan")
+    local ok, SE = pcall(function() return require(titan:FindFirstChild("SpecialEncounters")) end)
+    if not ok or type(SE) ~= "table" then return true, "ready?" end
+    local pcd = SE.K and SE.K.PlaceCooldown
+    local place = tostring(entry.place or "")
+    if type(pcd) == "table" and place ~= "" and pcd[place] ~= nil then
+        return false, string.format("on %ss cooldown", tostring(pcd[place]))
+    end
+    return true, "ready"
+end
+
+function FN.naturalBossNames()
+    local set = {}
+    local cat = (State.boss and State.boss.catalog) or {}
+    if #cat == 0 then pcall(function() cat = FN.bossCatalog() end) end
+    for _, e in ipairs(cat) do
+        if e.kind == "natural" then set[string.lower(tostring(e.name))] = e.name end
+    end
+    return set
+end
+
 -- Resolve CONFIG.FarmPick → entry {kind, name, ...}. Survives reloads: if the
 -- live map is missing the display string, parse the deterministic prefixes.
 function FN.activeFarmPick()
@@ -5120,7 +5179,14 @@ local function farmTargetAllowed(model, job)
     local pick = FN.activeFarmPick()
     if pick then
         if not isBossCandidate(model) then return false, curse end
-        if string.lower(bossDisplayOf(model)) ~= string.lower(tostring(pick.name or "")) then return false, curse end
+        local nm = string.lower(bossDisplayOf(model))
+        if pick.kind == "natural" then
+            -- Natural-boss hunt mode: whichever natural world boss is actually
+            -- up is fair game (the hunter rotates through the spawn places).
+            if FN.naturalBossNames()[nm] then return true, curse end
+            return false, curse
+        end
+        if nm ~= string.lower(tostring(pick.name or "")) then return false, curse end
         return true, curse
     end
     -- Jujutsu Tech mission enemies (live 06:10 "The Takeover") are Faction=
@@ -11060,6 +11126,10 @@ local function bossHuntLoop()
             B.lastLogAt = 0
             B.lastTravelAt = 0
             B.talkAt = 0
+            B.rotateName = nil
+            B.arrivedAt = nil
+            B.rotateIdx = 0
+            B.lastSeenName = nil
             log("Boss hunt: target %s [%s]", pick.name, pick.kind)
         end
         local ch, root, hum = getChar()
@@ -11091,38 +11161,153 @@ local function bossHuntLoop()
                 pcall(function() FN.travelToWaypointPos("boss " .. pick.name, epos, { stopDist = 16, timeout = 40 }) end)
             end
         else
-            local anchor = FN.bossAnchorPos(pick)
-            if not anchor then
-                B.hunting = false
-                B.status = string.format("%s not spawned and no map anchor known — waiting where you are", pick.name)
-                if now - (B.lastLogAt or 0) > 20 then
-                    B.lastLogAt = now
-                    log("Boss hunt: %s not in the world and no place anchor — waiting", pick.name)
+            if pick.kind == "natural" and CONFIG.BossRotate ~= false then
+                -- v1.1.22: natural boss hunt. First engage any natural boss that
+                -- is actually up in the streamed world; otherwise rotate through
+                -- the READY spawn places (PlaceCooldown check) and give each one
+                -- BossTrySeconds of circling before trying the next boss.
+                local natSet = FN.naturalBossNames()
+                local lname, lpos, lhum = nil, nil, nil
+                local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+                if ents then
+                    for _, m in ipairs(ents:GetChildren()) do
+                        if m:IsA("Model") and isBossCandidate(m) then
+                            local nm = bossDisplayOf(m)
+                            if natSet[string.lower(nm)] then
+                                local hh = m:FindFirstChildOfClass("Humanoid")
+                                local p = entityPos(m)
+                                if hh and p and hh.Health > 0 then lname, lpos, lhum = nm, p, hh break end
+                            end
+                        end
+                    end
                 end
-            else
-                local d = (anchor - root.Position).Magnitude
-                if d > 42 then
+                if lname then
                     B.hunting = false
                     B.circlePhase = 0
-                    B.status = string.format("travelling to %s's place (%.0f, %.0f, %.0f) — %.0f studs", pick.name, anchor.X, anchor.Y, anchor.Z, d)
-                    if now - (B.lastTravelAt or 0) > 6 then
+                    B.rotateName = nil
+                    B.arrivedAt = nil
+                    local ld = (lpos - root.Position).Magnitude
+                    B.status = string.format("%s is up — %d HP, %.0f studs (Auto-Farm engaging)", lname, math.floor(lhum.Health), ld)
+                    if B.lastSeenName ~= lname then
+                        B.lastSeenName = lname
+                        log("Boss hunt: %s is up at (%.0f, %.0f, %.0f) — Auto-Farm engaging", lname, lpos.X, lpos.Y, lpos.Z)
+                    end
+                    if ld > math.max(140, (tonumber(CONFIG.FarmRange) or 130) + 10) and now - (B.lastTravelAt or 0) > 6 then
                         B.lastTravelAt = now
-                        log("Boss hunt: travelling to %s's place (%.0f studs)", pick.name, d)
-                        pcall(function() FN.travelToWaypointPos("boss place " .. pick.name, anchor, { stopDist = 18, timeout = 40 }) end)
+                        log("Boss hunt: %s is %.0f studs away — travelling", lname, ld)
+                        pcall(function() FN.travelToWaypointPos("boss " .. lname, lpos, { stopDist = 16, timeout = 40 }) end)
                     end
                 else
-                    B.hunting = true
-                    local radius = clampf(CONFIG.BossHuntRadius, 6, 40)
-                    B.circlePhase = (B.circlePhase or 0) + 0.55
-                    local ang = B.circlePhase * 0.55
-                    root.Anchored = false
-                    root.AssemblyLinearVelocity = Vector3.zero
-                    root.CFrame = CFrame.new(anchor.X + math.cos(ang) * radius, root.Position.Y, anchor.Z + math.sin(ang) * radius)
-                    local waited = now - (B.startedAt or now)
-                    B.status = string.format("circling %s's spawn (%s) — waiting (%ds)", pick.name, pick.kind, math.floor(waited))
-                    if now - (B.lastLogAt or 0) > 30 then
+                    B.lastSeenName = nil
+                    local natList = {}
+                    for _, e in ipairs((State.boss and State.boss.catalog) or FN.bossCatalog()) do
+                        if e.kind == "natural" then natList[#natList + 1] = e end
+                    end
+                    table.sort(natList, function(a, b) return tostring(a.name) < tostring(b.name) end)
+                    local order = {}
+                    for _, e in ipairs(natList) do if e.name == pick.name then order[#order + 1] = e end end
+                    for _, e in ipairs(natList) do if e.name ~= pick.name then order[#order + 1] = e end end
+                    local readyList, coolText = {}, {}
+                    for _, e in ipairs(order) do
+                        local ready, note = FN.bossPlaceReady(e)
+                        if ready then readyList[#readyList + 1] = e
+                        else coolText[#coolText + 1] = string.format("%s %s", e.name, note) end
+                    end
+                    local cur = nil
+                    for _, e in ipairs(readyList) do if e.name == B.rotateName then cur = e break end end
+                    if not cur and #readyList > 0 then
+                        B.rotateIdx = ((B.rotateIdx or 0) % #readyList) + 1
+                        cur = readyList[B.rotateIdx]
+                        B.rotateName = cur.name
+                        B.arrivedAt = nil
+                        log("Boss hunt: trying %s's spawn in %s%s", cur.name, tostring(cur.place or "?"),
+                            (#coolText > 0 and (" (skipping " .. table.concat(coolText, "; "):sub(1, 120) .. ")") or ""))
+                    end
+                    if not cur then
+                        B.hunting = false
+                        B.status = "all natural boss places are on cooldown — waiting for one to be ready"
+                        if now - (B.lastLogAt or 0) > 20 then
+                            B.lastLogAt = now
+                            log("Boss hunt: no natural boss place ready (%s) — waiting", table.concat(coolText, "; "):sub(1, 200))
+                        end
+                    else
+                        local anchor = FN.bossAnchorPos(cur)
+                        if not anchor then
+                            B.hunting = false
+                            B.status = string.format("%s has no spawn anchor — pick another boss", cur.name)
+                        else
+                            local d = (anchor - root.Position).Magnitude
+                            if d > 42 then
+                                B.hunting = false
+                                B.circlePhase = 0
+                                B.arrivedAt = nil
+                                B.status = string.format("travelling to %s's place (%s) — %.0f studs%s", cur.name, tostring(cur.place or "?"), d,
+                                    (#coolText > 0 and (" · skipped " .. table.concat(coolText, "; "):sub(1, 100)) or ""))
+                                if now - (B.lastTravelAt or 0) > 6 then
+                                    B.lastTravelAt = now
+                                    pcall(function() FN.travelToWaypointPos("boss place " .. cur.name, anchor, { stopDist = 18, timeout = 40 }) end)
+                                end
+                            else
+                                if not B.arrivedAt then
+                                    B.arrivedAt = now
+                                    log("Boss hunt: arrived at %s's spawn (%s) — circling up to %ds", cur.name, tostring(cur.place or "?"), math.floor(clampf(CONFIG.BossTrySeconds, 15, 120)))
+                                end
+                                local trySecs = clampf(CONFIG.BossTrySeconds, 15, 120)
+                                if now - B.arrivedAt >= trySecs then
+                                    log("Boss hunt: no %s spawn at %s after %ds — trying the next boss", cur.name, tostring(cur.place or "?"), math.floor(trySecs))
+                                    B.rotateName = nil
+                                    B.arrivedAt = nil
+                                else
+                                    B.hunting = true
+                                    local radius = clampf(CONFIG.BossHuntRadius, 6, 40)
+                                    B.circlePhase = (B.circlePhase or 0) + 0.55
+                                    local ang = B.circlePhase * 0.55
+                                    root.Anchored = false
+                                    root.AssemblyLinearVelocity = Vector3.zero
+                                    root.CFrame = CFrame.new(anchor.X + math.cos(ang) * radius, root.Position.Y, anchor.Z + math.sin(ang) * radius)
+                                    B.status = string.format("circling %s's spawn (%s) — %ds/%ds%s", cur.name, tostring(cur.place or "?"), math.floor(now - B.arrivedAt), math.floor(trySecs),
+                                        (#coolText > 0 and (" · skipped: " .. table.concat(coolText, "; "):sub(1, 90)) or ""))
+                                end
+                            end
+                        end
+                    end
+                end
+            else
+                local anchor = FN.bossAnchorPos(pick)
+                if not anchor then
+                    B.hunting = false
+                    B.status = string.format("%s not spawned and no map anchor known — waiting where you are", pick.name)
+                    if now - (B.lastLogAt or 0) > 20 then
                         B.lastLogAt = now
-                        log("Boss hunt: circling %s's spawn for %ds — not spawned yet (HP %d)", pick.name, math.floor(waited), math.floor(hum.Health))
+                        log("Boss hunt: %s not in the world and no place anchor — waiting", pick.name)
+                    end
+                else
+                    local ready, note = true, "ready"
+                    if pick.kind == "natural" then ready, note = FN.bossPlaceReady(pick) end
+                    local d = (anchor - root.Position).Magnitude
+                    if d > 42 then
+                        B.hunting = false
+                        B.circlePhase = 0
+                        B.status = string.format("travelling to %s's place (%.0f, %.0f, %.0f) — %.0f studs (%s)", pick.name, anchor.X, anchor.Y, anchor.Z, d, note)
+                        if now - (B.lastTravelAt or 0) > 6 then
+                            B.lastTravelAt = now
+                            log("Boss hunt: travelling to %s's place (%.0f studs)", pick.name, d)
+                            pcall(function() FN.travelToWaypointPos("boss place " .. pick.name, anchor, { stopDist = 18, timeout = 40 }) end)
+                        end
+                    else
+                        B.hunting = true
+                        local radius = clampf(CONFIG.BossHuntRadius, 6, 40)
+                        B.circlePhase = (B.circlePhase or 0) + 0.55
+                        local ang = B.circlePhase * 0.55
+                        root.Anchored = false
+                        root.AssemblyLinearVelocity = Vector3.zero
+                        root.CFrame = CFrame.new(anchor.X + math.cos(ang) * radius, root.Position.Y, anchor.Z + math.sin(ang) * radius)
+                        local waited = now - (B.startedAt or now)
+                        B.status = string.format("circling %s's spawn (%s, %s) — waiting (%ds)", pick.name, pick.kind, note, math.floor(waited))
+                        if now - (B.lastLogAt or 0) > 30 then
+                            B.lastLogAt = now
+                            log("Boss hunt: circling %s's spawn for %ds — not spawned yet (HP %d)", pick.name, math.floor(waited), math.floor(hum.Health))
+                        end
                     end
                 end
             end
