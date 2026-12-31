@@ -60,6 +60,25 @@
 --    the stale autoexec routed the main-menu place to the old planner and left
 --    that window on screen; the launcher now routes the menu place to this
 --    Field Kit (v2.6.9-remote) and this cleanup removes an already-loaded one.
+--
+-- v1.1.11 (2026-12-31 ~12:58 ET) — live fixes from the two Black Market jobs
+-- and the attack-position request:
+--  * Sticky attack position ("Above the target (overhead attack)" and "Behind
+--    the target (back attack)"): once the character reaches the offset, a
+--    dedicated attach worker re-applies the exact offset (target + 8 studs for
+--    above; 3.2 studs behind the target's facing for behind) every 30 ms with
+--    the same unanchored CFrame + zero-velocity hold as the under-map hover,
+--    so the character stays glued overhead / behind instead of falling under
+--    gravity. Orientation is preserved; the hold pauses while Auto-Dodge is
+--    escaping a red zone or a dodge is pending, then re-attaches.
+--  * Auto-Mission get-work now walks to Kagemura's stand point before firing
+--    the Talk prompt when the prompt is more than 7 studs away. Live 12:54-12:56
+--    after a job turn-in the character stood ~17 studs off and fired the prompt
+--    every few seconds (beyond its activation distance — it never opened).
+--  * v1.1.10's InCombat panic branch is live-verified: 12:50:36 at The Zen'in
+--    Estate the retreat was skipped InCombat, AutoDodge/AutoParry/AutoHeal
+--    stayed ON, AutoFarm/AutoMission/AutoAbilities/AutoPickup turned OFF; after
+--    re-arming offence the fight resumed and the job turned in at 12:51:42.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -72,7 +91,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.10"
+local APP_VERSION = "1.1.11"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -81,6 +100,8 @@ local IS_GAMEPLAY = GAMEPLAY_PLACE_IDS[game.PlaceId] == true
 local PANIC_KEY = Enum.KeyCode.F9
 local UNDERMAP_RETURN_STEP = 22
 local UNDERMAP_TICK = 0.055
+-- v1.1.11: sticky attack-position hold tick (Above/Behind attach).
+local ATTACH_TICK = 0.03
 -- Kagemura's job pin. Declared early because QoL helpers (safe-zone fallback)
 -- and the mission worker both use it.
 local KAGEMURA_PIN = Vector3.new(415, 16.3, -2490.3)
@@ -859,6 +880,8 @@ local State = {
         missionFighting = false,
         assassinBusy = false,
     },
+    -- v1.1.11: sticky "Above"/"Behind" attack-position hold state.
+    attach = { active = false, mode = "", target = nil, targetName = "", count = 0, paused = "" },
     heal = { status = "Off", uses = 0, lastItem = "", lastAt = 0, lastResult = "" },
     pickup = {
         count = 0,
@@ -2822,7 +2845,7 @@ local function buildUI()
     })
     State.ui.attackPosDropdown = Combat:Dropdown({
         Title = "Attack positioning",
-        Desc = "Default: walk to the target and swing. Behind: walk behind the target (target's back) so its front hitbox does not reach you. Above: hover overhead and attack from above so only your hitbox connects. Applies to Auto-Farm, Auto-Mission combat and the Zen'in ritual fight.",
+        Desc = "Default: walk to the target and swing. Behind: walk behind the target (target's back) so its front hitbox does not reach you, then stay glued there (sticky hold, unanchored). Above: hover overhead and attack from above so only your hitbox connects, held in place so you do not fall. Applies to Auto-Farm, Auto-Mission combat and the Zen'in ritual fight.",
         Values = { "Default (closest)", "Behind the target (back attack)", "Above the target (overhead attack)" },
         Value = CONFIG.AttackPosition == "behind" and "Behind the target (back attack)" or (CONFIG.AttackPosition == "above" and "Above the target (overhead attack)" or "Default (closest)"),
         AllowNone = false,
@@ -4751,6 +4774,112 @@ end
 
 local selectMissionAutoTarget = nil
 
+-- ────────────────────────────────────────────────────────────────────────────
+-- Sticky attack position hold ("Above" / "Behind") — v1.1.11
+-- Live feedback: overhead/back attach let the character fall. The farm/ritual
+-- loops only stepped until they were within goalStop and then stopped writing
+-- the CFrame, so gravity pulled the character down (above) and it slid off the
+-- target's back (behind). This worker re-applies the exact offset every
+-- ATTACH_TICK while a target is engaged in one of those modes — the same
+-- unanchored CFrame + zero-velocity hold as the under-map hover. It pauses
+-- while Auto-Dodge is escaping a red zone or a dodge is pending.
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function attachGoal(mode, target, tpos)
+    if mode == "above" then
+        return Vector3.new(tpos.X, tpos.Y + 8.0, tpos.Z)
+    elseif mode == "behind" then
+        local hrp = target:FindFirstChild("HumanoidRootPart")
+        local lv = hrp and hrp.CFrame.LookVector or nil
+        if not lv then
+            local okp, pivot = pcall(function() return target:GetPivot().LookVector end)
+            lv = okp and pivot or Vector3.new(1, 0, 0)
+        end
+        local fx, fz = lv.X, lv.Z
+        local fm = math.sqrt(fx * fx + fz * fz)
+        if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
+        return Vector3.new(tpos.X - fx * 3.2, tpos.Y, tpos.Z - fz * 3.2)
+    end
+    return nil
+end
+
+local function attachLoop()
+    while State.running do
+        task.wait(ATTACH_TICK)
+        local A = State.attach
+        local mode = tostring(CONFIG.AttackPosition or "default")
+        if (mode ~= "above" and mode ~= "behind") or CONFIG.UnderMapHover or State.hover.active or State.hover.returning then
+            A.active = false
+            A.paused = ""
+            A.target = nil
+            task.wait(0.12)
+            continue
+        end
+        if State.retreat and State.retreat.active then A.active = false; continue end
+        local ch, root, hum = getChar()
+        if not (root and hum) or hum.Health <= 0 then A.active = false; continue end
+        local now = os.clock()
+        local D, R = State.dodge, State.ritual
+        local dodgeBusy = (State.danger and State.danger.activeNow == true)
+            or (D and D.at ~= nil)
+            or (D and D.lastEscapeAt and (now - D.lastEscapeAt) < 0.3)
+            or (R and R.active and R.dodgeAt ~= nil)
+        if dodgeBusy then
+            A.active = false
+            A.paused = "dodge"
+            A.target = nil
+            continue
+        end
+        A.paused = ""
+        local target, tpos = nil, nil
+        local farmOn = CONFIG.AutoFarm == true or (CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true)
+        if farmOn and not (R and R.active and CONFIG.AutoZeninRitual == true) then
+            local t = State.farm.target
+            if t and t.Parent then
+                local th = t:FindFirstChildOfClass("Humanoid")
+                local p = entityPos(t)
+                if th and th.Health > 0 and p then target, tpos = t, p end
+            end
+        end
+        if not target and CONFIG.AutoZeninRitual == true and R and R.active and CONFIG.RitualAutoFight == true then
+            local t = R.enemy
+            if t and t.Parent then
+                local th = t:FindFirstChildOfClass("Humanoid")
+                local p = entityPos(t)
+                if th and th.Health > 0 and p then target, tpos = t, p end
+            end
+        end
+        if not target or not tpos then
+            A.active = false
+            A.target = nil
+            continue
+        end
+        local goal = attachGoal(mode, target, tpos)
+        if not goal then A.active = false; continue end
+        local delta = goal - root.Position
+        local d = delta.Magnitude
+        local engaged = (A.target == target)
+        local limit = engaged and 26.0 or (mode == "above" and 8.5 or 8.0)
+        if d <= limit then
+            root.Anchored = false
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = root.CFrame + delta
+            if not A.active or A.target ~= target or A.mode ~= mode then
+                A.count = (A.count or 0) + 1
+                local nm = tostring(target:GetAttribute("CurseName") or target:GetAttribute("KaisenName") or target.Name)
+                A.targetName = nm
+                log("Attack position: glued %s %s (held in place, unanchored)", mode, nm)
+            end
+            A.active = true
+            A.target = target
+            A.mode = mode
+        else
+            A.active = false
+            A.target = nil
+        end
+    end
+end
+
 local function farmLoop()
     while State.running do
         task.wait((CONFIG.AutoFarm or CONFIG.AutoMission) and 0.08 or 0.25)
@@ -5716,6 +5845,19 @@ function FN.kagemuraAskWork()
     end
     local prompt, pd = findKagemuraPrompt(root.Position)
     if not prompt then return false end
+    -- v1.1.11: firing the Talk prompt from beyond its activation distance does
+    -- nothing (live 12:54-12:56: it fired at d=17.1 every ~3s after a job
+    -- turn-in and never opened the dialogue). Walk to the stand point first and
+    -- fire only once the prompt is actually in reach.
+    if (tonumber(pd) or 0) > 7 then
+        local stand = kagemuraStandPoint()
+        if (stand - root.Position).Magnitude > 2.5 and not moveBlocked("mission") then
+            runTo(stand, 2.2, 4, "mission")
+        end
+        local _, root2 = getChar()
+        prompt, pd = findKagemuraPrompt(root2 and root2.Position or root.Position)
+        if not prompt or (tonumber(pd) or 99) > 7 then return false end
+    end
     firePromptHelper(prompt)
     State.mission.workAskStage = "talk"
     State.mission.workAskAt = now
@@ -10522,6 +10664,7 @@ local okInit, initErr = pcall(function()
     end
     launch("parry", parryLoop)
     launch("farm", farmLoop)
+    launch("attach", attachLoop)
     launch("pickup", pickupLoop)
     launch("mission", missionLoop)
     launch("hover", hoverLoop)
