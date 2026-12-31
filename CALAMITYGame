@@ -30,6 +30,36 @@
 --    StandingTalk dialogue ("GOT ANY WORK?"). Live: Standing:FireServer
 --    ("Work") alone produced no UnderworldJob in three tries, while the
 --    dialogue reply created job w133 "The cleanup" immediately.
+--
+-- v1.1.10 (2026-12-31 ~10:20 ET) — live panic-retreat fix (Round 17):
+--  * `nearestSafePoint` now prefers safe-zone entries on the character's own
+--    level (|dY| <= 26, falling back to all if none). Live: from The Gorge
+--    the nearest entry was The House of the Star's underground StarCenter
+--    (280,-33,-525) while the player was at Y~27; the retreat's flat arrival
+--    check stopped directly above it at (276,27,-523) where safeZoneAt=false.
+--    The same area has a second StarCenter (280,20,-675) that does work.
+--  * The retreat's flat-arrival check now also requires the character to be
+--    within 14 studs vertically of the target, so it cannot "arrive" on a
+--    different floor above/below the marker.
+--  * Panic while InCombat now keeps AutoDodge/AutoParry/AutoHeal ON instead
+--    of stopping all automation: the game's SafeZoneBarrier blocks retreat in
+--    a fight, and the previous stop-all left the character defenceless (live
+--    10:19:27, Lives 3 -> 2 at The Gorge). Offensive automation still stops;
+--    the log says "defence kept ON".
+--  * Panic now cancels an in-flight manual/waypoint travel before starting
+--    the retreat: live 10:28:31 the retreat logged "started: The teahouse
+--    (15 studs)" and "incomplete" in the same second because the manual
+--    travel still held the move lock (stepToward returned "blocked"). Panic
+--    releases that lock AND bumps manualTravelSeq, so the manual runTo exits
+--    through its own "superseded by newer travel" path instead of re-claiming
+--    the lock and tugging the character away from the safe zone.
+--  * Self-replace now also retires the legacy menu-place CALAMITY planner
+--    ("Sorcerer's Ledger", getgenv().CalamityHub / gethui().CalamityHub_UI):
+--    the old planner has no actions.unload(), so its top-level destroy()/stop()
+--    is called and any orphaned CalamityHub_UI screen is swept. Live 12:30:
+--    the stale autoexec routed the main-menu place to the old planner and left
+--    that window on screen; the launcher now routes the menu place to this
+--    Field Kit (v2.6.9-remote) and this cleanup removes an already-loaded one.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -42,7 +72,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.9"
+local APP_VERSION = "1.1.10"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -125,6 +155,29 @@ local function cleanupFieldKitResidualGUIs()
             end
         end
     end)
+    -- Legacy CALAMITY "Sorcerer's Ledger" planner (old menu-place build):
+    -- its CalamityHub_UI ScreenGui lives in gethui() and is not a WindUI
+    -- screen, so the sweep above leaves it visible. Live 12:30 the stale
+    -- autoexec routed the main-menu place to that old planner; a previous
+    -- planner that errored mid-build can also leave an orphan behind.
+    pcall(function()
+        local roots = {}
+        local okH, gh = pcall(function() return gethui() end)
+        if okH and gh then roots[#roots + 1] = gh end
+        local okC, cg = pcall(function() return game:GetService("CoreGui") end)
+        if okC and cg then roots[#roots + 1] = cg end
+        if LocalPlayer then
+            local pg = LocalPlayer:FindFirstChild("PlayerGui")
+            if pg then roots[#roots + 1] = pg end
+        end
+        for _, root in ipairs(roots) do
+            for _, child in ipairs(root:GetChildren()) do
+                if child.Name == "CalamityHub_UI" and child:IsA("ScreenGui") then
+                    pcall(function() child:Destroy() end)
+                end
+            end
+        end
+    end)
 end
 
 local function replacePreviousHubs()
@@ -198,6 +251,17 @@ local function replacePreviousHubs()
         REPLACED_PREVIOUS = REPLACED_PREVIOUS + 1
         pcall(function()
             if type(o.actions.unload) == "function" then o.actions.unload() end
+        end)
+        -- Legacy CALAMITY planner (CalamityHub): it has no actions.unload();
+        -- it exposes top-level destroy()/stop() which removes its own
+        -- CalamityHub_UI screen and unregisters the global. Force-cleaning its
+        -- state alone left the old ledger window on screen (live 12:30 menu
+        -- place), so call its own teardown first.
+        pcall(function()
+            if type(o.actions.unload) ~= "function" then
+                if type(o.destroy) == "function" then o.destroy()
+                elseif type(o.stop) == "function" then o.stop() end
+            end
         end)
     end
     -- Let workers that were mid-iteration notice running=false, then force
@@ -1846,16 +1910,25 @@ local function nearestSafePoint(pos)
     local bestPos, bestName, bestD = nil, nil, math.huge
     local sz = API.SafeZone
     if sz and type(sz.Shops) == "table" then
-        for _, shop in ipairs(sz.Shops) do
-            if typeof(shop) == "table" and typeof(shop.At) == "Vector3" then
-                local d = (shop.At - pos).Magnitude
-                if d < bestD then
-                    bestD = d
-                    bestPos = shop.At
-                    bestName = tostring(shop.Name or shop.Key or "Safe zone")
+        -- v1.1.10: prefer same-level safe points; the marker can be
+        -- underground/above while the character is on another floor.
+        local function consider(sameLevelOnly, maxDy)
+            for _, shop in ipairs(sz.Shops) do
+                if typeof(shop) == "table" and typeof(shop.At) == "Vector3" then
+                    local dy = math.abs(shop.At.Y - pos.Y)
+                    if not sameLevelOnly or dy <= maxDy then
+                        local d = (shop.At - pos).Magnitude
+                        if d < bestD then
+                            bestD = d
+                            bestPos = shop.At
+                            bestName = tostring(shop.Name or shop.Key or "Safe zone")
+                        end
+                    end
                 end
             end
         end
+        consider(true, 26)
+        if not bestPos then consider(false) end
     end
     if not bestPos then
         return KAGEMURA_PIN, "Kagemura's table (fallback)"
@@ -1908,7 +1981,9 @@ local function startSafeRetreat(reason)
             -- Same flat-goal idea as gotoNearestSafe: the safe-zone marker can
             -- be far above the floor, so measure horizontal distance instead.
             local flatTarget = Vector3.new(targetPos.X, root2.Position.Y, targetPos.Z)
-            if (flatTarget - root2.Position).Magnitude <= 7 then arrived = true break end
+            -- v1.1.10: flat arrival only counts on the same level (the marker
+            -- can be underground while the player is directly above it).
+            if (flatTarget - root2.Position).Magnitude <= 7 and math.abs(targetPos.Y - root2.Position.Y) <= 14 then arrived = true break end
             if CONFIG.UnderMapHover then break end
             local _, why = stepToward(flatTarget, 4, "retreat", { face = false, step = 22, delay = 0.14 })
             if not why or why == "blocked" or why == "no character" then break end
@@ -10239,17 +10314,45 @@ State.actions.panic = function(reason, forceRetreat)
     if wantRetreat then
         stopAllAutomation(reason, false, true)
         State.retreat.disableParryOnEnd = true
+        -- v1.1.10: an in-flight manual/waypoint travel still holds the move
+        -- lock; the retreat's stepToward would return "blocked" and abort at
+        -- once (live 10:28:31: started → incomplete in the same second). Cancel it.
+        if State.moveLock then
+            local lockOwner = tostring(State.moveLock.owner or "")
+            if lockOwner:sub(1, 6) == "manual" then
+                State.moveLock = nil
+                State.manualTravelSeq = (State.manualTravelSeq or 0) + 1
+            end
+        end
         local res = startSafeRetreat(reason)
         if res == "started" then
             State.lastPanic = "retreating to " .. tostring(State.retreat.targetName)
             return
         end
         State.retreat.disableParryOnEnd = false
+        if res == "in_combat" then
+            -- v1.1.10: the game's SafeZoneBarrier blocks safe-zone entry while
+            -- InCombat. Stopping AutoDodge/AutoParry here left the character
+            -- defenceless (live 10:19:27, Lives 3 -> 2 at The Gorge). Keep the
+            -- defensive automation ON so the fight is survivable; offensive
+            -- automation stays stopped.
+            applyToggle("AutoDodge", true)
+            applyToggle("AutoParry", true)
+            applyToggle("AutoHeal", true)
+            local _, _, humNow = getChar()
+            State.lastPanic = "retreat blocked InCombat — defence kept ON (AutoDodge/AutoParry/AutoHeal; farm/mission/abilities/guide/pickup stopped)"
+            log("Panic: safe-zone retreat blocked while InCombat — defence kept ON (AutoDodge/AutoParry/AutoHeal); offensive automation stopped")
+            queueWebhook(
+                "Panic retreat blocked — defence kept ON",
+                string.format("The game's safe-zone barrier blocks retreat while InCombat. Offensive automation is stopped; AutoDodge, AutoParry and AutoHeal stay ON so the fight is survivable. HP %s. Step out of combat or re-enable Auto-Farm to finish the fight.", tostring(humNow and math.floor(humNow.Health) or "?")),
+                0xEF6C68,
+                "safety"
+            )
+            return
+        end
         stopAllAutomation(reason, true)
         if res == "already_safe" then
             log("Panic: already inside a safe zone; all automation stopped")
-        elseif res == "in_combat" then
-            log("Panic: safe-zone retreat blocked while InCombat — the game's barrier prevents entering a safe zone in a fight; all automation stopped")
         elseif res == "busy" then
             log("Panic: a safe-zone retreat is already running")
         else
