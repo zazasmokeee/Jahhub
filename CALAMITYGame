@@ -28,7 +28,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.4"
+local APP_VERSION = "1.1.5"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -399,7 +399,7 @@ local HOTKEY_FIELDS = {
     { id = "parry", config = "HotkeyParry", default = "F10", title = "Auto-Parry" },
     { id = "farm", config = "HotkeyFarm", default = "F11", title = "Auto-Farm" },
     { id = "mission", config = "HotkeyMission", default = "F12", title = "Auto-Mission" },
-    { id = "pickup", config = "HotkeyPickup", default = "F8", title = "Auto-Pickup" },
+    { id = "pickup", config = "HotkeyPickup", default = "F5", title = "Auto-Pickup" },
     { id = "esp", config = "HotkeyESP", default = "F7", title = "ESP all layers" },
     { id = "hover", config = "HotkeyHover", default = "F6", title = "Under-map hover" },
 }
@@ -8004,7 +8004,10 @@ function FN.guideLoop()
                                 if prompt then
                                     local pp = promptPos(prompt)
                                     if pp then pd = (pp - root.Position).Magnitude end
-                                    if (pd or 0) > 3.4 and pp then
+                                    -- v1.1.5: live 05:35 (v1.1.2) an NPC-root pin put the character on
+                                    -- Gojo's head at pd≈5 and the 3.4 gate looped forever; firePrompt
+                                    -- works at ~6.5 studs, so only try to close a bigger gap.
+                                    if (pd or 0) > 6.5 and pp then
                                         releaseMove("guide")
                                         stepToward(pp, 2.2, "guide", { face = true, step = math.min(CONFIG.TravelStep, 10), delay = CONFIG.TravelDelay })
                                         G.status = string.format("At guide pin: %s — approaching talk prompt (%.0f studs)", title, pd or 0)
@@ -8495,6 +8498,9 @@ function FN.healLoop()
                 H.status = "Waiting for character"
             elseif hp > CONFIG.AutoHealHP then
                 H.status = string.format("Watching HP (%d/%d, heals at %d)", math.floor(hp), math.floor(maxHP), math.floor(CONFIG.AutoHealHP))
+            elseif hum:GetState() == Enum.HumanoidStateType.PlatformStanding then
+                -- v1.1.5: while downed UseItem answers truthy without consuming anything.
+                H.status = string.format("HP %d/%d — downed; cannot use items until up", math.floor(hp), math.floor(maxHP))
             elseif LocalPlayer:GetAttribute("InMenu") == true or LocalPlayer:GetAttribute("InDialogue") == true then
                 H.status = "Paused: menu/dialogue open"
             elseif CONFIG.UnderMapHover or State.hover.active or State.hover.returning then
@@ -8512,7 +8518,8 @@ function FN.healLoop()
                     local best, bestScore = nil, math.huge
                     if inv and inv:IsA("Configuration") then
                         for id, count in inv:GetAttributes() do
-                            if type(count) == "number" and count > 0 then
+                            if type(count) == "number" and count > 0
+                                and os.clock() >= ((H.itemReadyAt and H.itemReadyAt[id]) or 0) then
                                 local ok, def = pcall(API.Items.Get, id)
                                 if ok and type(def) == "table" and type(def.Use) == "table" and type(def.Use.Heal) == "number" and def.Use.Heal > 0 then
                                     -- Live 03:27: the old waste-only scoring always picked
@@ -8527,7 +8534,8 @@ function FN.healLoop()
                                     local effective = healAmt - overHeal
                                     local score = -effective + overHeal * 0.35
                                     if score < bestScore then
-                                        best = { id = id, name = tostring(def.Name or id), heal = def.Use.Heal }
+                                        best = { id = id, name = tostring(def.Name or id), heal = def.Use.Heal,
+                                            cooldown = tonumber(def.Use.Cooldown) or 2, count = count }
                                         bestScore = score
                                     end
                                 end
@@ -8535,16 +8543,51 @@ function FN.healLoop()
                         end
                     end
                     if not best then
-                        H.status = string.format("HP %d/%d — no healing consumable (Use.Heal) in the bag", math.floor(hp), math.floor(maxHP))
+                        local hasHeal = false
+                        if inv and inv:IsA("Configuration") and API.Items and type(API.Items.Get) == "function" then
+                            for id, count in inv:GetAttributes() do
+                                if type(count) == "number" and count > 0 then
+                                    local okH, defH = pcall(API.Items.Get, id)
+                                    if okH and type(defH) == "table" and type(defH.Use) == "table"
+                                        and type(defH.Use.Heal) == "number" and defH.Use.Heal > 0 then
+                                        hasHeal = true
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if hasHeal then
+                            H.status = string.format("HP %d/%d — healing items cooling down, waiting", math.floor(hp), math.floor(maxHP))
+                        else
+                            H.status = string.format("HP %d/%d — no healing consumable (Use.Heal) in the bag", math.floor(hp), math.floor(maxHP))
+                        end
                     else
                         H.lastAt = os.clock()
                         H.lastItem = best.name
                         local okI, used, why = pcall(function() return rem:InvokeServer(best.id, nil) end)
                         if okI and used == true then
-                            H.uses = (H.uses or 0) + 1
-                            H.lastResult = "used"
-                            H.status = string.format("Used %s at %d/%d HP (heals %d%%)", best.name, math.floor(hp), math.floor(maxHP), math.floor(best.heal * 100 + 0.5))
-                            log("Auto-heal: used %s at %d/%d HP", best.name, math.floor(hp), math.floor(maxHP))
+                            -- v1.1.5: live 05:58 the old loop trusted InvokeServer's truthy return while
+                            -- the character was downed: the First aid kit stayed in the bag and HP never
+                            -- rose, yet every retry logged "used" (uses reached 10 with 4 real items).
+                            -- Verify the item actually left the bag (or HP rose) before counting it.
+                            task.wait(0.5)
+                            local inv2 = LocalPlayer:FindFirstChild("Inventory")
+                            local afterCount = tonumber(inv2 and inv2:GetAttribute(best.id)) or 0
+                            local _, _, hum2 = getChar()
+                            local hpAfter = hum2 and hum2.Health or hp
+                            local consumed = afterCount < (tonumber(best.count) or 0)
+                            if consumed or hpAfter > hp + 0.5 then
+                                H.uses = (H.uses or 0) + 1
+                                H.lastResult = "used"
+                                H.itemReadyAt = H.itemReadyAt or {}
+                                H.itemReadyAt[best.id] = os.clock() + clampf(best.cooldown, 1, 30)
+                                H.status = string.format("Used %s at %d/%d HP (heals %d%%)", best.name, math.floor(hp), math.floor(maxHP), math.floor(best.heal * 100 + 0.5))
+                                log("Auto-heal: used %s at %d/%d HP", best.name, math.floor(hp), math.floor(maxHP))
+                            else
+                                H.lastResult = "not consumed (item still in bag)"
+                                H.status = string.format("Heal not consumed (%s stayed in bag; HP %d→%d) — will retry", tostring(best.name), math.floor(hp), math.floor(hpAfter))
+                                log("Auto-heal: %s not consumed (HP %d→%d) — not counting as a use", tostring(best.name), math.floor(hp), math.floor(hpAfter))
+                            end
                         else
                             H.lastResult = tostring(why or (okI and "refused" or used))
                             H.status = string.format("Heal not applied (%s) with %s — will retry", tostring(H.lastResult), best.name)
@@ -10144,6 +10187,10 @@ end
 
 local okInit, initErr = pcall(function()
     loadConfig()
+    -- v1.1.5: F8 never reached the WindUI keybind on live (06:09: keypress(119) did
+    -- nothing, while F7/F10 worked and hotkey("pickup") worked when called directly;
+    -- F6/F7/F8 are also CALAMITY's Still-There answer keys). Migrate the old default.
+    if CONFIG.HotkeyPickup == "F8" then CONFIG.HotkeyPickup = "F5" end
     for _, k in ipairs(AUTOMATION_KEYS) do CONFIG[k] = false end
     State.startedAt = os.clock()
     State.session.startYen = tonumber(LocalPlayer:GetAttribute("Yen")) or getYen()
