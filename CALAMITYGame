@@ -315,6 +315,16 @@
 --     again, right before the fatal Mahoraga/adds fight).
 --   * Boss-hunt status returns to "Idle (Auto)" once the pick/guard state
 --     clears.
+--
+-- v1.1.27 (2026-12-31 ~17:50 ET, safe-only round on the last life):
+--   * Hotkey action (State.actions.hotkey → applyToggle) now logs the ACTUAL
+--     state. A LastLifeGuard-refused F11 used to log "Hotkey: Auto-Farm ON"
+--     right after "LAST LIFE — AutoFarm blocked…" (live 17:47:52). It now logs
+--     "Hotkey: Auto-Farm blocked (still OFF)" and skips the mission reset when
+--     the enable was refused. (Auto-Block F10 toggling was verified live:
+--     off → blockHeld=false, on → blockHeld=true, hotkeys allowed.)
+--   * Field summary gains a "Last-life guard: ON/OFF • Lives n • offensive
+--     automation BLOCKED (defence only)/allowed" line.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -327,7 +337,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.26"
+local APP_VERSION = "1.1.27"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -10030,6 +10040,9 @@ local function refreshStatus(force)
         CONFIG.AutoParry and "ON" or "OFF", CONFIG.AutoFarm and "ON" or "OFF", CONFIG.AutoPickup and "ON" or "OFF",
         CONFIG.AutoMission and "ON" or "OFF", (State.hover.active and (State.hover.returning and "RETURNING" or "ON") or "OFF"))
     fieldLines[#fieldLines + 1] = "Low-HP stop: " .. (CONFIG.FarmLowHPStop and ("ON at " .. tostring(CONFIG.FarmLowHP) .. " HP") or "OFF") .. (State.lastPanic ~= "" and ("  •  last stop: " .. State.lastPanic) or "")
+    fieldLines[#fieldLines + 1] = string.format("Last-life guard: %s  •  Lives %s  •  offensive automation %s",
+        CONFIG.LastLifeGuard ~= false and "ON" or "OFF", tostring(LocalPlayer:GetAttribute("Lives") or "?"),
+        lastLifeActive() and "BLOCKED (defence only)" or "allowed")
     fieldLines[#fieldLines + 1] = string.format("Profile: %s  •  Panic safe zone: %s%s",
         CONFIG.ActiveProfile ~= "" and tostring(CONFIG.ActiveProfile) or "none",
         CONFIG.PanicSafeZone and "ON" or "OFF",
@@ -10636,12 +10649,20 @@ State.actions.hotkey = function(id)
     if not key then return end
     local target = not (CONFIG[key] == true)
     applyToggle(key, target)
-    if key == "AutoMission" and target then
+    -- v1.1.27: report what actually happened. applyToggle can refuse the enable
+    -- via LastLifeGuard; logging "Hotkey: Auto-Farm ON" for a refused enable was
+    -- misleading (live 17:47:52).
+    local nowOn = CONFIG[key] == true
+    if key == "AutoMission" and nowOn then
         State.mission.nextWorkAt = 0
         State.mission.phase = "idle"
         State.mission.lastJobTitle = nil
     end
-    log("Hotkey: %s %s", hk.title, target and "ON" or "OFF")
+    if nowOn ~= target then
+        log("Hotkey: %s blocked (still %s)", hk.title, nowOn and "ON" or "OFF")
+    else
+        log("Hotkey: %s %s", hk.title, nowOn and "ON" or "OFF")
+    end
     State.lastStatusRefresh = 0
 end
 
