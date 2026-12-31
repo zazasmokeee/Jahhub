@@ -198,6 +198,19 @@
 --     maxDist + 2 gate fired from outside reach), and leave + settle 1 s
 --     between attempts (the live pass-1/2 misses were east_road d=62,
 --     north_woods d=12.5/11.0 and tokyo d=2.8).
+--
+-- v1.1.19 (2026-12-31 ~16:45 ET, user report: "esp doesnt work in here for
+-- some reason fix it" — live at Renchoku Girls' Junior High `school`):
+--   * The school / crowd / Grade-Trial curse users are Faction="CurseUser"
+--     with CurseUserName (not Faction="Curse"/CurseName), so the ESP drew
+--     only 8 other entries and 0 of the 8 living CurseUsers. Curse ESP now
+--     draws Faction="CurseUser" models in the curse color, labelled
+--     CurseUserName (+ "· G<CurseUserGrade>") and their HP.
+--   * isEnemyCombatant() now counts Faction="CurseUser" too. Live 16:41 the
+--     combat visual hook was ignoring every school CurseUser's Swing /
+--     Indicator, so Auto-Parry and Auto-Dodge never queued against them (the
+--     hub only tanked + healed their hits). Auto-charge's "hostile nearby"
+--     safety check also counts them now.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -210,7 +223,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.18"
+local APP_VERSION = "1.1.19"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -3485,7 +3498,7 @@ local function buildUI()
     })
     registerToggle("EspCurses", Visuals, {
         Title = "Curse ESP",
-        Desc = "Red boxes for living curses in Workspace.World.Entities (Curse/Faction=Curse/CurseName).",
+        Desc = "Red boxes for living curses and mission curse users in Workspace.World.Entities (Faction=Curse/CurseName, or Faction=CurseUser/CurseUserName such as school, crowd and Grade-Trial enemies).",
         Value = CONFIG.EspCurses == true,
         Callback = function(v) if not State.uiSyncing then setOption("EspCurses", v == true) end end,
     })
@@ -4556,7 +4569,11 @@ local function isEnemyCombatant(model)
         -- for dodge/parry feedback (the prime shikigami may not be a Kaisen).
         return true
     end
+    -- v1.1.19: mission curse users (school/crowd/Grade Trial) are Faction=
+    -- "CurseUser", not "Curse". Without them here the combat visual hook ignored
+    -- their Swing/Indicator visuals and Auto-Parry/Auto-Dodge never queued.
     return isCurse(model) or isKaisen(model) or model:GetAttribute("Faction") == "Kaisen"
+        or model:GetAttribute("Faction") == "CurseUser" or model:GetAttribute("CurseUser") == true
 end
 
 -- Kaisen NPC state attributes used by the game's own prompt logic. Aggro is the
@@ -6942,9 +6959,16 @@ local function collectEspTargets()
             if model:IsA("Model") then
                 local curse = isCurse(model)
                 local npc = isKaisen(model) and not curse
-                local ritual = (not curse and not npc) and FN.ritualPrimeLike(model)
-                local boss = (not curse and not npc and not ritual) and isBossLike(model)
+                -- v1.1.19: school / crowd / Grade-Trial curse users are
+                -- Faction="CurseUser" + CurseUserName (not Faction="Curse" /
+                -- CurseName), so isCurse() missed them. Show them on the curse
+                -- layer (live 16:41: 8 living CurseUsers, 0 boxes).
+                local curseUser = (not curse) and (not npc)
+                    and (model:GetAttribute("Faction") == "CurseUser" or model:GetAttribute("CurseUser") == true)
+                local ritual = (not curse and not npc and not curseUser) and FN.ritualPrimeLike(model)
+                local boss = (not curse and not npc and not curseUser and not ritual) and isBossLike(model)
                 local show = (curse and CONFIG.EspCurses) or (npc and CONFIG.EspNPCs)
+                    or (curseUser and CONFIG.EspCurses)
                     or ((ritual or boss) and (CONFIG.EspCurses or CONFIG.EspNPCs or ritualActive))
                 if show then
                     if not isPlayerCharacter(model) and not (CONFIG.EspShowLocal == false and model == LocalPlayer.Character) then
@@ -6955,6 +6979,13 @@ local function collectEspTargets()
                             if curse then
                                 local nm = tostring(model:GetAttribute("CurseName") or model.Name)
                                 addTarget("C_" .. tostring(model), "curse", pos, nm,
+                                    { color = ESP_COLORS.curse, hpFrac = frac, height = 5.5, boss = isBossLike(model), rootRef = model:FindFirstChild("HumanoidRootPart") })
+                                counts.curse = counts.curse + 1
+                            elseif curseUser then
+                                local nm = tostring(model:GetAttribute("CurseUserName") or model:GetAttribute("CurseName") or model.Name)
+                                local grade = model:GetAttribute("CurseUserGrade")
+                                if grade ~= nil then nm = nm .. " · G" .. tostring(grade) end
+                                addTarget("U_" .. tostring(model), "curse", pos, nm,
                                     { color = ESP_COLORS.curse, hpFrac = frac, height = 5.5, boss = isBossLike(model), rootRef = model:FindFirstChild("HumanoidRootPart") })
                                 counts.curse = counts.curse + 1
                             elseif npc then
@@ -7557,7 +7588,8 @@ function FN.chargeLoop()
                             if mhum and mhum.Health > 0 then
                                 local mp = entityPos(model)
                                 if mp and (mp - root.Position).Magnitude <= radius
-                                    and (isCurse(model) or (isKaisen(model) and isKaisenHostile(model))) then
+                                    and (isCurse(model) or (isKaisen(model) and isKaisenHostile(model))
+                                        or model:GetAttribute("Faction") == "CurseUser" or model:GetAttribute("CurseUser") == true) then
                                     reason = string.format("hostile within %d studs", math.floor(radius))
                                     break
                                 end
