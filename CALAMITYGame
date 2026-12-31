@@ -129,6 +129,21 @@
 --    bounded downward pitch from the actual delta, and no LookVector feedback
 --    or near-vertical lookAt. Used by Auto-Farm/Auto-Mission, the Zen'in
 --    ritual fight and the 30 ms attach hold.
+--
+-- v1.1.15 (2026-12-31 ~14:05 ET) — Continuous M1 during the Zen'in taming
+-- ritual (user request: "make it so that during the ritual it just keeps
+-- hitting because the pause in hits is making it take too long" / "js make it
+-- m1 till the ritual is over"). Previously M1 only fired in the overhead
+-- "attackOK" branch, so every red-zone dodge out of range, every return/rise
+-- and every positioning step paused attacks for seconds — Nue took ~2.5 min
+-- and still had 194/253 HP. Now, while ShadowRitual is active and
+-- RitualAutoFight is ON, M1 taps every AttackInterval for the entire ritual
+-- with current weapon/face (including while closing, rising and during
+-- red-zone dodges); Critical still fires in attack position. The ritual loop
+-- polls at 12 Hz while active so hits/steps are not delayed by the old 0.22s
+-- idle wait. Low-HP stop/F9/RitualHeld/ritual end still stop the M1 stream.
+-- `State.ritual.m1Taps` counts taps per attempt and the ritual end logs the
+-- total.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -141,7 +156,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.14"
+local APP_VERSION = "1.1.15"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -870,6 +885,7 @@ local State = {
         lastDodgeAt = 0,
         dodgeCount = 0,
         nextAttackAt = 0,
+        m1Taps = 0,
         nextCritAt = 0,
         lastToggle = false,
         lastEnemyScanAt = 0,
@@ -3329,7 +3345,7 @@ local function buildUI()
     })
     registerToggle("RitualAutoFight", Zenin, {
         Title = "Fight the ritual prime automatically",
-        Desc = "While your taming ritual is active, steps to the prime (nearest ritual/hostile enemy) and taps M1/Critical while facing it. Character movement only — the camera is never changed. Auto-Farm/Auto-Mission are stopped when the ritual starts so this is the only mover.",
+        Desc = "While your taming ritual is active, keeps tapping M1 at your Attack Interval for the WHOLE ritual — including while closing, rising and during red-zone dodges — with current weapon and facing, and fires Critical when in attack position. It also steps toward the prime (nearest ritual/hostile enemy). Character movement only — the camera is never changed. Auto-Farm/Auto-Mission are stopped when the ritual starts so this is the only mover. Low-HP stop, F9, RitualHeld and ritual end still stop the M1 stream.",
         Value = CONFIG.RitualAutoFight == true,
         Callback = function(v) if not State.uiSyncing then setOption("RitualAutoFight", v == true) end end,
     })
@@ -7812,8 +7828,10 @@ end
 
 function FN.ritualLoop()
     while State.running do
-        task.wait(CONFIG.AutoZeninRitual and 0.22 or 0.5)
         local R = State.ritual
+        -- v1.1.15: poll at 12 Hz while a ritual is active so continuous M1 and
+        -- reposition steps are not delayed by the old 0.22s idle wait.
+        task.wait(CONFIG.AutoZeninRitual and (R.active and 0.06 or 0.22) or 0.5)
         local now = os.clock()
         local enabled = CONFIG.AutoZeninRitual == true
         if enabled and not R.lastToggle then
@@ -7879,6 +7897,7 @@ function FN.ritualLoop()
                 R.enemyHP = 0
                 R.enemyDist = 0
                 R.nextAttackAt = 0
+                R.m1Taps = 0
                 R.nextCritAt = 0
                 R.nextMoveAt = 0
                 R.phase = "active"
@@ -7959,6 +7978,21 @@ function FN.ritualLoop()
                             attackOK = tdist <= math.max(engage, 9.5) and FN.cameraAlignedTo(tpos, root.Position, 0.4)
                         end
                     end
+                    -- v1.1.15: continuous M1 stream for the whole ritual. This
+                    -- runs regardless of attackOK so closing, rising, reposition
+                    -- steps and red-zone dodges no longer create multi-second
+                    -- gaps in hits. Aim and weapon stay current before each tap.
+                    local weaponReady = FN.ensureWeaponEquipped()
+                    local chNow = LocalPlayer.Character
+                    if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
+                    if weaponReady then
+                        if posMode == "above" then facePositionPitched(tpos) else facePosition(tpos) end
+                        if now >= (R.nextAttackAt or 0) then
+                            tapVirtual("M1", 0.075)
+                            R.m1Taps = (R.m1Taps or 0) + 1
+                            R.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.2, 1.2)
+                        end
+                    end
                     if not attackOK then
                         if posMode == "behind" then
                             R.status = string.format("Ritual %s — moving behind %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
@@ -7975,20 +8009,10 @@ function FN.ritualLoop()
                         end
                     else
                         releaseMove("ritual")
-                        local weaponReady = FN.ensureWeaponEquipped()
-                        local chNow = LocalPlayer.Character
-                        if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
-                        if weaponReady then
-                            if posMode == "above" then facePositionPitched(tpos) else facePosition(tpos) end
-                        end
                         if not weaponReady then
                             R.status = string.format("Ritual %s — equipping/drawing weapon before attacking %s", ritualName, tname)
                         else
                             R.status = string.format("Ritual %s — fighting %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
-                            if now >= R.nextAttackAt then
-                                tapVirtual("M1", 0.075)
-                                R.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.2, 1.2)
-                            end
                             if CONFIG.FarmUseCritical and now >= R.nextCritAt then
                                 tapVirtual("Critical", 0.07)
                                 R.nextCritAt = now + clampf(CONFIG.FarmCritInterval, 1.5, 15)
@@ -8007,7 +8031,7 @@ function FN.ritualLoop()
                 releaseMove("ritual")
                 R.status = string.format("Ritual %s active — waiting for the prime to appear (dodge %s)", ritualName, CONFIG.RitualAutoDodge and "armed" or "OFF")
             end
-            task.wait(0.12)
+            task.wait(0.06)
             continue
         end
 
@@ -8046,6 +8070,9 @@ function FN.ritualLoop()
                 log("Ten Shadows ritual ended without taming: %s", endedName)
                 queueWebhook("Zen'in taming ritual", string.format("Ritual ended without taming %s. Auto ritual stopped for this attempt.", endedName), 0xF2A55C, "safety")
                 R.stopUntilReset = true
+            end
+            if (R.m1Taps or 0) > 0 then
+                log("Ritual M1 stream: %d tap(s)", tonumber(R.m1Taps) or 0)
             end
             R.active = false
             R.name = ""
