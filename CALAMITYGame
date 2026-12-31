@@ -28,7 +28,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.6"
+local APP_VERSION = "1.1.7"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7859,6 +7859,9 @@ function FN.guideDriveDialogue(entry, now)
                     lead[#lead + 1] = "help"
                     lead[#lead + 1] = "accept"
                     lead[#lead + 1] = "hand"
+                    -- v1.1.7: live 06:44 Tomoe's offer is "Fine. | Not now." — "Fine." is the
+                    -- accept button; without it AutoGuide pressed Q and looped on the offer.
+                    lead[#lead + 1] = "fine"
                 end
                 for i = #lead, 1, -1 do
                     table.insert(patterns, 1, lead[i])
