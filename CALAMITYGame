@@ -144,6 +144,23 @@
 -- idle wait. Low-HP stop/F9/RitualHeld/ritual end still stop the M1 stream.
 -- `State.ritual.m1Taps` counts taps per attempt and the ritual end logs the
 -- total.
+--
+-- v1.1.16 (2026-12-31 ~14:50 ET) — Red-zone escape reliability (user report:
+-- "when the red stuff happens it should still be dodging just m1ing
+-- continiously its ignoring some of them now" after v1.1.15 continuous M1).
+-- The old escape search (12 directions, 3..34 studs, 14-stud down probe)
+-- logged "no clear escape point" for many circles/cones: when the character
+-- was overhead or knocked high, the 14-stud down probe missed the floor and
+-- every candidate failed dangerPointSafe; dense cones/overlaps also exceeded
+-- 34 studs. v1.1.16:
+--   * down probe extended to 80 studs (airborne-safe);
+--   * 16 radial directions + behind-the-caster cone direction;
+--   * search up to max(44, span + pad + 12), capped at 64 studs;
+--   * fallback pass outside all zones ignoring wall/floor probes;
+--   * overlap fallback choosing the point in the fewest zones / farthest away;
+--   * escape mode logged: [safe] / [outside] / [overlap].
+-- The M1 stream is unchanged (still continuous); live ritual verification
+-- of the dodge+M1 combination is pending.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -156,7 +173,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.15"
+local APP_VERSION = "1.1.16"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7607,7 +7624,10 @@ function FN.dangerPointSafe(px, pz, root, pad)
             return false
         end
     end
-    local down = workspace:Raycast(Vector3.new(px, y + 2.5, pz), Vector3.new(0, -14, 0), params)
+    -- v1.1.16: 80-stud down probe. The old 14-stud probe missed the floor
+    -- whenever the character was high above it (overhead attach, knock-ups),
+    -- causing false "no clear escape point" results for every candidate.
+    local down = workspace:Raycast(Vector3.new(px, y + 2.5, pz), Vector3.new(0, -80, 0), params)
     if not down then return false end
     return true
 end
@@ -7627,28 +7647,61 @@ function FN.dangerEscapePoint(rec, root, pad)
     if rec.kind == "circle" then addDir(x - rec.cx, z - rec.cz) end
     if rec.kind == "cone" then
         addDir(x - rec.cx, z - rec.cz)
-        addDir(-rec.dz, rec.dx); addDir(rec.dz, -rec.dx); addDir(-rec.dx, -rec.dz)
+        addDir(-rec.dz, rec.dx); addDir(rec.dz, -rec.dx)
+        addDir(-rec.dx, -rec.dz) -- v1.1.16: behind the caster
     end
     if rec.kind == "lane" then
         addDir(-rec.dz, rec.dx); addDir(rec.dz, -rec.dx); addDir(rec.dx, rec.dz); addDir(-rec.dx, -rec.dz)
     end
-    for i = 0, 11 do
-        local a = i * math.pi * 2 / 12
+    for i = 0, 15 do
+        local a = i * math.pi * 2 / 16
         addDir(math.cos(a), math.sin(a))
     end
-    local function anyContains(px, pz)
+    local function anyContains(px, pz, extra)
         for _, z2 in ipairs(D.zones) do
-            if z2.expireAt and z2.expireAt >= os.clock() - 0.2 and FN.dangerContains(z2, px, pz, pad + 1.0) then return true end
+            if z2.expireAt and z2.expireAt >= os.clock() - 0.2 and FN.dangerContains(z2, px, pz, pad + (extra or 1.0)) then return true end
         end
         return false
     end
-    for dist = 3, 34, 2 do
+    local span = rec.kind == "lane" and (tonumber(rec.length) or 0) or (tonumber(rec.radius) or 0)
+    local maxDist = clampf(math.max(44, span + pad + 12), 44, 64)
+    -- v1.1.16 pass 1: clear of every zone + floor/wall probe.
+    for dist = 3, maxDist, 3 do
         for _, d in ipairs(dirs) do
             local px, pz = x + d[1] * dist, z + d[2] * dist
-            if not anyContains(px, pz) and FN.dangerPointSafe(px, pz, root, pad) then
-                return Vector3.new(px, root.Position.Y, pz), dist
+            if not anyContains(px, pz, 1.0) and FN.dangerPointSafe(px, pz, root, pad) then
+                return Vector3.new(px, root.Position.Y, pz), dist, "safe"
             end
         end
+    end
+    -- pass 2: outside every zone, ignoring wall/floor probes. The step is an
+    -- unanchored CFrame and the attach/ritual logic re-seats the character.
+    for dist = 3, maxDist, 3 do
+        for _, d in ipairs(dirs) do
+            local px, pz = x + d[1] * dist, z + d[2] * dist
+            if not anyContains(px, pz, 1.0) then
+                return Vector3.new(px, root.Position.Y, pz), dist, "outside"
+            end
+        end
+    end
+    -- pass 3: overlapping zones — still move; pick the candidate inside the
+    -- fewest zones, tie-break by distance from the active footprint's origin.
+    local best, bestInside, bestAway, bestDist = nil, math.huge, -math.huge, nil
+    for dist = maxDist, 3, -3 do
+        for _, d in ipairs(dirs) do
+            local px, pz = x + d[1] * dist, z + d[2] * dist
+            local inside = 0
+            for _, z2 in ipairs(D.zones) do
+                if z2.expireAt and z2.expireAt >= os.clock() - 0.2 and FN.dangerContains(z2, px, pz, pad) then inside = inside + 1 end
+            end
+            local away = math.sqrt((px - rec.cx) ^ 2 + (pz - rec.cz) ^ 2)
+            if inside < bestInside or (inside == bestInside and away > bestAway) then
+                best, bestInside, bestAway, bestDist = { px, pz }, inside, away, dist
+            end
+        end
+    end
+    if best then
+        return Vector3.new(best[1], root.Position.Y, best[2]), bestDist, "overlap"
     end
     return nil
 end
@@ -7743,7 +7796,7 @@ function FN.dangerTick()
         return
     end
     if now - (D.lastEscapeAt or 0) < 0.05 then return end
-    local escape, dist = FN.dangerEscapePoint(active, root, pad)
+    local escape, dist, mode = FN.dangerEscapePoint(active, root, pad)
     local timeLeft = math.max(0, (active.dangerUntil or active.hitAt or now) - now)
     if escape then
         if State.moveLock and State.moveLock.owner ~= "dodge" and State.moveLock.expires > now then
@@ -7754,11 +7807,12 @@ function FN.dangerTick()
         D.escapes = (D.escapes or 0) + 1
         D.lastEscape = escape
         D.lastMoveReason = reason
-        D.status = string.format("Escaping red %s — stepped %.0f studs to (%.0f, %.0f), %.2fs left", active.kind, dist or 0, escape.X, escape.Z, timeLeft)
+        D.lastEscapeMode = mode
+        D.status = string.format("Escaping red %s [%s] — stepped %.0f studs to (%.0f, %.0f), %.2fs left", active.kind, tostring(mode or "?"), dist or 0, escape.X, escape.Z, timeLeft)
         if now - (D.lastLogAt or 0) > 0.5 then
             D.lastLogAt = now
-            log("Red-zone escape: %s on you — moved %.0f studs out (%.2fs before impact)", active.kind, dist or 0, timeLeft)
-            addParryRecent(string.format("red %s escape %.0f studs", active.kind, dist or 0))
+            log("Red-zone escape: %s on you — moved %.0f studs out [%s] (%.2fs before impact)", active.kind, dist or 0, tostring(mode or "?"), timeLeft)
+            addParryRecent(string.format("red %s escape %.0f studs [%s]", active.kind, dist or 0, tostring(mode or "?")))
         end
     else
         D.status = string.format("Red %s on you — no clear escape point found", active.kind)
