@@ -306,6 +306,15 @@
 --     "LAST LIFE — Auto-Farm blocked (LastLifeGuard; defence only)" and the
 --     boss hunt status "LAST LIFE — boss hunt blocked".
 --   * Includes v1.1.24's target picker / boss hunter / readiness rotation.
+--
+-- v1.1.26 (2026-12-31 ~17:46 ET):
+--   * Natural-boss rotation now stores its nearest-first order for the whole
+--     rotation (B.rotateOrder). v1.1.24 only sorted at rotateIdx 0, so after
+--     the first 40 s timeout it fell back to alphabetical order and repeated a
+--     place (live 17:20:29 Ice Serpent 40 s timeout → 17:21:24 Ice Serpent
+--     again, right before the fatal Mahoraga/adds fight).
+--   * Boss-hunt status returns to "Idle (Auto)" once the pick/guard state
+--     clears.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -318,7 +327,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.25"
+local APP_VERSION = "1.1.26"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -11229,6 +11238,8 @@ local function bossHuntLoop()
             end
             if CONFIG.AutoFarm == true and lastLifeActive() and trim(tostring(CONFIG.FarmPick or "")) ~= "" then
                 B.status = "LAST LIFE — boss hunt blocked (LastLifeGuard; defence only)"
+            elseif not B.wasHunting then
+                B.status = "Idle (Auto)"
             end
             continue
         end
@@ -11241,6 +11252,7 @@ local function bossHuntLoop()
             B.rotateName = nil
             B.arrivedAt = nil
             B.rotateIdx = 0
+            B.rotateOrder = nil
             B.lastSeenName = nil
             log("Boss hunt: target %s [%s]", pick.name, pick.kind)
         end
@@ -11319,16 +11331,18 @@ local function bossHuntLoop()
                     local order = {}
                     for _, e in ipairs(natList) do if e.name == pick.name then order[#order + 1] = e end end
                     for _, e in ipairs(natList) do if e.name ~= pick.name then order[#order + 1] = e end end
-                    local readyList, coolText = {}, {}
+                    local readyList, coolText, byName = {}, {}, {}
                     for _, e in ipairs(order) do
                         local ready, note = FN.bossPlaceReady(e)
-                        if ready then readyList[#readyList + 1] = e
+                        if ready then readyList[#readyList + 1] = e; byName[e.name] = e
                         else coolText[#coolText + 1] = string.format("%s %s", e.name, note) end
                     end
-                    -- v1.1.24: on a fresh rotation (picked boss on cooldown / not
-                    -- spawning), visit the NEAREST ready spawn place first, then
-                    -- rotate by distance — no long treks past a closer ready boss.
-                    if (B.rotateIdx or 0) == 0 and B.rotateName == nil and #readyList > 0 then
+                    -- v1.1.24/v1.1.26: on a fresh rotation (picked boss on cooldown
+                    -- / not spawning) visit the NEAREST ready spawn place first and
+                    -- keep that nearest-first order for the whole rotation (the old
+                    -- code re-sorted only at rotateIdx 0, so after the first timeout
+                    -- it fell back to alphabetical and could repeat a place).
+                    if B.rotateOrder == nil and #readyList > 0 then
                         local pickedEntry, others = nil, {}
                         for _, e in ipairs(readyList) do
                             if e.name == pick.name then pickedEntry = e else others[#others + 1] = e end
@@ -11341,15 +11355,31 @@ local function bossHuntLoop()
                             if da == db then return tostring(a.name) < tostring(b.name) end
                             return da < db
                         end)
-                        readyList = {}
-                        if pickedEntry then readyList[#readyList + 1] = pickedEntry end
-                        for _, e in ipairs(others) do readyList[#readyList + 1] = e end
+                        B.rotateOrder = {}
+                        if pickedEntry then B.rotateOrder[#B.rotateOrder + 1] = pickedEntry.name end
+                        for _, e in ipairs(others) do B.rotateOrder[#B.rotateOrder + 1] = e.name end
+                        B.rotateIdx = 0
                     end
                     local cur = nil
-                    for _, e in ipairs(readyList) do if e.name == B.rotateName then cur = e break end end
+                    local ord = B.rotateOrder or {}
+                    if #ord > 0 then
+                        for step = 1, #ord do
+                            local idx = ((B.rotateIdx or 0) + step - 1) % #ord + 1
+                            local nm = ord[idx]
+                            if byName[nm] then
+                                cur = byName[nm]
+                                B.rotateIdx = idx
+                                break
+                            end
+                        end
+                    end
                     if not cur and #readyList > 0 then
-                        B.rotateIdx = ((B.rotateIdx or 0) % #readyList) + 1
-                        cur = readyList[B.rotateIdx]
+                        -- stored order has no ready entry any more (places went on
+                        -- cooldown): rebuild the order from the current readiness.
+                        B.rotateOrder = nil
+                        B.rotateIdx = 0
+                    end
+                    if cur and cur.name ~= B.rotateName then
                         B.rotateName = cur.name
                         B.arrivedAt = nil
                         log("Boss hunt: trying %s's spawn in %s%s", cur.name, tostring(cur.place or "?"),
