@@ -282,6 +282,13 @@
 --   * The currently selected value is kept in the refreshed list even when it
 --     is not alive right now (dead living target / boss on cooldown), so the
 --     dropdown does not silently jump to another entry while hunting it.
+--
+-- v1.1.24 (2026-12-31 ~17:12 ET): natural-boss rotation now starts with the
+-- NEAREST ready spawn place when the picked boss is on cooldown / not
+-- spawning, then rotates by distance (live: from The Frozen North after the
+-- slow Spider Mother trek the nearest ready place is Ice Serpent ~510 studs,
+-- not a 2700-stud trip). Everything from v1.1.23 (picker callback guard,
+-- selected entry kept in the list) is included.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -294,7 +301,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.23"
+local APP_VERSION = "1.1.24"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -11247,6 +11254,26 @@ local function bossHuntLoop()
                         local ready, note = FN.bossPlaceReady(e)
                         if ready then readyList[#readyList + 1] = e
                         else coolText[#coolText + 1] = string.format("%s %s", e.name, note) end
+                    end
+                    -- v1.1.24: on a fresh rotation (picked boss on cooldown / not
+                    -- spawning), visit the NEAREST ready spawn place first, then
+                    -- rotate by distance — no long treks past a closer ready boss.
+                    if (B.rotateIdx or 0) == 0 and B.rotateName == nil and #readyList > 0 then
+                        local pickedEntry, others = nil, {}
+                        for _, e in ipairs(readyList) do
+                            if e.name == pick.name then pickedEntry = e else others[#others + 1] = e end
+                        end
+                        local mypos = root.Position
+                        table.sort(others, function(a, b)
+                            local pa, pb = FN.bossAnchorPos(a), FN.bossAnchorPos(b)
+                            local da = pa and (pa - mypos).Magnitude or math.huge
+                            local db = pb and (pb - mypos).Magnitude or math.huge
+                            if da == db then return tostring(a.name) < tostring(b.name) end
+                            return da < db
+                        end)
+                        readyList = {}
+                        if pickedEntry then readyList[#readyList + 1] = pickedEntry end
+                        for _, e in ipairs(others) do readyList[#readyList + 1] = e end
                     end
                     local cur = nil
                     for _, e in ipairs(readyList) do if e.name == B.rotateName then cur = e break end end
