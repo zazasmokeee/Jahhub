@@ -208,9 +208,31 @@
 --     CurseUserName (+ "· G<CurseUserGrade>") and their HP.
 --   * isEnemyCombatant() now counts Faction="CurseUser" too. Live 16:41 the
 --     combat visual hook was ignoring every school CurseUser's Swing /
---     Indicator, so Auto-Parry and Auto-Dodge never queued against them (the
+--     Indicator, so Auto-Block and Auto-Dodge never queued against them (the
 --     hub only tanked + healed their hits). Auto-charge's "hostile nearby"
 --     safety check also counts them now.
+--
+-- v1.1.20 (2026-12-31 ~16:47 ET, user request: "remove parry stuff" →
+-- "only do auto block"):
+--   * Auto-Parry (toggle) is now a plain Auto-Block. While the toggle is ON the hub
+--     simply holds the game's Block action down (released when the toggle is
+--     off, on panic/stop, under-map hover or death). All parry timing is gone:
+--     no reactive bursts, no Block taps, no delay/range, no indicator toggle,
+--     no single/hold modes, no calibration or test buttons, and Auto-Farm no
+--     longer pauses M1 for parry bursts.
+--   * Auto-Dodge and the Zen'in ritual dodge no longer depend on Auto-Block /
+--     ParryRange; their own toggles react to the same enemy Swing/Indicator
+--     visuals. The toggle keeps the AutoParry config key (F10 + saved options
+--     stay compatible); only the UI label is Auto-Block.
+--   * "make it so during a attack it keeps blocking": Auto-Block re-asserts the
+--     Block press every 0.12s, so our own M1 attack taps / a dropped block
+--     state never leave the guard down while attacking.
+--   * "for auto farm curses make sure that it dodges it if its too close even
+--     if it seems it wont hit": new FarmCloseDodge toggle (default ON) and
+--     FarmCloseDodgeRange (4–24 studs, default 10). While Auto-Farm fights a
+--     curse closer than that range it queues a Dash dodge even with no attack
+--     visual/telegraph (DodgeCooldown paces dashes; red-zone escape takes
+--     priority while a Telegraph zone is on you).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -223,7 +245,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.19"
+local APP_VERSION = "1.1.20"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -549,6 +571,8 @@ local DEFAULT_CONFIG = {
     DodgeDelayMs = 40,
     DodgeRange = 24,
     DodgeCooldown = 1.0,
+    FarmCloseDodge = true, -- v1.1.20: preemptive close-range Dash dodge while Auto-Farm fights
+    FarmCloseDodgeRange = 10, -- studs: dodge when the Auto-Farm curse is closer than this
     DangerEscape = true, -- red Telegraph zones: step out of the shape (Auto-Dodge / ritual dodge)
     DangerPad = 5, -- extra margin (studs) around red shapes
     AutoEquipWeapon = true, -- equip/draw a Weapon item before attacking (only used when attack automation runs)
@@ -628,7 +652,7 @@ local TEN_SHADOWS_SET = {}
 for _, name in ipairs(TEN_SHADOWS_NAMES) do TEN_SHADOWS_SET[name] = true end
 
 local HOTKEY_FIELDS = {
-    { id = "parry", config = "HotkeyParry", default = "F10", title = "Auto-Parry" },
+    { id = "parry", config = "HotkeyParry", default = "F10", title = "Auto-Block" },
     { id = "farm", config = "HotkeyFarm", default = "F11", title = "Auto-Farm" },
     { id = "mission", config = "HotkeyMission", default = "F12", title = "Auto-Mission" },
     { id = "pickup", config = "HotkeyPickup", default = "F5", title = "Auto-Pickup" },
@@ -827,6 +851,7 @@ if not FARM_PRIORITIES[tostring(CONFIG.FarmPriority or "")] then CONFIG.FarmPrio
 CONFIG.DodgeDelayMs = clampf(CONFIG.DodgeDelayMs, 0, 250)
 CONFIG.DodgeRange = clampf(CONFIG.DodgeRange, 8, 60)
 CONFIG.DodgeCooldown = clampf(CONFIG.DodgeCooldown, 0.3, 5)
+CONFIG.FarmCloseDodgeRange = clampf(CONFIG.FarmCloseDodgeRange, 4, 24)
 CONFIG.AutoChargeSafeRadius = clampf(CONFIG.AutoChargeSafeRadius, 10, 150)
 if CONFIG.AttackPosition ~= "behind" and CONFIG.AttackPosition ~= "above" then CONFIG.AttackPosition = "default" end
 CONFIG.DangerPad = clampf(CONFIG.DangerPad, 2, 14)
@@ -2824,104 +2849,33 @@ local function buildUI()
     Field:Section({ Title = "What is verified live", Opened = false })
     Field:Paragraph({
         Title = "Field notes",
-        Desc = "• Under-map travel: an anchored CFrame jump is rewound by the server; unanchored step travel is accepted. At y=-20 under Shimonuma the character hovered, moved +100 studs and came back with 100 HP.\n• Virtual M1 attack: verified; it produces the game's Fist swing visuals.\n• Pickup prompts use the game's ProximityPrompt path; loot and mission prompt handling is automated through it.\n• Auto-parry taps the real Block action around enemy Swing/Indicator visuals. Tune burst/tap timing on the Combat tab while watching the live counters.\n• Auto-Mission reads the live UnderworldJob JSON (title, rows, pin, timer) and drives the real Kagemura/Kaisen dialogues.",
+        Desc = "• Under-map travel: an anchored CFrame jump is rewound by the server; unanchored step travel is accepted. At y=-20 under Shimonuma the character hovered, moved +100 studs and came back with 100 HP.\n• Virtual M1 attack: verified; it produces the game's Fist swing visuals.\n• Pickup prompts use the game's ProximityPrompt path; loot and mission prompt handling is automated through it.\n• Auto-block holds the real Block action while ON — no parry timing, taps or calibration.\n• Auto-Mission reads the live UnderworldJob JSON (title, rows, pin, timer) and drives the real Kagemura/Kaisen dialogues.",
     })
 
     -- ── Combat ──────────────────────────────────────────────────────────────
     local Combat = window:Tab({ Title = "Combat", Icon = "solar:sword-bold", Border = true })
-    Combat:Section({ Title = "Auto-parry", Opened = true })
+    Combat:Section({ Title = "Auto-block", Opened = true })
     registerToggle("AutoParry", Combat, {
-        Title = "Auto-Parry (reactive Block taps)",
-        Desc = "Watches enemy Combat/Swing (and optionally Indicator) visuals. Each enemy swing starts a short burst of virtual Block taps, covering the game's 0.10s perfect-parry window. All taps go through the real VirtualKeys/Block input path. Auto-Farm pauses M1 briefly while a parry burst is active.",
+        Title = "Auto-Block (hold Block)",
+        Desc = "While ON the hub simply holds the game's Block action down through the real VirtualKeys/Block input path. No parry timing, no Block taps, no delay or calibration. Releases Block when turned OFF, on panic/low-HP stop/life loss or under-map hover.",
         Value = CONFIG.AutoParry == true,
         Callback = function(v)
             if State.uiSyncing then return end
             setOption("AutoParry", v == true)
             if v == true then
-                State.parry.burstUntil = 0
-                log("Auto-Parry enabled")
+                log("Auto-Block enabled")
             else
                 releaseAllVirtual()
-                log("Auto-Parry disabled")
+                log("Auto-Block disabled")
             end
         end,
     })
-    State.ui.parryStatus = Combat:Paragraph({ Title = "Parry monitor", Desc = "Off." })
-    Combat:Slider({
-        Title = "Parry reaction range (studs)",
-        Desc = "Only enemy swings from a Humanoid model within this distance trigger a burst.",
-        Step = 1,
-        Value = { Min = 6, Max = 60, Default = math.floor(CONFIG.ParryRange) },
-        Callback = function(v) setOption("ParryRange", v) end,
-    })
-    Combat:Slider({
-        Title = "Parry burst duration (ms)",
-        Desc = "How long Block taps continue after an enemy swing. Longer covers slow/heavy attacks but holds your guard up longer.",
-        Step = 20,
-        Value = { Min = 200, Max = 1400, Default = math.floor(CONFIG.ParryBurstMs) },
-        Callback = function(v) setOption("ParryBurstMs", v) end,
-    })
-    Combat:Slider({
-        Title = "Block tap hold (ms)",
-        Desc = "How long each virtual Block press is held. The press edge opens the perfect-parry window.",
-        Step = 5,
-        Value = { Min = 25, Max = 120, Default = math.floor(CONFIG.ParryHoldMs) },
-        Callback = function(v) setOption("ParryHoldMs", v) end,
-    })
-    Combat:Slider({
-        Title = "Block tap gap (ms)",
-        Desc = "Pause between releasing Block and pressing it again. Hold + gap is the tap cadence.",
-        Step = 5,
-        Value = { Min = 20, Max = 120, Default = math.floor(CONFIG.ParryGapMs) },
-        Callback = function(v) setOption("ParryGapMs", v) end,
-    })
-    registerToggle("ParryUseIndicator", Combat, {
-        Title = "Also react to Combat/Indicator visuals",
-        Desc = "Some attacks send an extra Indicator visual. Keep ON for wider coverage; turn OFF if ambient indicators waste taps.",
-        Value = CONFIG.ParryUseIndicator == true,
-        Callback = function(v) if not State.uiSyncing then setOption("ParryUseIndicator", v == true) end end,
-    })
-    Combat:Dropdown({
-        Title = "Parry mode",
-        Desc = "Burst taps (default): repeated short Block taps through the burst window. Single tap per swing: one tap per detected attack (fewer inputs). Hold Block through burst: holds Block for the whole burst window, then releases.",
-        Values = { "Burst taps (default)", "Single tap per swing", "Hold Block through burst" },
-        Value = ({ burst = "Burst taps (default)", single = "Single tap per swing", hold = "Hold Block through burst" })[CONFIG.ParryMode] or "Burst taps (default)",
-        AllowNone = false,
-        Width = 420,
-        MenuWidth = 480,
-        Callback = function(v)
-            local map = { ["Burst taps (default)"] = "burst", ["Single tap per swing"] = "single", ["Hold Block through burst"] = "hold" }
-            setOption("ParryMode", map[v] or "burst")
-        end,
-    })
-    Combat:Slider({
-        Title = "Parry reaction delay (ms)",
-        Desc = "Delay after an attack visual before Block is pressed/held. 0 = immediate (default). Use the calibration sample below to tune it.",
-        Step = 5,
-        Value = { Min = 0, Max = 200, Default = math.floor(CONFIG.ParryDelayMs) },
-        Callback = function(v) setOption("ParryDelayMs", v) end,
-    })
-    Combat:Button({
-        Title = "Run 10s parry calibration sample",
-        Justify = "Center",
-        Icon = "solar:test-tube-bold",
-        Callback = function() State.actions.parryCalibrate(10) end,
-    })
-    Combat:Button({
-        Title = "Test: one 0.7s block-tap burst",
-        Justify = "Center",
-        Icon = "solar:hand-shake-bold",
-        Callback = function()
-            State.parry.burstUntil = os.clock() + 0.7
-            State.parry.nextPressAt = os.clock()
-            log("Manual parry-tap test")
-        end,
-    })
+    State.ui.parryStatus = Combat:Paragraph({ Title = "Auto-block monitor", Desc = "Off." })
 
     Combat:Section({ Title = "Auto-kill curses", Opened = true })
     registerToggle("AutoFarm", Combat, {
         Title = "Auto-Farm curses",
-        Desc = "Finds living curses in range, steps to them, faces them and taps M1. When Auto-Parry is ON, M1 pauses during each parry burst. Stops and switches itself OFF at the low-HP threshold.",
+        Desc = "Finds living curses in range, steps to them, faces them and taps M1. When Auto-Block is ON, M1 pauses during each parry burst. Stops and switches itself OFF at the low-HP threshold.",
         Value = CONFIG.AutoFarm == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -2998,7 +2952,7 @@ local function buildUI()
     })
     registerToggle("FarmLowHPStop", Combat, {
         Title = "Low-HP auto-stop",
-        Desc = "Strongly recommended on a perma character. At or below the HP threshold the hub releases all keys, turns Auto-Farm and Auto-Mission OFF, and logs the stop. Auto-Parry is left as you set it.",
+        Desc = "Strongly recommended on a perma character. At or below the HP threshold the hub releases all keys, turns Auto-Farm and Auto-Mission OFF, and logs the stop. Auto-Block is left as you set it.",
         Value = CONFIG.FarmLowHPStop == true,
         Callback = function(v) if not State.uiSyncing then setOption("FarmLowHPStop", v == true) end end,
     })
@@ -3028,7 +2982,7 @@ local function buildUI()
     State.ui.dodgeStatus = Combat:Paragraph({ Title = "Auto-dodge monitor", Desc = "Auto-dodge is OFF." })
     registerToggle("AutoDodge", Combat, {
         Title = "Auto-dodge — tap Dash when an enemy attack telegraph appears",
-        Desc = "OFF by default. Uses the same Combat/Swing/Indicator visual hook as Auto-Parry: when a living enemy within Dodge range starts an attack, taps the virtual Dash action after Dodge delay. Does not move the camera. While ON, a dodged swing does not also start an Auto-Parry burst. Works alongside the Zen'in ritual dodge (ritual keeps its own timer). Stops on panic/low HP/life loss.",
+        Desc = "OFF by default. Uses the Combat/Swing/Indicator visual hook: when a living enemy within Dodge range starts an attack, taps the virtual Dash action after Dodge delay. Does not move the camera. Works alongside Auto-Block and the Zen'in ritual dodge (ritual keeps its own timer). Stops on panic/low HP/life loss.",
         Value = CONFIG.AutoDodge == true,
         Callback = function(v) if not State.uiSyncing then setOption("AutoDodge", v == true); if v ~= true then State.dodge.at = nil end end end,
     })
@@ -3053,6 +3007,19 @@ local function buildUI()
         Value = { Min = 0.3, Max = 5, Default = CONFIG.DodgeCooldown },
         Callback = function(v) setOption("DodgeCooldown", v) end,
     })
+    registerToggle("FarmCloseDodge", Combat, {
+        Title = "Close-range dodge while Auto-Farm attacks",
+        Desc = "ON by default (needs Auto-Dodge ON). While Auto-Farm is fighting a curse that is closer than the close-range distance, queue a Dash dodge even when no attack telegraph/visual was seen — preemptive 'too close, dodge anyway'.",
+        Value = CONFIG.FarmCloseDodge ~= false,
+        Callback = function(v) if not State.uiSyncing then setOption("FarmCloseDodge", v == true) end end,
+    })
+    Combat:Slider({
+        Title = "Close-range dodge distance (studs)",
+        Desc = "Auto-Farm queues a Dash dodge while the fought curse is closer than this. Default 10 studs.",
+        Step = 1,
+        Value = { Min = 4, Max = 24, Default = math.floor(CONFIG.FarmCloseDodgeRange) },
+        Callback = function(v) setOption("FarmCloseDodgeRange", v) end,
+    })
     registerToggle("DangerEscape", Combat, {
         Title = "Step out of red attack zones (Telegraph circles / cones / lanes)",
         Desc = "ON by default when Auto-Dodge (or RitualAutoDodge during a ritual) is armed. Hooks the game's shared Telegraph.Zone/Lane renderer to read the real shape and impact time, then steps the character out of the expanded shape with unanchored 24-stud steps (no Dash needed). Wall/floor checks pick a safe direction; the old directionless Dash is suppressed while a red zone is on you. Covers ground AoE like Max Elephant Barge (lane) and Leap (circle).",
@@ -3068,7 +3035,7 @@ local function buildUI()
     })
     Combat:Paragraph({
         Title = "Auto-dodge notes",
-        Desc = "The game's PerfectDodge config uses a 0.14s window; pressing Dash inside the incoming-attack window triggers the perfect dodge. This hub can only see the same attack visuals Auto-Parry uses and cannot read the server's exact hit time, so treat the delay/range as tunable. No camera or movement input is sent beyond the Dash action itself. Auto-dodge is separate from the Zen'in ritual's auto-dodge (Zen'in tab).",
+        Desc = "The game's PerfectDodge config uses a 0.14s window; pressing Dash inside the incoming-attack window triggers the perfect dodge. This hub can only see the attack visuals the combat hook reads and cannot read the server's exact hit time, so treat the delay/range as tunable. No camera or movement input is sent beyond the Dash action itself. Auto-dodge is separate from the Zen'in ritual's auto-dodge (Zen'in tab).",
     })
 
     Combat:Section({ Title = "Attack setup (weapon & attack position)", Opened = true })
@@ -3217,7 +3184,7 @@ local function buildUI()
     State.ui.missionStatus = Automation:Paragraph({ Title = "Mission monitor", Desc = "Off." })
     registerToggle("AutoMission", Automation, {
         Title = "Auto-Mission (Kagemura 'Get work')",
-        Desc = "Starts 'Get work' when no job is active (if enabled below), travels to the live UnderworldJob pin using unanchored step travel, chases moving targets, drives Kaisen/Kagemura dialogue choices, and returns to turn in when the job asks for it. With 'Auto-Mission fights its own targets & attackers' ON it chases hit targets that run, fights back against attackers, clears the cleanup curse and holds the lift pickup spot to put down 'what comes for it' — no separate Auto-Farm needed. Auto-Parry is still its own toggle (strongly recommended on a perma character).",
+        Desc = "Starts 'Get work' when no job is active (if enabled below), travels to the live UnderworldJob pin using unanchored step travel, chases moving targets, drives Kaisen/Kagemura dialogue choices, and returns to turn in when the job asks for it. With 'Auto-Mission fights its own targets & attackers' ON it chases hit targets that run, fights back against attackers, clears the cleanup curse and holds the lift pickup spot to put down 'what comes for it' — no separate Auto-Farm needed. Auto-Block is still its own toggle (strongly recommended on a perma character).",
         Value = CONFIG.AutoMission == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -3239,7 +3206,7 @@ local function buildUI()
     })
     registerToggle("MissionAutoFight", Automation, {
         Title = "Auto-Mission fights its own targets & attackers",
-        Desc = "ON: Auto-Mission auto-fights the job's hit target (chasing if they run), the cleanup curse, hostile collection debtors and any Kaisen that attacks you; on The lift it holds the pickup spot and fights whatever comes for the item. It also answers Kaisen EXECUTE/SPARE/LOOT/LEAVE yield menus. Auto-Farm ON still adds broad curse farming; Auto-Parry remains a separate toggle. Low-HP auto-stop still turns everything off.",
+        Desc = "ON: Auto-Mission auto-fights the job's hit target (chasing if they run), the cleanup curse, hostile collection debtors and any Kaisen that attacks you; on The lift it holds the pickup spot and fights whatever comes for the item. It also answers Kaisen EXECUTE/SPARE/LOOT/LEAVE yield menus. Auto-Farm ON still adds broad curse farming; Auto-Block remains a separate toggle. Low-HP auto-stop still turns everything off.",
         Value = CONFIG.MissionAutoFight == true,
         Callback = function(v) if not State.uiSyncing then setOption("MissionAutoFight", v == true) end end,
     })
@@ -3412,7 +3379,7 @@ local function buildUI()
     State.ui.ritualStatus = Zenin:Paragraph({ Title = "Ritual monitor", Desc = "Off." })
     registerToggle("AutoZeninRitual", Zenin, {
         Title = "Auto Zen'in Ten Shadows ritual",
-        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Parry stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles.",
+        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles.",
         Value = CONFIG.AutoZeninRitual == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -3580,7 +3547,7 @@ local function buildUI()
     })
     registerToggle("AutoPauseNearPlayers", Visuals, {
         Title = "Auto-pause when another player comes near",
-        Desc = "Off by default. If any other player's character comes within the scan range, the hub stops Auto-Farm, Auto-Mission, Auto-Pickup and the Zen'in auto-ritual immediately (Auto-Parry is left as you set it) and logs who was nearby. Useful on a perma character when you don't want to be seen automating.",
+        Desc = "Off by default. If any other player's character comes within the scan range, the hub stops Auto-Farm, Auto-Mission, Auto-Pickup and the Zen'in auto-ritual immediately (Auto-Block is left as you set it) and logs who was nearby. Useful on a perma character when you don't want to be seen automating.",
         Value = CONFIG.AutoPauseNearPlayers == true,
         Callback = function(v) if not State.uiSyncing then setOption("AutoPauseNearPlayers", v == true) end end,
     })
@@ -3806,7 +3773,7 @@ local function buildUI()
     })
     TravelTab:Paragraph({
         Title = "Travel safety",
-        Desc = "Step travel and hover both refuse to start while your character is missing or dead. Hover has its own return-to-surface path so turning it off does not strand you in the void. Auto-Farm and Auto-Mission pause movement while hover is ON. If Auto-Parry or Auto-Farm is active, hover does not cancel those toggles; turn them off if you want a quiet trip.",
+        Desc = "Step travel and hover both refuse to start while your character is missing or dead. Hover has its own return-to-surface path so turning it off does not strand you in the void. Auto-Farm and Auto-Mission pause movement while hover is ON. If Auto-Block or Auto-Farm is active, hover does not cancel those toggles; turn them off if you want a quiet trip.",
     })
 
     -- ── Economy ─────────────────────────────────────────────────────────────
@@ -4165,7 +4132,7 @@ local function buildUI()
     })
     registerToggle("ProfileLoadEnablesAutomation", Settings, {
         Title = "Loading a profile turns its saved automation ON",
-        Desc = "OFF by default: loading a profile restores timings/toggles but keeps every automation OFF so you can review first. ON: the profile's saved Auto-Parry/Farm/Pickup/Mission values are applied as enabled. Under-map hover is never auto-enabled by a profile.",
+        Desc = "OFF by default: loading a profile restores timings/toggles but keeps every automation OFF so you can review first. ON: the profile's saved Auto-Block/Farm/Pickup/Mission values are applied as enabled. Under-map hover is never auto-enabled by a profile.",
         Value = CONFIG.ProfileLoadEnablesAutomation == true,
         Callback = function(v) if not State.uiSyncing then setOption("ProfileLoadEnablesAutomation", v == true) end end,
     })
@@ -4201,7 +4168,7 @@ local function buildUI()
     Settings:Section({ Title = "Panic to safe zone", Opened = true })
     registerToggle("PanicSafeZone", Settings, {
         Title = "Panic (F9) also steps to the nearest known safe area",
-        Desc = "Uses the live Titan.SafeZone shop/safe-zone centers (e.g. The Black Market, Shimonuma smithy/food shop, Fuyumine shops, Kuchiba shops, The House of the Star). Panic stops Auto-Farm/Auto-Mission/Auto-Pickup and M1, keeps Auto-Parry during the retreat if it was already ON, steps unanchored to the nearest safe point and then disables Auto-Parry too. If you are already in a safe zone, panic simply stops everything. The game's SafeZoneBarrier can delay entry while InCombat is still active; the retreat keeps stepping and reports if it cannot arrive.",
+        Desc = "Uses the live Titan.SafeZone shop/safe-zone centers (e.g. The Black Market, Shimonuma smithy/food shop, Fuyumine shops, Kuchiba shops, The House of the Star). Panic stops Auto-Farm/Auto-Mission/Auto-Pickup and M1, keeps Auto-Block during the retreat if it was already ON, steps unanchored to the nearest safe point and then disables Auto-Block too. If you are already in a safe zone, panic simply stops everything. The game's SafeZoneBarrier can delay entry while InCombat is still active; the retreat keeps stepping and reports if it cannot arrive.",
         Value = CONFIG.PanicSafeZone == true,
         Callback = function(v) if not State.uiSyncing then setOption("PanicSafeZone", v == true) end end,
     })
@@ -4571,7 +4538,7 @@ local function isEnemyCombatant(model)
     end
     -- v1.1.19: mission curse users (school/crowd/Grade Trial) are Faction=
     -- "CurseUser", not "Curse". Without them here the combat visual hook ignored
-    -- their Swing/Indicator visuals and Auto-Parry/Auto-Dodge never queued.
+    -- their Swing/Indicator visuals and Auto-Block/Auto-Dodge never queued.
     return isCurse(model) or isKaisen(model) or model:GetAttribute("Faction") == "Kaisen"
         or model:GetAttribute("Faction") == "CurseUser" or model:GetAttribute("CurseUser") == true
 end
@@ -4593,13 +4560,6 @@ local function isKaisenFleeing(model)
     if typeof(model) ~= "Instance" then return false end
     local st = string.lower(tostring(model:GetAttribute("KaisenState") or ""))
     return st:find("flee", 1, true) ~= nil or st == "run" or st == "running"
-end
-
-local function startParryBurst(seconds)
-    local now = os.clock()
-    local wasActive = State.parry.burstUntil > now
-    State.parry.burstUntil = math.max(State.parry.burstUntil, now + (seconds or (clampf(CONFIG.ParryBurstMs, 150, 1500) / 1000)))
-    if not wasActive then State.parry.bursts = State.parry.bursts + 1 end
 end
 
 -- ── Weapon equip / draw helpers ─────────────────────────────────────────────
@@ -4748,41 +4708,27 @@ local function onCombatVisual(pkt)
         if pos and root then distance = (pos - root.Position).Magnitude end
     end
     if isAttackVisual and enemyOK and CONFIG.AutoZeninRitual == true and CONFIG.RitualAutoDodge == true
-        and State.ritual and State.ritual.active and distance <= clampf(CONFIG.RitualDodgeRange, 8, 60)
-        and not (CONFIG.AutoParry == true and distance <= clampf(CONFIG.ParryRange, 6, 60)) then
+        and State.ritual and State.ritual.active and distance <= clampf(CONFIG.RitualDodgeRange, 8, 60) then
         State.ritual.dodgeAt = os.clock() + clampf(CONFIG.RitualDodgeDelayMs, 0, 250) / 1000
         addParryRecent(string.format("ritual dodge queued: %s @%.0f", vname, distance))
         return
     end
     if isAttackVisual and enemyOK and CONFIG.AutoDodge == true
         and not (State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true)
-        and distance <= clampf(CONFIG.DodgeRange, 8, 60)
-        and not (CONFIG.AutoParry == true and distance <= clampf(CONFIG.ParryRange, 6, 60)) then
+        and distance <= clampf(CONFIG.DodgeRange, 8, 60) then
         State.dodge.at = os.clock() + clampf(CONFIG.DodgeDelayMs, 0, 250) / 1000
         addParryRecent(string.format("dodge queued: %s @%.0f", vname, distance))
         return
     end
-    if isAttackVisual and enemyOK and distance <= clampf(CONFIG.ParryRange, 6, 60) then
-        if State.parry.calibratingUntil > 0 and os.clock() <= State.parry.calibratingUntil then
-            State.parry.calibrateSamples[#State.parry.calibrateSamples + 1] = { t = os.clock(), v = vname, d = distance }
-        end
-        if vname == "Indicator" and not CONFIG.ParryUseIndicator then return end
-        if CONFIG.AutoParry then
-            State.parry.swings = State.parry.swings + 1
-            State.parry.lastSwingAt = os.clock()
-            State.parry.lastEnemy = tostring(attacker:GetAttribute("CurseName") or attacker:GetAttribute("KaisenName") or attacker.Name)
-            State.parry.lastVisual = vname
-            addParryRecent(string.format("enemy %s from %s @%.0f", vname, State.parry.lastEnemy, distance))
-            local pDelay = clampf(CONFIG.ParryDelayMs, 0, 200) / 1000
-            if pDelay > 0 then
-                local at = os.clock() + pDelay
-                if not State.parry.pendingBurstAt or at < State.parry.pendingBurstAt then State.parry.pendingBurstAt = at end
-            else
-                State.parry.singleDone = false
-                startParryBurst()
-            end
-        end
-        return
+    -- v1.1.20: parry timing removed — Auto-Block just holds Block down. Keep
+    -- only the attack-swing counters for the monitor/diagnostics (no action is
+    -- taken on them: Block stays held the whole time the toggle is ON).
+    if isAttackVisual and enemyOK and distance <= 60 then
+        State.parry.swings = State.parry.swings + 1
+        State.parry.lastSwingAt = os.clock()
+        State.parry.lastEnemy = tostring(attacker:GetAttribute("CurseUserName") or attacker:GetAttribute("CurseName") or attacker:GetAttribute("KaisenName") or attacker.Name)
+        State.parry.lastVisual = vname
+        addParryRecent(string.format("enemy %s from %s @%.0f", vname, State.parry.lastEnemy, distance))
     end
     -- Parry success feedback (best-effort; exact payload varies by attack).
     local idx = tostring(props.Index or "")
@@ -4798,115 +4744,42 @@ local function onCombatVisual(pkt)
 end
 
 local function parryLoop()
+    -- v1.1.20 (user request: "remove parry stuff" → "only do auto block"):
+    -- Auto-Block. While AutoParry (UI label Auto-Block) is ON the hub simply
+    -- holds the game's Block action down. No reactive bursts, no Block taps,
+    -- no delay/range/mode/indicator, no calibration.
     while State.running do
-        task.wait((CONFIG.AutoParry or (State.parry.calibratingUntil or 0) > 0) and 0.02 or 0.12)
+        task.wait(CONFIG.AutoParry and 0.05 or 0.15)
         ensureApi()
         local vk = API.VirtualKeys
         if not vk then continue end
-        local now = os.clock()
-        local active = CONFIG.AutoParry and IS_GAMEPLAY and not CONFIG.UnderMapHover and State.running
         local P = State.parry
-        -- Finish a calibration sample if one was running.
-        if P.calibratingUntil > 0 and now >= P.calibratingUntil then
-            local samples = P.calibrateSamples or {}
-            local n = #samples
-            local swingsN, indN = 0, 0
-            local gaps = {}
-            for i = 1, n do
-                if samples[i].v == "Swing" then swingsN = swingsN + 1 else indN = indN + 1 end
-                if i > 1 then gaps[#gaps + 1] = samples[i].t - samples[i - 1].t end
-            end
-            table.sort(gaps)
-            local avgGap = 0
-            for _, g in ipairs(gaps) do avgGap = avgGap + g end
-            if #gaps > 0 then avgGap = avgGap / #gaps end
-            local parryDelta = (P.parries or 0) - (P.calibrateStartParries or 0)
-            local summary = string.format("Calibration %.0fs: %d attack visuals (%d Swing, %d Indicator), %d burst(s), %d parry event(s), avg gap %.2fs (min %.2fs / max %.2fs).",
-                P.calibrateDuration or 10, n, swingsN, indN, (P.bursts or 0) - (P.calibrateStartBursts or 0), parryDelta,
-                avgGap, #gaps > 0 and gaps[1] or 0, #gaps > 0 and gaps[#gaps] or 0)
-            if n == 0 then
-                summary = summary .. " No attack visuals were seen in range — move closer or raise Parry range."
-            elseif parryDelta == 0 then
-                summary = summary .. " No parries were detected: try a shorter delay (0-30ms), a longer burst, or Hold mode."
-            else
-                summary = summary .. " Parries were detected; keep this mode/delay or fine-tune by 10-20ms."
-            end
-            P.calibrationSummary = summary
-            P.calibratingUntil = 0
-            P.calibrateSamples = {}
-            log("Parry %s", summary)
-        end
-        if active and P.pendingBurstAt and now >= P.pendingBurstAt then
-            P.pendingBurstAt = nil
-            P.singleDone = false
-            startParryBurst()
-        end
-        local burst = active and now < P.burstUntil
-        local mode = tostring(CONFIG.ParryMode or "burst")
-        local hold = clampf(CONFIG.ParryHoldMs, 25, 150) / 1000
-        local gap = clampf(CONFIG.ParryGapMs, 20, 150) / 1000
-        local function userHoldingBlock()
-            local userDown = false
-            pcall(function() userDown = vk.IsDown("Block") == true end)
-            return userDown
-        end
-        if mode == "hold" then
-            if burst and not P.autoDown then
-                if not userHoldingBlock() then
-                    local ok = pcall(vk.Press, "Block", true)
-                    if ok then
-                        State.keysHeld["Block"] = true
-                        P.autoDown = true
+        local ch, root, hum = getChar()
+        local alive = ch ~= nil and hum ~= nil and hum.Health > 0
+        local active = CONFIG.AutoParry == true and IS_GAMEPLAY and not CONFIG.UnderMapHover
+            and State.running and alive
+        if active then
+            local now = os.clock()
+            -- v1.1.20: keep Block held through our own M1 attack taps (the game
+            -- can drop the block state on attack). Re-assert Block every 0.12s
+            -- while the toggle stays ON, not only on the first press.
+            if (not P.autoDown) or (now - (P.lastBlockPress or 0) >= 0.12) then
+                local ok = pcall(vk.Press, "Block", true)
+                if ok then
+                    if not P.autoDown then
+                        P.blockSince = now
+                        log("Auto-block: holding Block")
                     end
-                end
-            elseif not burst and P.autoDown then
-                pcall(vk.Press, "Block", false)
-                State.keysHeld["Block"] = nil
-                P.autoDown = false
-            end
-        elseif burst then
-            if mode == "single" then
-                if not P.autoDown and not P.singleDone then
-                    if userHoldingBlock() then
-                        P.nextPressAt = now + 0.05
-                    else
-                        local ok = pcall(vk.Press, "Block", true)
-                        if ok then
-                            State.keysHeld["Block"] = true
-                            P.autoDown = true
-                            P.releaseAt = now + hold
-                            P.singleDone = true
-                        end
-                    end
-                elseif P.autoDown and now >= P.releaseAt then
-                    pcall(vk.Press, "Block", false)
-                    State.keysHeld["Block"] = nil
-                    P.autoDown = false
-                end
-            elseif P.autoDown then
-                if now >= P.releaseAt then
-                    pcall(vk.Press, "Block", false)
-                    State.keysHeld["Block"] = nil
-                    P.autoDown = false
-                    P.nextPressAt = now + gap
-                end
-            elseif now >= P.nextPressAt then
-                -- If the user already holds Block, do not fight their input.
-                if userHoldingBlock() then
-                    P.nextPressAt = now + 0.05
-                else
-                    local ok = pcall(vk.Press, "Block", true)
-                    if ok then
-                        State.keysHeld["Block"] = true
-                        P.autoDown = true
-                        P.releaseAt = now + hold
-                    end
+                    State.keysHeld["Block"] = true
+                    P.autoDown = true
+                    P.lastBlockPress = now
                 end
             end
         elseif P.autoDown then
             pcall(vk.Press, "Block", false)
             State.keysHeld["Block"] = nil
             P.autoDown = false
+            log("Auto-block: released Block")
         end
     end
 end
@@ -5208,6 +5081,20 @@ local function farmLoop()
                     State.farm.targetName = name
                     State.farm.targetHP = thum and thum.Health or 0
                     State.farm.targetDist = dist or 0
+                    -- v1.1.20 (user request): during Auto-Farm, dodge the curse when
+                    -- it is simply too close — even if no attack visual/telegraph was
+                    -- seen ("even if it seems it won't hit"). Queues the same Dash
+                    -- dodge the Auto-Dodge loop presses; DodgeCooldown paces it.
+                    if CONFIG.AutoFarm == true and CONFIG.AutoDodge == true and CONFIG.FarmCloseDodge ~= false
+                        and dist and dist <= clampf(CONFIG.FarmCloseDodgeRange, 4, 24)
+                        and not (State.danger and State.danger.activeNow) then
+                        local D = State.dodge
+                        local dnow = os.clock()
+                        if D and not D.at and (dnow - (D.lastAt or 0)) >= clampf(CONFIG.DodgeCooldown, 0.3, 5) then
+                            D.at = dnow + clampf(CONFIG.DodgeDelayMs, 0, 250) / 1000
+                            addParryRecent(string.format("close-range dodge queued: %.0f studs", dist))
+                        end
+                    end
                     local engage = clampf(CONFIG.FarmEngage, 4, 14)
                     local posMode = tostring(CONFIG.AttackPosition or "default")
                     if State.farm.positionTarget ~= target then
@@ -5275,9 +5162,7 @@ local function farmLoop()
                         else
                             if posMode == "above" then facePositionPitched(pos) else facePosition(pos) end
                         end
-                        if State.parry.burstUntil > now + 0.02 and CONFIG.AutoParry then
-                            State.farm.reason = string.format("Guarding / parrying %s", name)
-                        elseif not weaponReady then
+                        if not weaponReady then
                             -- Wait until the weapon is actually equipped and drawn.
                         else
                             if now >= State.farm.nextAttackAt then
@@ -6441,7 +6326,7 @@ local function missionThink()
                     local ok, reason = runTo(pin + Vector3.new(0, 2.5, 0), 30, 8, "mission")
                     State.mission.status = string.format("%s • %s • approaching pin safely (%s) — enable Auto-Farm to clear the curse", tostring(job.Title), remainTxt, tostring(reason))
                 else
-                    State.mission.status = string.format("%s • %s • curse of the job is nearby — enable Auto-Farm (and Auto-Parry) to put it down", tostring(job.Title), remainTxt)
+                    State.mission.status = string.format("%s • %s • curse of the job is nearby — enable Auto-Farm (and Auto-Block) to put it down", tostring(job.Title), remainTxt)
                 end
                 return
             end
@@ -6455,7 +6340,7 @@ local function missionThink()
                 else
                     releaseMove("mission")
                     State.mission.fieldHold = true
-                    State.mission.status = string.format("%s • %s • looking for the job's curse near %s%s", tostring(job.Title), remainTxt, tostring(job.Where or "the pin"), chum and " — auto-fight is engaging it" or " — Auto-Parry recommended")
+                    State.mission.status = string.format("%s • %s • looking for the job's curse near %s%s", tostring(job.Title), remainTxt, tostring(job.Where or "the pin"), chum and " — auto-fight is engaging it" or " — Auto-Block recommended")
                 end
                 return
             end
@@ -6536,7 +6421,7 @@ local function missionThink()
                     local ok, reason = runTo(goal, 30, 8, "mission")
                     State.mission.status = string.format("%s • %s • approaching hit target safely (%s) — enable Auto-Farm to finish", tostring(job.Title), remainTxt, tostring(reason))
                 else
-                    State.mission.status = string.format("%s • %s • hit target is nearby — enable Auto-Farm (and Auto-Parry)", tostring(job.Title), remainTxt)
+                    State.mission.status = string.format("%s • %s • hit target is nearby — enable Auto-Farm (and Auto-Block)", tostring(job.Title), remainTxt)
                 end
                 return
             end
@@ -6648,7 +6533,7 @@ local function missionThink()
         releaseMove("mission")
         local fightNote
         if CONFIG.MissionAutoFight then
-            fightNote = "Auto-Mission is holding this spot and auto-fighting whatever comes for it — Auto-Parry is still a separate toggle"
+            fightNote = "Auto-Mission is holding this spot and auto-fighting whatever comes for it — Auto-Block is still a separate toggle"
         elseif CONFIG.AutoFarm then
             fightNote = "Auto-Farm is clearing threats nearby; holding this spot"
         else
@@ -9651,7 +9536,7 @@ local function refreshStatus(force)
     if job and job.PinVector and root then
         fieldLines[#fieldLines + 1] = string.format("Mission pin: %s  •  %.0f studs away", tostring(job.PinName or "?"), (job.PinVector - root.Position).Magnitude)
     end
-    fieldLines[#fieldLines + 1] = string.format("Automation: Parry %s  •  Farm %s  •  Pickup %s  •  Mission %s  •  Hover %s",
+    fieldLines[#fieldLines + 1] = string.format("Automation: Block %s  •  Farm %s  •  Pickup %s  •  Mission %s  •  Hover %s",
         CONFIG.AutoParry and "ON" or "OFF", CONFIG.AutoFarm and "ON" or "OFF", CONFIG.AutoPickup and "ON" or "OFF",
         CONFIG.AutoMission and "ON" or "OFF", (State.hover.active and (State.hover.returning and "RETURNING" or "ON") or "OFF"))
     fieldLines[#fieldLines + 1] = "Low-HP stop: " .. (CONFIG.FarmLowHPStop and ("ON at " .. tostring(CONFIG.FarmLowHP) .. " HP") or "OFF") .. (State.lastPanic ~= "" and ("  •  last stop: " .. State.lastPanic) or "")
@@ -9667,11 +9552,9 @@ local function refreshStatus(force)
 
     local p = State.parry
     local parryLines = {
-        string.format("%s  •  swings seen %d  •  bursts %d  •  parries detected %d", CONFIG.AutoParry and "ON" or "OFF", p.swings, p.bursts, p.parries),
-        string.format("Mode: %s  •  delay %dms  •  hold %dms + gap %dms  •  burst %dms  •  range %d", tostring(CONFIG.ParryMode), math.floor(CONFIG.ParryDelayMs), math.floor(CONFIG.ParryHoldMs), math.floor(CONFIG.ParryGapMs), math.floor(CONFIG.ParryBurstMs), math.floor(CONFIG.ParryRange)),
+        string.format("%s  •  Block %s  •  swings seen %d  •  parries detected %d", CONFIG.AutoParry and "ON" or "OFF", p.autoDown and "held" or "released", p.swings, p.parries),
         p.lastEnemy ~= "" and string.format("Last enemy attack: %s via %s", p.lastEnemy, p.lastVisual) or "No enemy attack visuals captured yet.",
     }
-    if p.calibrationSummary ~= "" then parryLines[#parryLines + 1] = "Calibration: " .. tostring(p.calibrationSummary) end
     for i = math.max(1, #p.recent - 2), #p.recent do parryLines[#parryLines + 1] = "  " .. p.recent[i] end
     FN.setStatusDesc("parry", State.ui.parryStatus, table.concat(parryLines, "\n"))
 
@@ -9708,7 +9591,7 @@ local function refreshStatus(force)
         mlines[#mlines + 1] = string.format("Debt policy: %s  •  reserve %d Yen", tostring(CONFIG.MissionDebtMode), math.floor(CONFIG.MissionPayReserve))
         mlines[#mlines + 1] = string.format("Auto-fight: %s  •  range %d  •  yield policy: %s%s",
             CONFIG.MissionAutoFight and "ON" or "OFF", math.floor(CONFIG.MissionFightRange), tostring(CONFIG.MissionYieldPolicy),
-            (CONFIG.MissionAutoFight and not CONFIG.AutoParry) and "  •  Auto-Parry is OFF" or "")
+            (CONFIG.MissionAutoFight and not CONFIG.AutoParry) and "  •  Auto-Block is OFF" or "")
     end
     if CONFIG.PhoneQuestsEnabled or State.phone.lastLabel ~= "" then
         mlines[#mlines + 1] = string.format("Phone quests: %s  •  last request: %s",
@@ -9978,7 +9861,7 @@ local function buildDiagnostics()
     add("UnderworldJob=%s", tostring(LocalPlayer:GetAttribute("UnderworldJob")))
     add("GuideNext=%s", tostring(LocalPlayer:GetAttribute("GuideNext")))
     add("Config=%s", HttpService:JSONEncode(configCopy()))
-    add("Parry: swings=%d bursts=%d parries=%d lastEnemy=%s lastVisual=%s", State.parry.swings, State.parry.bursts, State.parry.parries, State.parry.lastEnemy, State.parry.lastVisual)
+    add("Auto-block: %s held=%s swings=%d parries=%d lastEnemy=%s lastVisual=%s", CONFIG.AutoParry and "ON" or "OFF", tostring(State.parry.autoDown), State.parry.swings, State.parry.parries, State.parry.lastEnemy, State.parry.lastVisual)
     add("Farm: reason=%s target=%s hp=%s dist=%s", State.farm.reason, State.farm.targetName, tostring(State.farm.targetHP), tostring(State.farm.targetDist))
     add("Pickup: reason=%s count=%d last=%s", State.pickup.reason, State.pickup.count, State.pickup.lastPrompt)
     add("Mission: phase=%s status=%s", tostring(State.mission.phase), tostring(State.mission.status))
@@ -11018,25 +10901,6 @@ State.actions.bountyStatus = function()
     State.bounty.status = "Bounty status unavailable: " .. tostring(res)
     State.lastStatusRefresh = 0
     return false
-end
-
-State.actions.parryCalibrate = function(seconds)
-    seconds = clampf(tonumber(seconds) or 10, 5, 60)
-    if CONFIG.AutoParry ~= true then
-        State.parry.calibrationSummary = "Calibration needs Auto-Parry ON: enable Auto-Parry, let it run, then calibrate again."
-        log("Parry calibration skipped: Auto-Parry is OFF")
-        State.lastStatusRefresh = 0
-        return false
-    end
-    State.parry.calibratingUntil = os.clock() + seconds
-    State.parry.calibrateDuration = seconds
-    State.parry.calibrateSamples = {}
-    State.parry.calibrateStartParries = State.parry.parries or 0
-    State.parry.calibrateStartBursts = State.parry.bursts or 0
-    State.parry.calibrationSummary = string.format("Calibration running for %.0fs — stand near enemies and let them swing...", seconds)
-    log("Parry calibration started (%.0fs)", seconds)
-    State.lastStatusRefresh = 0
-    return true
 end
 
 State.actions.diagnostics = function(copyOnly)
