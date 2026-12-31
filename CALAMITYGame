@@ -21,7 +21,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.0"
+local APP_VERSION = "1.1.1"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -34,13 +34,173 @@ local UNDERMAP_TICK = 0.055
 -- and the mission worker both use it.
 local KAGEMURA_PIN = Vector3.new(415, 16.3, -2490.3)
 
--- Older copy cleanup (re-executing the URL should replace the previous hub).
-do
+-- ────────────────────────────────────────────────────────────────────────────
+-- Self-replace (NON-toggleable): executing this build ALWAYS removes the
+-- previous Field Kit first and leaves exactly one instance behind.
+--
+-- Live finding (2026-12-31 ~03:57 ET): WindUI's window:Destroy() only marks
+-- the window destroyed — its Frames stay in CoreGui.RobloxGui.WindUI.Window,
+-- so running a new build stacked a second GUI on the old one. Old workers
+-- could also re-add a listener after unload cleared State.conns. Both are
+-- handled here: every previous hub instance is unloaded, its worker threads
+-- are cancelled, its connections are disconnected, and residual Field Kit UI
+-- (WindUI frames + the ESP ScreenGui) is removed before this instance boots.
+-- There is no toggle and nothing to confirm.
+local REPLACED_PREVIOUS = 0
+
+local function cleanupFieldKitResidualGUIs()
+    -- ESP overlay (PlayerGui)
+    pcall(function()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if pg then
+            local esp = pg:FindFirstChild("CalamityFieldKitESP")
+            if esp then esp:Destroy() end
+        end
+    end)
+    -- WindUI frames: window:Destroy() leaves them behind, and every loadstring
+    -- creates its own WindUI ScreenGui. Identify ONLY Field Kit windows by
+    -- their own content so other WindUI users are left alone, then drop any
+    -- WindUI screen that has no frames left (an empty leftover from the old
+    -- instance). Live-verified: the old GUI stayed in CoreGui.RobloxGui.WindUI
+    -- after window:Destroy(), and a re-execution stacked a second WindUI.
+    pcall(function()
+        local cg = game:GetService("CoreGui")
+        local rg = cg:FindFirstChild("RobloxGui")
+        if not rg then return end
+        local screens = {}
+        for _, child in ipairs(rg:GetChildren()) do
+            if child.Name == "WindUI" and child:IsA("ScreenGui") then screens[#screens + 1] = child end
+        end
+        for _, wui in ipairs(screens) do
+            local wf = wui:FindFirstChild("Window")
+            if wf then
+                local doomed = {}
+                for _, frame in ipairs(wf:GetChildren()) do
+                    local ours, markers = false, 0
+                    for _, d in ipairs(frame:GetDescendants()) do
+                        if d:IsA("TextLabel") or d:IsA("TextButton") then
+                            local txt = tostring(d.Text)
+                            local low = string.lower(txt)
+                            if low:find("field kit", 1, true) or low:find("calamity", 1, true) then ours = true end
+                            if txt == "Field" or txt == "Combat" or txt == "Automation" or txt == "Zen'in" or txt == "Visuals" or txt == "Travel" then markers = markers + 1 end
+                        end
+                    end
+                    if ours or markers >= 3 then doomed[#doomed + 1] = frame end
+                end
+                for _, frame in ipairs(doomed) do
+                    pcall(function() frame:Destroy() end)
+                end
+            end
+            -- Drop the whole WindUI screen when nothing is left in it.
+            local wf2 = wui:FindFirstChild("Window")
+            local remaining = wf2 and #wf2:GetChildren() or 0
+            local others = 0
+            for _, d in ipairs(wui:GetChildren()) do
+                if d.Name ~= "Window" and #d:GetChildren() > 0 then others = others + 1 end
+            end
+            if remaining == 0 and others == 0 then
+                pcall(function() wui:Destroy() end)
+            end
+        end
+    end)
+end
+
+local function replacePreviousHubs()
     local okG, env = pcall(getgenv)
-    if okG and type(env) == "table" and env.CalamityGameHub and env.CalamityGameHub.actions and env.CalamityGameHub.actions.unload then
-        pcall(env.CalamityGameHub.actions.unload)
+    if not (okG and type(env) == "table") then env = nil end
+    local candidates, seen = {}, {}
+    local function add(v)
+        if type(v) ~= "table" or seen[v] then return end
+        if type(v.actions) == "table" and type(v.state) == "table" then
+            seen[v] = true
+            candidates[#candidates + 1] = v
+        end
+    end
+    if env then
+        for _, key in ipairs({ "CalamityGameHub", "CALAMITYGameHub", "CalamityHub", "CALAMITYFieldKit", "CalamityFieldKit" }) do
+            add(rawget(env, key))
+        end
+        -- Heuristic: catch a previous copy stored under any other name.
+        for _, v in pairs(env) do
+            if type(v) == "table" and type(v.actions) == "table" and type(v.config) == "table" and type(v.state) == "table" then
+                add(v)
+            end
+        end
+    end
+    local function forceClean(o)
+        local st = o.state
+        if type(st) ~= "table" then return end
+        pcall(function() st.running = false end)
+        pcall(function() st.booted = false end)
+        -- 1) Stop the old workers for good, so they cannot re-add listeners
+        --    after the connection table is cleared.
+        if type(st.threads) == "table" then
+            for _, th in pairs(st.threads) do
+                if th ~= nil then
+                    pcall(function() task.cancel(th) end)
+                    pcall(function() coroutine.close(th) end)
+                end
+            end
+            pcall(table.clear, st.threads)
+        end
+        -- 2) Disconnect connections (including any re-added while dying).
+        if type(st.conns) == "table" then
+            for _, c in pairs(st.conns) do
+                pcall(function()
+                    if typeof(c) == "RBXScriptConnection" then c:Disconnect() end
+                end)
+            end
+            pcall(table.clear, st.conns)
+        end
+        -- 3) UI references owned by the old state.
+        if type(st.ui) == "table" then
+            local w = st.ui.window
+            if w then
+                pcall(function() if type(w.Destroy) == "function" and not w.Destroyed then w:Destroy() end end)
+                pcall(function() if type(w.Close) == "function" and not w.Closed then w:Close() end end)
+            end
+            st.ui.window = nil
+        end
+        if type(st.esp) == "table" then
+            if st.esp.gui then pcall(function() st.esp.gui:Destroy() end) end
+            st.esp.gui = nil
+        end
+        if type(st.hover) == "table" then
+            pcall(function() st.hover.active = false end)
+            pcall(function() st.hover.returning = false end)
+        end
+    end
+    -- First pass: ask each old hub to unload itself (sends its optional
+    -- session summary and does its own cleanup).
+    for _, o in ipairs(candidates) do
+        REPLACED_PREVIOUS = REPLACED_PREVIOUS + 1
+        pcall(function()
+            if type(o.actions.unload) == "function" then o.actions.unload() end
+        end)
+    end
+    -- Let workers that were mid-iteration notice running=false, then force
+    -- clean: cancel threads, disconnect re-added connections, drop UI refs.
+    if REPLACED_PREVIOUS > 0 then task.wait(0.35) end
+    for _, o in ipairs(candidates) do forceClean(o) end
+    -- Always sweep leftovers: covers a previous hub that crashed or was
+    -- unloaded earlier, a legacy build with no unload(), or a window:Destroy()
+    -- that left its Frames behind.
+    cleanupFieldKitResidualGUIs()
+    if REPLACED_PREVIOUS > 0 then
+        task.wait(0.12)
+        for _, o in ipairs(candidates) do forceClean(o) end
+        cleanupFieldKitResidualGUIs()
+    end
+    -- Drop any environment key still pointing at a dead instance.
+    if env then
+        local dead = {}
+        for k, v in pairs(env) do
+            if type(v) == "table" and seen[v] then dead[#dead + 1] = k end
+        end
+        for _, k in ipairs(dead) do pcall(function() rawset(env, k, nil) end) end
     end
 end
+replacePreviousHubs()
 
 local function trim(s)
     return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
@@ -9796,7 +9956,8 @@ State.actions.panic = function(reason, forceRetreat)
 end
 
 State.actions.unload = function()
-    if not State.running and not State.booted then return end
+    if State.unloaded then return end
+    State.unloaded = true
     pcall(sendSessionSummary)
     State.running = false
     State.booted = false
@@ -9804,19 +9965,48 @@ State.actions.unload = function()
         if State.hover.active then State.actions.hoverRestoreBlocking() end
     end)
     releaseAllVirtual()
-    for _, conn in pairs(State.conns) do
-        pcall(function() conn:Disconnect() end)
+    -- Cancel this instance's workers first: otherwise a worker that was
+    -- mid-iteration can re-add a listener (stillThere/chant/espRender) after
+    -- the connection table below is cleared. Live-verified: 5 connections
+    -- survived the old unload because of exactly that.
+    local currentThread = coroutine.running()
+    for _, th in pairs(State.threads or {}) do
+        if th ~= nil and th ~= currentThread then
+            pcall(function() task.cancel(th) end)
+            pcall(function() coroutine.close(th) end)
+        end
     end
-    table.clear(State.conns)
-    if State.esp.gui then pcall(function() State.esp.gui:Destroy() end) end
+    local function dropConns()
+        for _, conn in pairs(State.conns) do
+            pcall(function()
+                if typeof(conn) == "RBXScriptConnection" then conn:Disconnect() end
+            end)
+        end
+        table.clear(State.conns)
+    end
+    dropConns()
+    if State.esp.gui then pcall(function() State.esp.gui:Destroy() end); State.esp.gui = nil end
     if State.ui.window then
         pcall(function()
-            if type(State.ui.window.Destroy) == "function" then State.ui.window:Destroy() end
+            if type(State.ui.window.Destroy) == "function" and not State.ui.window.Destroyed then State.ui.window:Destroy() end
+        end)
+        pcall(function()
+            if type(State.ui.window.Close) == "function" and not State.ui.window.Closed then State.ui.window:Close() end
         end)
     end
+    -- WindUI's Destroy() leaves the window Frames under RobloxGui.WindUI.Window;
+    -- remove OUR frames explicitly, then sweep once more after a short drain.
+    cleanupFieldKitResidualGUIs()
+    task.wait(0.15)
+    dropConns()
+    cleanupFieldKitResidualGUIs()
     local ok, env = pcall(getgenv)
-    if ok and type(env) == "table" and env.CalamityGameHub and env.CalamityGameHub.state == State then
-        env.CalamityGameHub = nil
+    if ok and type(env) == "table" then
+        local keys = {}
+        for k, v in pairs(env) do
+            if type(v) == "table" and v.state == State then keys[#keys + 1] = k end
+        end
+        for _, k in ipairs(keys) do pcall(function() env[k] = nil end) end
     end
     pcall(print, "[CalamityFieldKit] unloaded")
 end
@@ -9947,6 +10137,9 @@ local okInit, initErr = pcall(function()
     end)
     refreshStatus(true)
     log("All workers started")
+    if REPLACED_PREVIOUS > 0 then
+        log("Replaced %d previous Field Kit instance(s) — old GUI, workers and listeners removed", REPLACED_PREVIOUS)
+    end
 end)
 
 if not okInit then
