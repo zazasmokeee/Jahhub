@@ -9,6 +9,13 @@
 --
 -- This module does not call admin, purchase, gift or profile-write remotes.
 -- It uses the same VirtualKeys input path as the game's keyboard controls.
+--
+-- v1.1.2 (2026-12-31 ~05:25 ET) — two live fixes from the Jujutsu Tech run:
+--  * promptCache is now strong-keyed. It was weak-keyed and Roblox's GC emptied
+--    it after boot (live: cache count 0, Gojo's enabled StoryTalk prompt missing),
+--    so AutoGuide and every prompt-based helper lost prompts that still existed.
+--  * AutoGuide now watches the "Story" and "TutorialCaveTalk" dialogue GUIs, so
+--    Jujutsu Tech story NPCs (Gojo's StoryTalk) are driven to the end of the talk.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -21,7 +28,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.1"
+local APP_VERSION = "1.1.2"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -648,7 +655,10 @@ local State = {
     threads = {},
     logs = {},
     keysHeld = {},
-    promptCache = setmetatable({}, { __mode = "k" }),
+    -- Strong keys: a weak-keyed prompt cache is emptied by Roblox GC even while
+    -- the prompts are still parented in the workspace (live 2026-12-31 05:20 ET:
+    -- cache count 0 while Gojo's StoryTalk prompt was enabled 6 studs away).
+    promptCache = {},
     promptCacheBuilt = false,
     promptCooldown = setmetatable({}, { __mode = "k" }),
     moveLock = nil,
@@ -7686,7 +7696,7 @@ function FN.guideCurrentEntry()
     return list[1], nil
 end
 
-FN.GUIDE_TALK_GUIS = { "PlaceTalk", "KaisenTalk", "Standing", "MissionUI", "Dialogue" }
+FN.GUIDE_TALK_GUIS = { "PlaceTalk", "KaisenTalk", "Standing", "MissionUI", "Dialogue", "Story", "TutorialCaveTalk" }
 
 function FN.tapKeyCode(key, hold)
     local k = key
