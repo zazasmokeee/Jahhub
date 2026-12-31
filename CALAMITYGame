@@ -28,7 +28,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.5"
+local APP_VERSION = "1.1.6"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7847,6 +7847,22 @@ function FN.guideDriveDialogue(entry, now)
                 patterns = { "get work", "work", "job", "errand", "task", "contract", "accept", "i'll", "i will", "i can", "can do", "do it", "deal", "alright", "ok", "okay", "yes", "sure", "continue", "next", "ask", "hello", "talk" }
             else
                 patterns = { "accept", "take", "examine", "help", "i'll", "i will", "i can", "can do", "do it", "deal", "alright", "yes", "sure", "okay", "ok", "agree", "continue", "next", "talk", "ask", "look" }
+                -- v1.1.6: live 06:42 the Grade-3 vouch step offered "Would you vouch for me?"
+                -- but the generic "ask" pattern picked "Ask around" first, the vouch never
+                -- happened and the dialogue closed on its submenu. Match the guide step's own
+                -- words before the generic safe list.
+                local stepWords = string.lower(tostring(entry and entry.Text or "") .. " " .. tostring(entry and entry.Sub or "") .. " " .. tostring(entry and entry.Id or ""))
+                local lead = {}
+                if stepWords:find("vouch", 1, true) then lead[#lead + 1] = "vouch" end
+                if stepWords:find("grade", 1, true) then lead[#lead + 1] = "grade" end
+                if stepWords:find("quest", 1, true) or stepWords:find("could use a hand", 1, true) or stepWords:find("offer", 1, true) then
+                    lead[#lead + 1] = "help"
+                    lead[#lead + 1] = "accept"
+                    lead[#lead + 1] = "hand"
+                end
+                for i = #lead, 1, -1 do
+                    table.insert(patterns, 1, lead[i])
+                end
             end
             local avoid = { "owe", "pay ", "debt", "rob", "inn", "school", "storm", "hunt", "kill", "attack", "fight", "execute", "spare", "loot", "provoke", "leave", "goodbye", "forget", "never mind", "not now", "here's what", "i'm out", "i am out" }
             local chosen = nil
