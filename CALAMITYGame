@@ -28,7 +28,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.2"
+local APP_VERSION = "1.1.3"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -3980,6 +3980,8 @@ local function triggerPickupPrompt(prompt)
         if prompt.Parent and prompt.Enabled and prompt:IsDescendantOf(workspace) and typeof(fireproximityprompt) == "function" then
             -- Final safety re-check: never fire a shop/bank/talk prompt through the pickup path.
             if prompt:GetAttribute("BankPrompt") ~= nil or prompt:GetAttribute("PlaceTalk") ~= nil or prompt:GetAttribute("KaisenPrompt") == true then return end
+            local bag = prompt:FindFirstAncestorWhichIsA("Model")
+            if bag and bag:GetAttribute("Looted") == true then return end
             pcall(fireproximityprompt, prompt)
             State.promptCooldown[prompt] = os.clock() + 1.0
         end
@@ -4089,6 +4091,14 @@ local function pickupSweep(radius, includeMission)
                     ok = false
                     State.pickup.lastSkip = string.format("%s — %s", FN.pickupLabel(prompt), why)
                 end
+            end
+            if ok then
+                -- Loot bags keep their prompt enabled while the open/loot animation
+                -- plays (live 05:46: the Backpack was re-selected ~2s after it was
+                -- first emptied, count 3 for two bags). Once the bag reports Looted,
+                -- never select it again.
+                local bag = prompt:FindFirstAncestorWhichIsA("Model")
+                if bag and bag:GetAttribute("Looted") == true then ok = false end
             end
             if ok then
                 local pos = promptPos(prompt)
@@ -5103,33 +5113,68 @@ local function findMissionPrompt(pin, playerPos, radius)
     return best, bestDist
 end
 
+-- Answer/decline a Jujutsu Tech mission call through the game's own call path.
+-- Live 05:52 (v1.1.2): the hub fired MissionAction("answer") straight at the server
+-- every second for 42s+ but the client-side call never changed state: MissionCall
+-- stayed "ringing", the phone kept ringing and the mission never started. The
+-- client's Missions LocalScript only moves to "talking" and plays the call lines
+-- from its yes() function, which the phone's Answer button reaches through the
+-- PlayerScripts.Missions.CallAction BindableEvent. Fire that instead, falling back
+-- to the visible Answer/Decline button and only then to the raw remote.
+local function missionCallAction(action)
+    local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+    local missions = ps and ps:FindFirstChild("Missions")
+    local bindable = missions and missions:FindFirstChild("CallAction")
+    if bindable and bindable:IsA("BindableEvent") then
+        local ok = pcall(function() bindable:Fire(action) end)
+        if ok then return "CallAction" end
+    end
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    local phone = pg and pg:FindFirstChild("Phone")
+    local screen = phone and phone.Root and phone.Root.Device and phone.Root.Device.Screen
+    local call = screen and screen:FindFirstChild("Call")
+    if call and call.Visible then
+        local button = call:FindFirstChild(action == "answer" and "AnswerHit" or "DeclineHit")
+        if button and button.Visible and fireButton(button) then return "Answer button" end
+    end
+    if API.MissionAction then
+        local ok = pcall(function() API.MissionAction:FireServer(action) end)
+        if ok then return "raw MissionAction remote" end
+    end
+    return nil
+end
+
 local function handleMissionCallState(now)
     local callState = LocalPlayer:GetAttribute("MissionCall")
     if callState ~= State.mission.lastCallState then
         State.mission.lastCallState = callState
         if callState == "ringing" then
             State.mission.callAnsweredAt = 0
+            State.mission.callAnswerMode = nil
         end
     end
     if not (CONFIG.AutoMission and CONFIG.MissionAutoCalls) then return end
     if callState == "ringing" then
         if now - State.mission.lastCallActionAt > 1.0 then
-            pcall(function()
-                if API.MissionAction then API.MissionAction:FireServer("answer") end
-            end)
+            local mode = missionCallAction("answer")
             State.mission.lastCallActionAt = now
             State.mission.callAnsweredAt = now
-            addParryRecent("MissionCall answer")
+            if mode then
+                if State.mission.callAnswerMode ~= mode then
+                    State.mission.callAnswerMode = mode
+                    log("Mission call: answered via %s", tostring(mode))
+                end
+                addParryRecent("MissionCall answer via " .. tostring(mode))
+            else
+                addParryRecent("MissionCall answer failed: no CallAction/button/remote")
+            end
         end
     elseif callState == "talking" then
+        -- The game's call dialogue advances its own lines and sends
+        -- MissionAction("go") when they finish (Missions LocalScript nextLine()).
+        -- Do NOT send an early "go" here: live 05:53 the call UI showed ON THE LINE
+        -- for several seconds while the lines played, and the client owns "go".
         if State.mission.callAnsweredAt == 0 then State.mission.callAnsweredAt = now end
-        if now - State.mission.callAnsweredAt > 1.2 and now - State.mission.lastCallActionAt > 2.5 then
-            pcall(function()
-                if API.MissionAction then API.MissionAction:FireServer("go") end
-            end)
-            State.mission.lastCallActionAt = now
-            addParryRecent("MissionCall go")
-        end
     end
 end
 
