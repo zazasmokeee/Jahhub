@@ -19,6 +19,7 @@ local APP_NAME = "CALAMITY — Sorcerer's Ledger"
 local APP_VERSION = "1.0.0"
 local CONFIG_FILE = "CalamityHub_options.json"
 local TOGGLE_KEY = Enum.KeyCode.RightShift
+local MENU_PLACE_ID = 113191753203169
 
 -- Local UI coordinate space. UIScale adapts it to the viewport.
 local W, H = 1000, 660
@@ -5716,50 +5717,10 @@ end
 -- ---------------------------------------------------------------------------
 
 function Hub.showFatal(message)
-    pcall(Chrome.destroyExisting)
-    local parent = Chrome.getParent()
-    local sg = Instance.new("ScreenGui")
-    sg.Name = "CalamityHub_UI"
-    sg.ResetOnSpawn = false
-    sg.IgnoreGuiInset = true
-    sg.DisplayOrder = 100000
-    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    local ok = pcall(function() sg.Parent = parent end)
-    if not ok then sg.Parent = LocalPlayer:WaitForChild("PlayerGui") end
-    local box = Instance.new("Frame")
-    box.Size = UDim2.fromOffset(560, 180)
-    box.Position = UDim2.new(0.5, -280, 0.5, -90)
-    box.BackgroundColor3 = C.panel
-    box.BorderSizePixel = 0
-    UI.corner(box, 12)
-    UI.stroke(box, C.red, 1, 0.4)
-    box.Parent = sg
-    UI.label(box, {
-        text = "CALAMITY — Sorcerer's Ledger",
-        pos = UDim2.fromOffset(20, 16),
-        size = UDim2.fromOffset(520, 20),
-        textSize = 14,
-        font = FONT_BOLD,
-        color = C.gold,
-    })
-    UI.label(box, {
-        text = "The hub hit an error while loading:",
-        pos = UDim2.fromOffset(20, 48),
-        size = UDim2.fromOffset(520, 16),
-        textSize = 10,
-        font = FONT_MED,
-        color = C.dim,
-    })
-    UI.label(box, {
-        text = tostring(message),
-        pos = UDim2.fromOffset(20, 68),
-        size = UDim2.fromOffset(520, 88),
-        textSize = 10,
-        font = FONT,
-        color = C.soft,
-        wrap = true,
-        lineHeight = 1.08,
-    })
+    -- Never block the screen with a fatal modal. Boot problems are logged to
+    -- CalamityHub_boot_error.txt and the planner retries silently while it is
+    -- in the CALAMITY main menu. (The old "hub hit an error" popup was removed.)
+    log("boot error (silent): %s", tostring(message))
 end
 
 local function bootHub()
@@ -5833,16 +5794,40 @@ function Hub.start()
         pcall(old.destroy)
     end
     env.CalamityHub = Hub
-    local ok, err = pcall(bootHub)
-    if not ok then
+    -- Remove any old planner window or legacy fatal popup first. This also
+    -- clears an error dialog left behind by a previous injection.
+    pcall(Chrome.destroyExisting)
+    App.bootError = nil
+    App.booted = false
+    if game.PlaceId ~= MENU_PLACE_ID then
+        App.bootError = "Sorcerer's Ledger only runs in the CALAMITY main menu (place " .. tostring(MENU_PLACE_ID) .. ")."
+        log("planner skipped outside the main menu (PlaceId=%s)", tostring(game.PlaceId))
+        return Hub
+    end
+    local attempts = 0
+    local function tryBoot()
+        if not env.CalamityHub or env.CalamityHub ~= Hub or App.booted then return end
+        local ok, err = pcall(bootHub)
+        if ok then return end
         App.bootError = tostring(err)
         App.booted = false
-        log("boot error: %s", App.bootError)
+        App.running = false
+        pcall(Chrome.destroyExisting)
+        log("boot failed (silent retry %d): %s", attempts, App.bootError)
         if type(writefile) == "function" then
             pcall(writefile, "CalamityHub_boot_error.txt", tostring(App.bootError))
         end
-        pcall(Hub.showFatal, App.bootError)
-    elseif env.CALAMITY_HUB_START_HIDDEN == true then
+        attempts = attempts + 1
+        if attempts <= 8 then
+            task.delay(1.5, function()
+                if env.CalamityHub == Hub and not App.booted and game.PlaceId == MENU_PLACE_ID then
+                    tryBoot()
+                end
+            end)
+        end
+    end
+    tryBoot()
+    if App.booted and env.CALAMITY_HUB_START_HIDDEN == true then
         Actions.hide()
     end
     return Hub

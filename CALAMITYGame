@@ -1,0 +1,3291 @@
+--!nocheck
+-- CALAMITY [RELEASE] — Field Kit (WindUI gameplay hub)
+-- Auto-pickup, player/curse ESP, reactive auto-parry, curse farming, Kagemura
+-- work automation, unanchored step travel and an experimental under-map hover.
+--
+-- SAFETY: every automation toggle starts OFF in every session. On a perma
+-- character the default low-HP stop (40 HP) disables Auto-Farm and Auto-Mission,
+-- and losing a life disables all automation. Read the Field tab before enabling.
+--
+-- This module does not call admin, purchase, gift or profile-write remotes.
+-- It uses the same VirtualKeys input path as the game's keyboard controls.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local CollectionService = game:GetService("CollectionService")
+local LocalPlayer = Players.LocalPlayer
+
+local APP_NAME = "CALAMITY — Field Kit"
+local APP_VERSION = "1.0.0"
+local OPTIONS_FILE = "CalamityGameHub_options.json"
+local LOG_FILE = "CalamityGameHub.log"
+local DIAG_FILE = "CalamityGameHub_diag.txt"
+local GAMEPLAY_PLACE_IDS = { [92364864530407] = true, [106602008843053] = true }
+local IS_GAMEPLAY = GAMEPLAY_PLACE_IDS[game.PlaceId] == true
+local PANIC_KEY = Enum.KeyCode.F9
+local UNDERMAP_RETURN_STEP = 22
+local UNDERMAP_TICK = 0.055
+
+-- Older copy cleanup (re-executing the URL should replace the previous hub).
+do
+    local okG, env = pcall(getgenv)
+    if okG and type(env) == "table" and env.CalamityGameHub and env.CalamityGameHub.actions and env.CalamityGameHub.actions.unload then
+        pcall(env.CalamityGameHub.actions.unload)
+    end
+end
+
+local function trim(s)
+    return (tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function clampf(v, lo, hi)
+    v = tonumber(v) or lo
+    if v ~= v then v = lo end
+    return math.max(lo, math.min(hi, v))
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Configuration
+-- ────────────────────────────────────────────────────────────────────────────
+
+local DEFAULT_CONFIG = {
+    -- ESP
+    EspPlayers = false,
+    EspCurses = false,
+    EspNPCs = false,
+    EspPickups = false,
+    EspMission = false,
+    EspShowLocal = false,
+    EspHealth = true,
+    EspDistance = true,
+    EspRange = 350,
+    EspMaxTargets = 70,
+
+    -- Combat
+    AutoParry = false,
+    ParryRange = 18,
+    ParryBurstMs = 720,
+    ParryHoldMs = 45,
+    ParryGapMs = 45,
+    ParryUseIndicator = true,
+    AutoFarm = false,
+    FarmTargets = "curses", -- "curses" | "both"
+    FarmRange = 130,
+    FarmEngage = 7,
+    AttackInterval = 0.36,
+    FarmStepSize = 20,
+    FarmStepDelay = 0.16,
+    FarmUseCritical = false,
+    FarmCritInterval = 4,
+    FarmLowHPStop = true,
+    FarmLowHP = 40,
+
+    -- Automation
+    AutoPickup = false,
+    PickupRange = 26,
+    PickupCorpses = false,
+    PickupHeads = false,
+    AutoMission = false,
+    MissionAutoStart = true,
+    MissionDebtMode = "collect", -- "collect" | "collect_pay" | "pay"
+    MissionPayReserve = 150,
+    MissionAutoCalls = true,
+
+    -- Travel
+    TravelStep = 20,
+    TravelDelay = 0.16,
+    UnderMapHover = false,
+    UnderMapDepth = -20,
+    UnderMapSpeed = 90,
+
+    -- General
+    UIScale = 100,
+    VerboseLog = false,
+}
+
+local AUTOMATION_KEYS = {
+    "AutoParry", "AutoFarm", "AutoPickup", "AutoMission", "UnderMapHover",
+}
+
+local CONFIG = {}
+for k, v in pairs(DEFAULT_CONFIG) do CONFIG[k] = v end
+
+local function sanitizedConfigCopy()
+    local copy = {}
+    for k, v in pairs(CONFIG) do copy[k] = v end
+    for _, k in ipairs(AUTOMATION_KEYS) do copy[k] = false end
+    return copy
+end
+
+local function saveConfig()
+    if typeof(writefile) ~= "function" then return false end
+    local ok = pcall(writefile, OPTIONS_FILE, HttpService:JSONEncode(sanitizedConfigCopy()))
+    return ok
+end
+
+local function loadConfig()
+    if typeof(isfile) ~= "function" or typeof(readfile) ~= "function" then return end
+    local ok, exists = pcall(isfile, OPTIONS_FILE)
+    if not ok or not exists then return end
+    local okR, raw = pcall(readfile, OPTIONS_FILE)
+    if not okR or type(raw) ~= "string" or raw == "" then return end
+    local okD, saved = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not okD or type(saved) ~= "table" then return end
+    for k, v in pairs(saved) do
+        if DEFAULT_CONFIG[k] ~= nil and type(v) == type(DEFAULT_CONFIG[k]) then
+            if type(v) == "number" then
+                if v == v and v ~= math.huge and v ~= -math.huge then CONFIG[k] = v end
+            elseif type(v) == "string" then
+                CONFIG[k] = tostring(v):sub(1, 64)
+            else
+                CONFIG[k] = v
+            end
+        end
+    end
+end
+
+loadConfig()
+for _, k in ipairs(AUTOMATION_KEYS) do CONFIG[k] = false end
+CONFIG.UIScale = clampf(CONFIG.UIScale, 70, 140)
+CONFIG.EspRange = clampf(CONFIG.EspRange, 30, 1000)
+CONFIG.EspMaxTargets = clampf(CONFIG.EspMaxTargets, 10, 160)
+CONFIG.ParryRange = clampf(CONFIG.ParryRange, 6, 60)
+CONFIG.ParryBurstMs = clampf(CONFIG.ParryBurstMs, 150, 1500)
+CONFIG.ParryHoldMs = clampf(CONFIG.ParryHoldMs, 25, 150)
+CONFIG.ParryGapMs = clampf(CONFIG.ParryGapMs, 20, 150)
+CONFIG.FarmRange = clampf(CONFIG.FarmRange, 20, 400)
+CONFIG.FarmEngage = clampf(CONFIG.FarmEngage, 4, 14)
+CONFIG.AttackInterval = clampf(CONFIG.AttackInterval, 0.2, 1.2)
+CONFIG.FarmStepSize = clampf(CONFIG.FarmStepSize, 10, 32)
+CONFIG.FarmStepDelay = clampf(CONFIG.FarmStepDelay, 0.12, 0.4)
+CONFIG.FarmCritInterval = clampf(CONFIG.FarmCritInterval, 1.5, 15)
+CONFIG.FarmLowHP = clampf(CONFIG.FarmLowHP, 10, 90)
+CONFIG.PickupRange = clampf(CONFIG.PickupRange, 6, 70)
+CONFIG.MissionPayReserve = clampf(CONFIG.MissionPayReserve, 0, 100000)
+CONFIG.TravelStep = clampf(CONFIG.TravelStep, 10, 32)
+CONFIG.TravelDelay = clampf(CONFIG.TravelDelay, 0.12, 0.4)
+CONFIG.UnderMapDepth = clampf(CONFIG.UnderMapDepth, -120, 0)
+CONFIG.UnderMapSpeed = clampf(CONFIG.UnderMapSpeed, 20, 220)
+saveConfig()
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Shared state
+-- ────────────────────────────────────────────────────────────────────────────
+
+local State = {
+    running = true,
+    booted = false,
+    startedAt = os.clock(),
+    uiSyncing = false,
+    ui = {},
+    conns = {},
+    threads = {},
+    logs = {},
+    keysHeld = {},
+    promptCache = setmetatable({}, { __mode = "k" }),
+    promptCacheBuilt = false,
+    promptCooldown = setmetatable({}, { __mode = "k" }),
+    moveLock = nil,
+    lastStatusRefresh = 0,
+    lastLives = tonumber(LocalPlayer:GetAttribute("Lives")),
+    lastLifeLossAt = 0,
+    lastPanic = "",
+    parry = {
+        swings = 0,
+        bursts = 0,
+        parries = 0,
+        lastSwingAt = 0,
+        lastEnemy = "",
+        lastVisual = "",
+        burstUntil = 0,
+        autoDown = false,
+        nextPressAt = 0,
+        releaseAt = 0,
+        recent = {},
+    },
+    farm = {
+        target = nil,
+        targetName = "",
+        targetHP = 0,
+        targetDist = 0,
+        reason = "Off",
+        nextMoveAt = 0,
+        nextAttackAt = 0,
+        nextCritAt = 0,
+        lastAttackAt = 0,
+    },
+    pickup = {
+        count = 0,
+        lastPrompt = "",
+        lastAt = 0,
+        reason = "Off",
+    },
+    mission = {
+        lastStartAt = 0,
+        lastPromptAt = 0,
+        lastChoiceAt = 0,
+        lastDialogAdvanceAt = 0,
+        lastCallActionAt = 0,
+        callAnsweredAt = 0,
+        lastCallState = nil,
+        lastJobTitle = nil,
+        status = "Off",
+        objective = "",
+        job = nil,
+        targetModel = nil,
+        targetName = "",
+        targetDist = 0,
+        thinkAt = 0,
+        waitUntil = 0,
+        lastProgressAt = 0,
+        lastSeenJobAt = 0,
+        settleUntil = 0,
+        phase = "idle",
+        fieldHold = false,
+        targetWasSeen = false,
+        nextWorkAt = 0,
+        dismissStartedAt = 0,
+    },
+    hover = {
+        active = false,
+        surface = nil,
+        pos = nil,
+        lastStep = 0,
+        lastYawPos = nil,
+    },
+    esp = {
+        entries = {},
+        lastCount = 0,
+        lastUpdate = 0,
+        enabled = false,
+    },
+}
+
+local function log(fmt, ...)
+    local ok, msg = pcall(string.format, fmt, ...)
+    if not ok then msg = tostring(fmt) end
+    local line = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(msg))
+    State.logs[#State.logs + 1] = line
+    if #State.logs > 260 then table.remove(State.logs, 1) end
+    if CONFIG.VerboseLog then pcall(print, "[CalamityFieldKit] " .. tostring(msg)) end
+    if typeof(writefile) == "function" then
+        pcall(writefile, LOG_FILE, table.concat(State.logs, "\n"))
+    end
+end
+
+local function setOption(key, value)
+    if DEFAULT_CONFIG[key] == nil then return end
+    if type(DEFAULT_CONFIG[key]) == "number" then
+        value = tonumber(value) or DEFAULT_CONFIG[key]
+    elseif type(DEFAULT_CONFIG[key]) == "boolean" then
+        value = value == true
+    elseif type(DEFAULT_CONFIG[key]) == "string" then
+        value = tostring(value)
+    end
+    CONFIG[key] = value
+    saveConfig()
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Runtime API lookup (all optional; failures are surfaced, never fatal)
+-- ────────────────────────────────────────────────────────────────────────────
+
+local API = {
+    VirtualKeys = nil,
+    VisualPacket = nil,
+    Standing = nil,
+    StandingRemote = nil,
+    KaisenTalk = nil,
+    MissionAction = nil,
+    UnderworldJobSignal = nil,
+}
+
+local function ensureApi()
+    if not API.VirtualKeys then
+        local ok, mod = pcall(function()
+            return require(ReplicatedStorage.Utilities.Enums:WaitForChild("VirtualKeys", 10))
+        end)
+        if ok and type(mod) == "table" then API.VirtualKeys = mod end
+    end
+    if not API.VisualPacket then
+        local ok, mod = pcall(function()
+            return require(ReplicatedStorage.Networking.Packets:WaitForChild("VisualPacket", 10))
+        end)
+        if ok and type(mod) == "table" then API.VisualPacket = mod end
+    end
+    if not API.Standing then
+        local ok, mod = pcall(function()
+            return require(ReplicatedStorage.Titan:WaitForChild("Standing", 10))
+        end)
+        if ok and type(mod) == "table" then API.Standing = mod end
+    end
+    if not API.StandingRemote then
+        local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+        API.StandingRemote = rem and rem:FindFirstChild("Standing")
+        API.KaisenTalk = rem and rem:FindFirstChild("KaisenTalk")
+        API.MissionAction = rem and rem:FindFirstChild("MissionAction")
+    end
+end
+
+local function getChar()
+    local ch = LocalPlayer.Character
+    if not ch or not ch.Parent then return nil end
+    local root = ch:FindFirstChild("HumanoidRootPart")
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    if not root or not hum then return nil end
+    return ch, root, hum
+end
+
+local function getHP()
+    local _, _, hum = getChar()
+    return hum and hum.Health or nil
+end
+
+local function getYen()
+    return tonumber(LocalPlayer:GetAttribute("Yen")) or 0
+end
+
+local function decodeJson(raw)
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local ok, value = pcall(HttpService.JSONDecode, HttpService, raw)
+    if ok and type(value) == "table" then return value end
+    return nil
+end
+
+local function getJob()
+    local job = decodeJson(LocalPlayer:GetAttribute("UnderworldJob"))
+    if job and type(job.Pin) == "table" then
+        local x, y, z = tonumber(job.Pin[1]), tonumber(job.Pin[2]), tonumber(job.Pin[3])
+        if x and y and z then
+            job.PinVector = Vector3.new(x, y, z)
+        end
+    end
+    return job
+end
+
+local function getGuide()
+    local list = decodeJson(LocalPlayer:GetAttribute("GuideNext"))
+    if type(list) == "table" then return list end
+    return {}
+end
+
+local function jobRemaining(job)
+    local ends = job and tonumber(job.Ends)
+    if not ends then return nil end
+    return ends - os.time()
+end
+
+local function jobRowsText(job)
+    if not job or type(job.Rows) ~= "table" then return "" end
+    local parts = {}
+    for i, row in ipairs(job.Rows) do
+        local done = type(row) == "table" and row.Done == true
+        parts[#parts + 1] = string.format("%s %s", done and "[x]" or "[ ]", tostring(type(row) == "table" and row.Text or row))
+        if i >= 5 then break end
+    end
+    return table.concat(parts, "  ")
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Model / prompt helpers
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function entityRoot(model)
+    if typeof(model) ~= "Instance" then return nil end
+    if model:IsA("BasePart") then return model end
+    if not model:IsA("Model") then return nil end
+    local r = model:FindFirstChild("HumanoidRootPart")
+    if r and r:IsA("BasePart") then return r end
+    local p = model.PrimaryPart
+    if p and p:IsA("BasePart") then return p end
+    r = model:FindFirstChild("Head") or model:FindFirstChild("Torso") or model:FindFirstChild("UpperTorso")
+    if r and r:IsA("BasePart") then return r end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") and not d:IsA("Accessory") then return d end
+    end
+    return nil
+end
+
+local function entityPos(model)
+    local root = entityRoot(model)
+    if root then return root.Position end
+    if typeof(model) == "Instance" and model:IsA("Model") then
+        local ok, pivot = pcall(function() return model:GetPivot().Position end)
+        if ok and typeof(pivot) == "Vector3" then return pivot end
+    end
+    return nil
+end
+
+local function isCurse(model)
+    if typeof(model) ~= "Instance" or not model:IsA("Model") then return false end
+    return model:GetAttribute("Curse") == true
+        or model:GetAttribute("Faction") == "Curse"
+        or model:GetAttribute("CurseName") ~= nil
+end
+
+local function isKaisen(model)
+    if typeof(model) ~= "Instance" or not model:IsA("Model") then return false end
+    return model:GetAttribute("Faction") == "Kaisen" or model:GetAttribute("Kaisen") ~= nil
+end
+
+local function isPlayerCharacter(model)
+    if typeof(model) ~= "Instance" then return false end
+    return Players:GetPlayerFromCharacter(model) ~= nil
+end
+
+local function humanoidOf(model)
+    if typeof(model) ~= "Instance" then return nil end
+    if model:IsA("Model") then return model:FindFirstChildOfClass("Humanoid") end
+    return nil
+end
+
+local function promptPos(prompt)
+    if typeof(prompt) ~= "Instance" then return nil end
+    local parent = prompt.Parent
+    if parent and parent:IsA("Attachment") then return parent.WorldPosition end
+    if parent and parent:IsA("BasePart") then return parent.Position end
+    local model = prompt:FindFirstAncestorWhichIsA("Model")
+    if model then return entityPos(model) end
+    return nil
+end
+
+local function isPromptWhitelisted(prompt)
+    if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then return false end
+    if prompt.Enabled ~= true then return false end
+    local path = prompt:GetFullName()
+    -- The live game flags many ordinary world prompts (stalls, NPC talk, ice
+    -- gathering) with LootPrompt=true. Never treat LootPrompt alone as loot.
+    if prompt:GetAttribute("BankPrompt") ~= nil then return false end
+    if prompt:GetAttribute("KaisenLoot") ~= nil then return CONFIG.PickupCorpses == true end
+    if prompt:GetAttribute("SeveredHead") ~= nil then return CONFIG.PickupHeads == true end
+    if prompt:GetAttribute("PlaceTalk") ~= nil or prompt:GetAttribute("KaisenPrompt") == true then return false end
+    if path:find("^Workspace%.Dropped%.") or path:find("^Workspace%.CursedOrbs%.")
+        or path:find("^Workspace%.HealthPacks%.") or path:find("^Workspace%.Threads%.")
+        or path:find("^Workspace%.MissionDropOffs%.") or path:find("^Workspace%.InventoryCurses%.")
+        or path:find("^Workspace%.ClanWork%.") or path:find("^Workspace%.StandingThings%.")
+        or path:find("^Workspace%.World%.Dropped%.") or path:find("^Workspace%.World%.Debris%.") then
+        return true
+    end
+    local model = prompt:FindFirstAncestorWhichIsA("Model")
+    if model then
+        if CollectionService:HasTag(model, "LootBag") or CollectionService:HasTag(model, "Dropped") or CollectionService:HasTag(model, "Loot") then
+            return true
+        end
+        local dropped = model:GetAttribute("Dropped")
+        if dropped ~= nil and dropped ~= false then return true end
+        if model:GetAttribute("LootBag") == true or model:GetAttribute("Lootable") == true or model:GetAttribute("Pickup") == true then return true end
+        local forPlayer = model:GetAttribute("For")
+        if forPlayer ~= nil and model:GetAttribute("Looted") ~= true then return true end
+    end
+    local name = string.lower(tostring(prompt.Name))
+    if name:find("loot", 1, true) or name:find("itempickup", 1, true) or name:find("droppickup", 1, true)
+        or name:find("cursedorb", 1, true) or name:find("healthpack", 1, true) or name:find("threadpickup", 1, true) then
+        return true
+    end
+    return false
+end
+
+local function getPromptCache()
+    if not State.promptCacheBuilt then
+        State.promptCacheBuilt = true
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") then State.promptCache[d] = true end
+        end
+    end
+    return State.promptCache
+end
+
+local function allNearbyPickups(rootPos, maxDist)
+    local out = {}
+    if not rootPos then return out end
+    local cache = getPromptCache()
+    for prompt in pairs(cache) do
+        if prompt.Parent and prompt.Enabled and isPromptWhitelisted(prompt) then
+            local pos = promptPos(prompt)
+            if pos then
+                local d = (pos - rootPos).Magnitude
+                if d <= maxDist then
+                    out[#out + 1] = { prompt = prompt, pos = pos, dist = d }
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    return out
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Executor helpers (all have non-executor fallbacks)
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function fireButton(button)
+    if typeof(button) ~= "Instance" then return false end
+    if typeof(firesignal) == "function" then
+        local ok = pcall(firesignal, button.Activated)
+        if ok then return true end
+    end
+    local pos = button.AbsolutePosition
+    local size = button.AbsoluteSize
+    if typeof(mousemoveabs) == "function" and typeof(mouse1click) == "function" then
+        local ok = pcall(function()
+            mousemoveabs(pos.X + size.X / 2, pos.Y + size.Y / 2)
+        end)
+        if ok then
+            task.wait(0.05)
+            return pcall(mouse1click)
+        end
+    end
+    return false
+end
+
+local function pulsePrompt(prompt, hold)
+    if typeof(prompt) ~= "Instance" then return false end
+    hold = clampf(hold or prompt.HoldDuration or 0, 0, 1.0)
+    local ok = pcall(function() prompt:InputHoldBegin() end)
+    if not ok then return false end
+    task.delay(hold + 0.12, function()
+        pcall(function() prompt:InputHoldEnd() end)
+    end)
+    return true
+end
+
+local function firePromptHelper(prompt)
+    if typeof(fireproximityprompt) == "function" then
+        return pcall(fireproximityprompt, prompt)
+    end
+    return false
+end
+
+local function effectiveVisible(inst)
+    if typeof(inst) ~= "Instance" then return false end
+    local p = inst
+    while p do
+        if p:IsA("ScreenGui") then return p.Enabled == true end
+        if p:IsA("GuiObject") then
+            if p.Visible ~= true then return false end
+        end
+        if p == LocalPlayer then break end
+        p = p.Parent
+    end
+    return true
+end
+
+local function visibleText(inst)
+    if typeof(inst) ~= "Instance" then return "" end
+    local t = inst:IsA("TextLabel") and inst.Text or ""
+    return trim(t)
+end
+
+-- Read the MissionUI dialogue used by both Kaisen NPCs and Kagemura.
+-- Returns nil when no dialogue is visibly open.
+local function readDialogue(guiName)
+    local gui = LocalPlayer:FindFirstChild("PlayerGui")
+    gui = gui and gui:FindFirstChild(guiName or "KaisenTalk")
+    if not gui then return nil end
+    local info = { gui = gui, labels = {}, choices = {}, advance = nil, open = false, text = "" }
+    local labelsByText = {}
+    local wordLabels = {}
+    for _, d in ipairs(gui:GetDescendants()) do
+        if d:IsA("TextLabel") and effectiveVisible(d) then
+            local txt = trim(d.Text)
+            if txt ~= "" then
+                info.labels[#info.labels + 1] = { name = d.Name, text = txt }
+                if d.Name == "Line" or d.Name == "Text" or d.Name == "Word" then
+                    labelsByText[#labelsByText + 1] = txt
+                end
+                if d.Name == "Word" and d.AbsoluteSize.X > 0 then
+                    wordLabels[#wordLabels + 1] = {
+                        text = txt,
+                        x = d.AbsolutePosition.X + d.AbsoluteSize.X / 2,
+                        y = d.AbsolutePosition.Y + d.AbsoluteSize.Y / 2,
+                    }
+                end
+            end
+        end
+    end
+    for _, d in ipairs(gui:GetDescendants()) do
+        if d:IsA("TextButton") and effectiveVisible(d) then
+            if d.Name == "Pick" then
+                local word = ""
+                local bx = d.AbsolutePosition.X + d.AbsoluteSize.X / 2
+                local by = d.AbsolutePosition.Y + d.AbsoluteSize.Y / 2
+                local bestScore = math.huge
+                for _, w in ipairs(wordLabels) do
+                    local dy = math.abs(w.y - by)
+                    -- The Word label is on the same row as its Pick button.
+                    local score = dy * 4 + math.abs(w.x - bx) * 0.08
+                    if score < bestScore and dy <= 30 then
+                        bestScore = score
+                        word = w.text
+                    end
+                end
+                if word == "" then
+                    for _, c in ipairs(d:GetDescendants()) do
+                        if c:IsA("TextLabel") and effectiveVisible(c) and trim(c.Text) ~= "" then
+                            word = trim(c.Text)
+                            break
+                        end
+                    end
+                end
+                if word ~= "" then
+                    info.choices[#info.choices + 1] = { button = d, text = word }
+                end
+            elseif d.Name == "Button" and d.AbsoluteSize.X > 0 and d.AbsoluteSize.Y > 0 then
+                info.advance = d
+            end
+        end
+    end
+    if #labelsByText > 0 or #info.choices > 0 then
+        info.open = true
+        info.text = table.concat(labelsByText, " | ")
+    end
+    return info
+end
+
+local function clickDialogueAdvance(guiName)
+    local info = readDialogue(guiName)
+    if not info or not info.open or not info.advance then return false end
+    return fireButton(info.advance)
+end
+
+local function chooseDialogueOption(guiName, patterns)
+    local info = readDialogue(guiName)
+    if not info or not info.open or #info.choices == 0 then return nil end
+    for _, pattern in ipairs(patterns) do
+        for _, choice in ipairs(info.choices) do
+            if choice.text:lower():find(pattern:lower(), 1, true) then
+                if fireButton(choice.button) then
+                    return choice.text
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function dialogueChoiceTexts(guiName)
+    local info = readDialogue(guiName)
+    if not info then return {} end
+    local out = {}
+    for _, c in ipairs(info.choices) do out[#out + 1] = c.text end
+    return out
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Virtual input helpers
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function pressVirtual(action, down)
+    ensureApi()
+    local vk = API.VirtualKeys
+    if not vk then return false end
+    local ok = pcall(vk.Press, action, down == true)
+    if ok then
+        if down == true then State.keysHeld[action] = true else State.keysHeld[action] = nil end
+    end
+    return ok
+end
+
+local function releaseAllVirtual()
+    for action in pairs(State.keysHeld) do
+        pcall(function() if API.VirtualKeys then API.VirtualKeys.Press(action, false) end end)
+    end
+    table.clear(State.keysHeld)
+    State.parry.autoDown = false
+    State.parry.burstUntil = 0
+end
+
+local function tapVirtual(action, hold)
+    pressVirtual(action, true)
+    task.delay(hold or 0.07, function()
+        if State.keysHeld[action] then pressVirtual(action, false) end
+    end)
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Movement lock + unanchored step travel
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function claimMove(owner, ttl)
+    local now = os.clock()
+    local lock = State.moveLock
+    if lock and lock.owner ~= owner and lock.expires > now then return false end
+    State.moveLock = { owner = owner, expires = now + (ttl or 0.45) }
+    return true
+end
+
+local function releaseMove(owner)
+    if State.moveLock and State.moveLock.owner == owner then State.moveLock = nil end
+end
+
+local function moveBlocked(owner)
+    if CONFIG.UnderMapHover then return true end
+    local lock = State.moveLock
+    if lock and lock.owner ~= owner and lock.expires > os.clock() then return true end
+    return false
+end
+
+local function facePosition(targetPos)
+    if typeof(targetPos) ~= "Vector3" then return end
+    local _, root = getChar()
+    if not root then return end
+    local flat = Vector3.new(targetPos.X, root.Position.Y, targetPos.Z)
+    if (flat - root.Position).Magnitude > 0.2 then
+        root.CFrame = CFrame.lookAt(root.Position, flat)
+    end
+end
+
+-- Move by one unanchored CFrame step. Anchored movement is intentionally not
+-- used: the live server rewind test showed anchored warps get corrected, while
+-- unanchored steps are accepted (24 studs / 0.15s verified across the map).
+local function stepToward(goal, stopDist, owner, opts)
+    opts = opts or {}
+    if moveBlocked(owner) then return nil, "blocked" end
+    local _, root, hum = getChar()
+    if not (root and hum) or hum.Health <= 0 then return nil, "no character" end
+    if typeof(goal) ~= "Vector3" then return nil, "no goal" end
+    local cur = root.Position
+    local delta = goal - cur
+    local d = delta.Magnitude
+    stopDist = stopDist or 5
+    if d <= stopDist then
+        if opts.face ~= false then facePosition(goal) end
+        return d, "arrived"
+    end
+    if not claimMove(owner, (tonumber(opts.delay) or CONFIG.TravelDelay) + 0.3) then return d, "busy" end
+    local step = clampf(tonumber(opts.step) or CONFIG.TravelStep, 10, 32)
+    local travel = math.min(step, d - stopDist)
+    if travel < 0.5 then travel = math.min(step, d) end
+    local np = cur + delta.Unit * travel
+    root.Anchored = false
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.CFrame = CFrame.new(np)
+    if opts.face ~= false and d - travel <= (stopDist + 3) then facePosition(goal) end
+    return d, "stepping"
+end
+
+local function runTo(goalFn, stopDist, timeout, owner)
+    local started = os.clock()
+    local lastReason = "moving"
+    while State.running and os.clock() - started < (timeout or 6) do
+        if CONFIG.UnderMapHover then return false, "hover active" end
+        local _, _, hum = getChar()
+        if not hum or hum.Health <= 0 then return false, "character lost" end
+        if CONFIG.FarmLowHPStop and hum.Health <= CONFIG.FarmLowHP then return false, "low HP" end
+        local goal = type(goalFn) == "function" and goalFn() or goalFn
+        if not goal then return false, "target lost" end
+        local d, reason = stepToward(goal, stopDist, owner, { face = false })
+        lastReason = reason or lastReason
+        if not d then return false, reason or "no goal" end
+        if d <= stopDist then
+            releaseMove(owner)
+            return true, "arrived"
+        end
+        if reason == "busy" then
+            task.wait(0.08)
+        else
+            task.wait(CONFIG.TravelDelay)
+        end
+    end
+    releaseMove(owner)
+    return false, lastReason
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Low-HP / life-loss automation stop
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function syncToggle(key, value)
+    local obj = State.ui.toggles and State.ui.toggles[key]
+    if not obj then return end
+    State.uiSyncing = true
+    if type(obj.Set) == "function" then
+        pcall(obj.Set, obj, value == true)
+    elseif type(obj.SetValue) == "function" then
+        pcall(obj.SetValue, obj, value == true)
+    end
+    State.uiSyncing = false
+end
+
+local function stopAllAutomation(reason, stopParryToo)
+    reason = reason or "stopped"
+    CONFIG.AutoFarm = false
+    CONFIG.AutoMission = false
+    CONFIG.AutoPickup = false
+    if stopParryToo then CONFIG.AutoParry = false end
+    syncToggle("AutoFarm", false)
+    syncToggle("AutoMission", false)
+    syncToggle("AutoPickup", false)
+    if stopParryToo then syncToggle("AutoParry", false) end
+    releaseAllVirtual()
+    releaseMove("farm")
+    releaseMove("mission")
+    State.lastPanic = tostring(reason)
+    State.farm.reason = "Stopped: " .. tostring(reason)
+    State.mission.status = "Stopped: " .. tostring(reason)
+    State.pickup.reason = "Stopped: " .. tostring(reason)
+    log("AUTOMATION STOP: %s", tostring(reason))
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- WindUI shell
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function setDesc(obj, text)
+    if not obj then return end
+    if type(obj.SetDesc) == "function" then
+        pcall(obj.SetDesc, obj, text)
+    else
+        pcall(function() obj.Desc = text end)
+    end
+end
+
+local function registerToggle(key, tab, opts)
+    local obj = tab:Toggle(opts)
+    State.ui.toggles[key] = obj
+    return obj
+end
+
+local function buildUI()
+    local okUI, WindUI = pcall(function()
+        local fn = loadstring(game:HttpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/dist/main.lua"))
+        if not fn then error("WindUI source did not compile") end
+        return fn()
+    end)
+    if not okUI or type(WindUI) ~= "table" then
+        error("WindUI could not load: " .. tostring(WindUI))
+    end
+
+    local window = WindUI:CreateWindow({
+        Title = APP_NAME,
+        Folder = "CalamityGameHub",
+        Icon = "solar:sword-bold",
+        IconSize = 22,
+        Size = UDim2.fromOffset(980, 700),
+        MinSize = Vector2.new(780, 500),
+        MaxSize = Vector2.new(1600, 1000),
+        SideBarWidth = 184,
+        Resizable = true,
+        NewElements = true,
+        HideSearchBar = false,
+        OpenButton = {
+            Title = "Field Kit",
+            CornerRadius = UDim.new(1, 0),
+            StrokeThickness = 2,
+            Enabled = true,
+            Draggable = true,
+            OnlyMobile = false,
+            Scale = 0.5,
+            Color = ColorSequence.new(Color3.fromHex("#b52d3a"), Color3.fromHex("#f2a55c")),
+        },
+        Topbar = { Height = 44, ButtonsType = "Mac" },
+    })
+    State.ui.window = window
+
+    if type(window.SetUIScale) == "function" then
+        pcall(window.SetUIScale, window, clampf((tonumber(CONFIG.UIScale) or 100) / 100, 0.70, 1.40))
+    end
+
+    State.ui.toggles = {}
+
+    -- ── Field ───────────────────────────────────────────────────────────────
+    local Field = window:Tab({ Title = "Field", Icon = "solar:home-2-bold", Border = true })
+    Field:Section({ Title = "Live status", Opened = true })
+    State.ui.fieldStatus = Field:Paragraph({ Title = "Character, job and automation", Desc = "Gathering live state…" })
+    State.ui.safetyBox = Field:Paragraph({
+        Title = "Perma-death safety",
+        Desc = "All automation toggles start OFF every session. Low-HP stop defaults to 40 HP and turns off Auto-Farm and Auto-Mission; losing a life turns off every automation toggle. Panic key: F9. This hub only sends the same input actions and gameplay prompts a player can use; it never calls admin, purchase, gift or profile-write remotes.",
+    })
+    Field:Button({
+        Title = "PANIC — stop all automation now (F9)",
+        Justify = "Center",
+        Icon = "solar:shield-warning-bold",
+        Callback = function()
+            stopAllAutomation("panicked from Field tab", true)
+            if CONFIG.UnderMapHover then
+                State.actions.hoverStop("panic")
+            end
+        end,
+    })
+    Field:Button({
+        Title = "Refresh status",
+        Justify = "Center",
+        Icon = "solar:refresh-bold",
+        Callback = function() State.lastStatusRefresh = 0 end,
+    })
+    Field:Section({ Title = "What is verified live", Opened = false })
+    Field:Paragraph({
+        Title = "Field notes",
+        Desc = "• Under-map travel: an anchored CFrame jump is rewound by the server; unanchored step travel is accepted. At y=-20 under Shimonuma the character hovered, moved +100 studs and came back with 100 HP.\n• Virtual M1 attack: verified; it produces the game's Fist swing visuals.\n• Pickup prompts use the game's ProximityPrompt path; loot and mission prompt handling is automated through it.\n• Auto-parry taps the real Block action around enemy Swing/Indicator visuals. Tune burst/tap timing on the Combat tab while watching the live counters.\n• Auto-Mission reads the live UnderworldJob JSON (title, rows, pin, timer) and drives the real Kagemura/Kaisen dialogues.",
+    })
+
+    -- ── Combat ──────────────────────────────────────────────────────────────
+    local Combat = window:Tab({ Title = "Combat", Icon = "solar:sword-bold", Border = true })
+    Combat:Section({ Title = "Auto-parry", Opened = true })
+    registerToggle("AutoParry", Combat, {
+        Title = "Auto-Parry (reactive Block taps)",
+        Desc = "Watches enemy Combat/Swing (and optionally Indicator) visuals. Each enemy swing starts a short burst of virtual Block taps, covering the game's 0.10s perfect-parry window. All taps go through the real VirtualKeys/Block input path. Auto-Farm pauses M1 briefly while a parry burst is active.",
+        Value = CONFIG.AutoParry == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            setOption("AutoParry", v == true)
+            if v == true then
+                State.parry.burstUntil = 0
+                log("Auto-Parry enabled")
+            else
+                releaseAllVirtual()
+                log("Auto-Parry disabled")
+            end
+        end,
+    })
+    State.ui.parryStatus = Combat:Paragraph({ Title = "Parry monitor", Desc = "Off." })
+    Combat:Slider({
+        Title = "Parry reaction range (studs)",
+        Desc = "Only enemy swings from a Humanoid model within this distance trigger a burst.",
+        Step = 1,
+        Value = { Min = 6, Max = 60, Default = math.floor(CONFIG.ParryRange) },
+        Callback = function(v) setOption("ParryRange", v) end,
+    })
+    Combat:Slider({
+        Title = "Parry burst duration (ms)",
+        Desc = "How long Block taps continue after an enemy swing. Longer covers slow/heavy attacks but holds your guard up longer.",
+        Step = 20,
+        Value = { Min = 200, Max = 1400, Default = math.floor(CONFIG.ParryBurstMs) },
+        Callback = function(v) setOption("ParryBurstMs", v) end,
+    })
+    Combat:Slider({
+        Title = "Block tap hold (ms)",
+        Desc = "How long each virtual Block press is held. The press edge opens the perfect-parry window.",
+        Step = 5,
+        Value = { Min = 25, Max = 120, Default = math.floor(CONFIG.ParryHoldMs) },
+        Callback = function(v) setOption("ParryHoldMs", v) end,
+    })
+    Combat:Slider({
+        Title = "Block tap gap (ms)",
+        Desc = "Pause between releasing Block and pressing it again. Hold + gap is the tap cadence.",
+        Step = 5,
+        Value = { Min = 20, Max = 120, Default = math.floor(CONFIG.ParryGapMs) },
+        Callback = function(v) setOption("ParryGapMs", v) end,
+    })
+    registerToggle("ParryUseIndicator", Combat, {
+        Title = "Also react to Combat/Indicator visuals",
+        Desc = "Some attacks send an extra Indicator visual. Keep ON for wider coverage; turn OFF if ambient indicators waste taps.",
+        Value = CONFIG.ParryUseIndicator == true,
+        Callback = function(v) if not State.uiSyncing then setOption("ParryUseIndicator", v == true) end end,
+    })
+    Combat:Button({
+        Title = "Test: one 0.7s block-tap burst",
+        Justify = "Center",
+        Icon = "solar:hand-shake-bold",
+        Callback = function()
+            State.parry.burstUntil = os.clock() + 0.7
+            State.parry.nextPressAt = os.clock()
+            log("Manual parry-tap test")
+        end,
+    })
+
+    Combat:Section({ Title = "Auto-kill curses", Opened = true })
+    registerToggle("AutoFarm", Combat, {
+        Title = "Auto-Farm curses",
+        Desc = "Finds living curses in range, steps to them, faces them and taps M1. When Auto-Parry is ON, M1 pauses during each parry burst. Stops and switches itself OFF at the low-HP threshold.",
+        Value = CONFIG.AutoFarm == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            setOption("AutoFarm", v == true)
+            if v ~= true then
+                releaseAllVirtual()
+                releaseMove("farm")
+                State.farm.reason = "Off"
+                log("Auto-Farm disabled")
+            else
+                State.farm.nextMoveAt = 0
+                State.farm.nextAttackAt = 0
+                log("Auto-Farm enabled")
+            end
+        end,
+    })
+    State.ui.farmStatus = Combat:Paragraph({ Title = "Farm monitor", Desc = "Off." })
+    Combat:Dropdown({
+        Title = "Farm targets",
+        Desc = "Curses only is the safe default. Curses + NPCs also attacks Kaisen-faction humanoids (town NPCs, Watch, sorcerers) and can earn you enemies.",
+        Values = { "Curses only", "Curses + NPCs" },
+        Value = CONFIG.FarmTargets == "both" and "Curses + NPCs" or "Curses only",
+        AllowNone = false,
+        Width = 420,
+        MenuWidth = 480,
+        Callback = function(v) setOption("FarmTargets", v == "Curses + NPCs" and "both" or "curses") end,
+    })
+    Combat:Slider({
+        Title = "Farm search range (studs)",
+        Desc = "Only curses/NPCs within this distance are considered.",
+        Step = 5,
+        Value = { Min = 20, Max = 300, Default = math.floor(CONFIG.FarmRange) },
+        Callback = function(v) setOption("FarmRange", v) end,
+    })
+    Combat:Slider({
+        Title = "Engage distance (studs)",
+        Desc = "Steps in until this close, then stops moving and attacks. 7 studs matches fist reach comfortably.",
+        Step = 1,
+        Value = { Min = 4, Max = 14, Default = math.floor(CONFIG.FarmEngage) },
+        Callback = function(v) setOption("FarmEngage", v) end,
+    })
+    Combat:Slider({
+        Title = "Attack interval (seconds)",
+        Desc = "Delay between virtual M1 taps. Increase if attacks are ignored/too fast; lower if the kill is too slow.",
+        Step = 0.02,
+        Value = { Min = 0.20, Max = 1.00, Default = CONFIG.AttackInterval },
+        Callback = function(v) setOption("AttackInterval", v) end,
+    })
+    registerToggle("FarmUseCritical", Combat, {
+        Title = "Also tap Critical (R) while farming",
+        Desc = "Optional. Only useful when your equipped weapon/technique has a Critical action; off by default.",
+        Value = CONFIG.FarmUseCritical == true,
+        Callback = function(v) if not State.uiSyncing then setOption("FarmUseCritical", v == true) end end,
+    })
+    Combat:Slider({
+        Title = "Critical interval (seconds)",
+        Desc = "Used only when 'Also tap Critical' is ON.",
+        Step = 0.5,
+        Value = { Min = 2, Max = 12, Default = math.floor(CONFIG.FarmCritInterval) },
+        Callback = function(v) setOption("FarmCritInterval", v) end,
+    })
+    registerToggle("FarmLowHPStop", Combat, {
+        Title = "Low-HP auto-stop",
+        Desc = "Strongly recommended on a perma character. At or below the HP threshold the hub releases all keys, turns Auto-Farm and Auto-Mission OFF, and logs the stop. Auto-Parry is left as you set it.",
+        Value = CONFIG.FarmLowHPStop == true,
+        Callback = function(v) if not State.uiSyncing then setOption("FarmLowHPStop", v == true) end end,
+    })
+    Combat:Slider({
+        Title = "Low-HP threshold",
+        Desc = "Stop farming/mission work when current health is at or below this value. Default 40.",
+        Step = 5,
+        Value = { Min = 10, Max = 90, Default = math.floor(CONFIG.FarmLowHP) },
+        Callback = function(v) setOption("FarmLowHP", v) end,
+    })
+    Combat:Button({
+        Title = "Release held inputs now",
+        Justify = "Center",
+        Callback = function()
+            releaseAllVirtual()
+            State.parry.burstUntil = 0
+        end,
+    })
+
+    -- ── Automation ──────────────────────────────────────────────────────────
+    local Automation = window:Tab({ Title = "Automation", Icon = "solar:magic-stick-3-bold", Border = true })
+    Automation:Section({ Title = "Auto-pickup", Opened = true })
+    registerToggle("AutoPickup", Automation, {
+        Title = "Auto-Pickup nearby loot",
+        Desc = "Triggers whitelisted pickup/ProximityPrompts in range: dropped loot bags, CursedOrbs, HealthPacks, Threads, MissionDropOffs, dropped items. Shops, bank storage and Kaisen corpse prompts are NOT touched unless the options below enable them.",
+        Value = CONFIG.AutoPickup == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            setOption("AutoPickup", v == true)
+            State.pickup.reason = v == true and "Scanning for pickups" or "Off"
+        end,
+    })
+    State.ui.pickupStatus = Automation:Paragraph({ Title = "Pickup monitor", Desc = "Off." })
+    Automation:Slider({
+        Title = "Pickup range (studs)",
+        Desc = "Only whitelisted prompts within this distance are triggered.",
+        Step = 2,
+        Value = { Min = 6, Max = 60, Default = math.floor(CONFIG.PickupRange) },
+        Callback = function(v) setOption("PickupRange", v) end,
+    })
+    registerToggle("PickupCorpses", Automation, {
+        Title = "Loot defeated Kaisen NPCs",
+        Desc = "Off = never touches the KaisenLoot corpse prompts on town NPCs. On = loots them when enabled and dead.",
+        Value = CONFIG.PickupCorpses == true,
+        Callback = function(v) if not State.uiSyncing then setOption("PickupCorpses", v == true) end end,
+    })
+    registerToggle("PickupHeads", Automation, {
+        Title = "Take severed-head prompts",
+        Desc = "Off = ignores SeveredHead loot prompts. On = picks up enabled severed heads in range.",
+        Value = CONFIG.PickupHeads == true,
+        Callback = function(v) if not State.uiSyncing then setOption("PickupHeads", v == true) end end,
+    })
+
+    Automation:Section({ Title = "Auto-Mission — Kagemura / Contractor", Opened = true })
+    State.ui.missionStatus = Automation:Paragraph({ Title = "Mission monitor", Desc = "Off." })
+    registerToggle("AutoMission", Automation, {
+        Title = "Auto-Mission (Kagemura 'Get work')",
+        Desc = "Starts 'Get work' when no job is active (if enabled below), travels to the live UnderworldJob pin using unanchored step travel, chases moving targets, drives Kaisen/Kagemura dialogue choices, and returns to turn in when the job asks for it. Cleanup/hit combat still needs Auto-Farm (and Auto-Parry for safety) ON. Drop/lift multi-step routes are followed by pin; unusual prompts may need one manual step.",
+        Value = CONFIG.AutoMission == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            setOption("AutoMission", v == true)
+            if v ~= true then
+                releaseMove("mission")
+                State.mission.status = "Off"
+                State.mission.phase = "idle"
+                State.mission.fieldHold = false
+                log("Auto-Mission disabled")
+            else
+                State.mission.lastStartAt = 0
+                State.mission.lastPromptAt = 0
+                State.mission.lastJobTitle = nil
+                State.mission.phase = "idle"
+                log("Auto-Mission enabled")
+            end
+        end,
+    })
+    registerToggle("MissionAutoStart", Automation, {
+        Title = "Auto-start 'Get work' when no job is active",
+        Desc = "Fires Standing('Work') a few seconds after automation starts or a job ends. Turn OFF to only automate jobs you already took.",
+        Value = CONFIG.MissionAutoStart == true,
+        Callback = function(v) if not State.uiSyncing then setOption("MissionAutoStart", v == true) end end,
+    })
+    Automation:Dropdown({
+        Title = "Collection debt policy",
+        Desc = "Collect: tell the debtor Kagemura wants his money, then lean on them. Collect, pay only if needed: try collecting first, pay from your own Yen only if the debtor refuses. Pay it myself: skip the chase and pay the debt immediately (costs Yen, gives less trust).",
+        Values = { "Collect from debtor", "Collect, pay only if needed", "Pay it myself" },
+        Value = CONFIG.MissionDebtMode == "pay" and "Pay it myself"
+            or (CONFIG.MissionDebtMode == "collect_pay" and "Collect, pay only if needed" or "Collect from debtor"),
+        AllowNone = false,
+        Width = 460,
+        MenuWidth = 520,
+        Callback = function(v)
+            if v == "Pay it myself" then setOption("MissionDebtMode", "pay")
+            elseif v == "Collect, pay only if needed" then setOption("MissionDebtMode", "collect_pay")
+            else setOption("MissionDebtMode", "collect") end
+        end,
+    })
+    Automation:Slider({
+        Title = "Yen reserve before paying a debt",
+        Desc = "Only used when paying it yourself is allowed. The hub will not pay if it would leave you below this many Yen.",
+        Step = 25,
+        Value = { Min = 0, Max = 5000, Default = math.floor(CONFIG.MissionPayReserve) },
+        Callback = function(v) setOption("MissionPayReserve", v) end,
+    })
+    registerToggle("MissionAutoCalls", Automation, {
+        Title = "Auto-answer mission calls and advance them",
+        Desc = "When Auto-Mission is ON: answers an incoming MissionCall, then sends 'go' after the call has been open briefly. Applies only to the mission phone, not social calls.",
+        Value = CONFIG.MissionAutoCalls == true,
+        Callback = function(v) if not State.uiSyncing then setOption("MissionAutoCalls", v == true) end end,
+    })
+    Automation:Button({
+        Title = "Start 'Get work' now",
+        Justify = "Center",
+        Icon = "solar:play-bold",
+        Callback = function()
+            ensureApi()
+            if API.StandingRemote then
+                API.StandingRemote:FireServer("Work")
+                State.mission.lastStartAt = os.clock()
+                log("Manual: Standing Work")
+            end
+        end,
+    })
+    Automation:Button({
+        Title = "Drop current Kagemura job",
+        Justify = "Center",
+        Icon = "solar:trash-bin-trash-bold",
+        Callback = function()
+            ensureApi()
+            if API.StandingRemote then
+                API.StandingRemote:FireServer("Drop")
+                log("Manual: Standing Drop")
+            end
+        end,
+    })
+    Automation:Button({
+        Title = "Travel to current mission pin",
+        Justify = "Center",
+        Icon = "solar:route-bold",
+        Callback = function()
+            local job = getJob()
+            local pin = job and job.PinVector
+            if not pin then return end
+            task.spawn(function()
+                local ok = runTo(pin + Vector3.new(0, 2.5, 0), 6, 16, "manual")
+                log("Manual mission travel: %s", tostring(ok))
+            end)
+        end,
+    })
+    Automation:Paragraph({
+        Title = "Mission flow",
+        Desc = "The hub reads the live UnderworldJob JSON that the game exposes to every Contractor: Title, Kind, Rows, State, Ends, Pin, PinName and PinKaisen. 'Get work' jobs include The drop, The cleanup, The collection, The lift and The hit. Collection is fully driven through the target's KaisenGreet dialogue. Cleanup and hit rely on Auto-Farm to clear the target; Auto-Pickup (or the mission worker's own prompt sweep) collects the dropped object. Turn-ins are attempted at the pin/Kagemura prompt. If a job needs an unusual prompt the hub leaves it alone and reports what it is waiting for rather than guessing.",
+    })
+
+    -- ── Visuals ─────────────────────────────────────────────────────────────
+    local Visuals = window:Tab({ Title = "Visuals", Icon = "solar:eye-bold", Border = true })
+    Visuals:Section({ Title = "ESP layers", Opened = true })
+    State.ui.espStatus = Visuals:Paragraph({ Title = "ESP monitor", Desc = "All ESP layers are OFF." })
+    registerToggle("EspPlayers", Visuals, {
+        Title = "Player ESP",
+        Desc = "Boxes, display names, health bars and distance for other players' characters.",
+        Value = CONFIG.EspPlayers == true,
+        Callback = function(v) if not State.uiSyncing then setOption("EspPlayers", v == true) end end,
+    })
+    registerToggle("EspCurses", Visuals, {
+        Title = "Curse ESP",
+        Desc = "Red boxes for living curses in Workspace.World.Entities (Curse/Faction=Curse/CurseName).",
+        Value = CONFIG.EspCurses == true,
+        Callback = function(v) if not State.uiSyncing then setOption("EspCurses", v == true) end end,
+    })
+    registerToggle("EspNPCs", Visuals, {
+        Title = "NPC ESP",
+        Desc = "Green boxes for Kaisen-faction NPCs, with their KaisenName and role. Includes town NPCs and Watch.",
+        Value = CONFIG.EspNPCs == true,
+        Callback = function(v) if not State.uiSyncing then setOption("EspNPCs", v == true) end end,
+    })
+    registerToggle("EspPickups", Visuals, {
+        Title = "Pickup ESP",
+        Desc = "Yellow labels for whitelisted loot/pickup prompts and dropped items. Corpse prompts stay hidden unless 'Loot defeated Kaisen NPCs' is ON.",
+        Value = CONFIG.EspPickups == true,
+        Callback = function(v) if not State.uiSyncing then setOption("EspPickups", v == true) end end,
+    })
+    registerToggle("EspMission", Visuals, {
+        Title = "Mission marker + objective ESP",
+        Desc = "Gold marker at the live UnderworldJob pin with the current first unfinished objective and distance.",
+        Value = CONFIG.EspMission == true,
+        Callback = function(v) if not State.uiSyncing then setOption("EspMission", v == true) end end,
+    })
+    registerToggle("EspShowLocal", Visuals, {
+        Title = "Include your own character in ESP",
+        Desc = "Off by default so your box does not cover your screen.",
+        Value = CONFIG.EspShowLocal == true,
+        Callback = function(v) if not State.uiSyncing then setOption("EspShowLocal", v == true) end end,
+    })
+    registerToggle("EspHealth", Visuals, {
+        Title = "Show health bars",
+        Desc = "Draws a small health bar on player, curse and NPC boxes.",
+        Value = CONFIG.EspHealth == true,
+        Callback = function(v) if not State.uiSyncing then setOption("EspHealth", v == true) end end,
+    })
+    registerToggle("EspDistance", Visuals, {
+        Title = "Show distance labels",
+        Desc = "Shows distance in studs under each name.",
+        Value = CONFIG.EspDistance == true,
+        Callback = function(v) if not State.uiSyncing then setOption("EspDistance", v == true) end end,
+    })
+    Visuals:Slider({
+        Title = "ESP range (studs)",
+        Desc = "Targets further than this are hidden. Capped at 1000 studs.",
+        Step = 25,
+        Value = { Min = 50, Max = 1000, Default = math.floor(CONFIG.EspRange) },
+        Callback = function(v) setOption("EspRange", v) end,
+    })
+    Visuals:Slider({
+        Title = "Maximum ESP targets",
+        Desc = "Nearest targets are drawn first; older targets beyond the cap are hidden to keep FPS stable.",
+        Step = 5,
+        Value = { Min = 10, Max = 160, Default = math.floor(CONFIG.EspMaxTargets) },
+        Callback = function(v) setOption("EspMaxTargets", v) end,
+    })
+    Visuals:Paragraph({
+        Title = "ESP notes",
+        Desc = "ESP is purely a local ScreenGui overlay. It does not alter characters or world state. Boxes use Camera:WorldToViewportPoint and update at about 24 Hz. Curses without a loaded root part (for example an out-of-region Fly Head) cannot be drawn until the game streams them in.",
+    })
+
+    -- ── Travel ──────────────────────────────────────────────────────────────
+    local TravelTab = window:Tab({ Title = "Travel", Icon = "solar:route-bold", Border = true })
+    TravelTab:Section({ Title = "Unanchored step travel", Opened = true })
+    State.ui.travelStatus = TravelTab:Paragraph({ Title = "Travel monitor", Desc = "Idle." })
+    TravelTab:Paragraph({
+        Title = "How under-map movement was tested",
+        Desc = "Direct anchored CFrame jumps are rewound by the live server within about 1-1.5s (a 689-stud anchored jump snapped back; a direct drop to y=-50 snapped back). Unanchored CFrame steps are accepted. In the verified test at Shimonuma the character descended below every collision layer to y=-20, hovered for 0.8s, moved +100 studs sideways while staying unanchored, then was stepped back to the surface: HP stayed 100/100, Lives stayed 3, and the server kept every step. This means under-map traversal works with a hover/no-clip mover, not with anchored warps or walking. The hover below uses exactly that tested method.",
+    })
+    TravelTab:Slider({
+        Title = "Step length (studs)",
+        Desc = "Each hop is one unanchored CFrame set. 24 studs works reliably; values above 32 are not allowed here. Do not combine very high step length with very low delay.",
+        Step = 1,
+        Value = { Min = 10, Max = 32, Default = math.floor(CONFIG.TravelStep) },
+        Callback = function(v) setOption("TravelStep", v) end,
+    })
+    TravelTab:Slider({
+        Title = "Step delay (seconds)",
+        Desc = "Pause between hops. Default 0.15s (~160 studs/s).",
+        Step = 0.01,
+        Value = { Min = 0.12, Max = 0.40, Default = CONFIG.TravelDelay },
+        Callback = function(v) setOption("TravelDelay", v) end,
+    })
+    TravelTab:Button({
+        Title = "Step to current mission pin",
+        Justify = "Center",
+        Icon = "solar:map-point-wave-bold",
+        Callback = function()
+            local job = getJob()
+            local pin = job and job.PinVector
+            if not pin then
+                State.lastPanic = "No active UnderworldJob pin."
+                log("Travel request ignored: no active UnderworldJob pin")
+                return
+            end
+            task.spawn(function()
+                local ok = runTo(pin + Vector3.new(0, 2.5, 0), 6, 16, "manual")
+                log("Travel to pin: %s", tostring(ok))
+            end)
+        end,
+    })
+    TravelTab:Button({
+        Title = "Step to first GuideNext pin",
+        Justify = "Center",
+        Icon = "solar:compass-bold",
+        Callback = function()
+            local pins = getGuide()
+            for _, entry in ipairs(pins) do
+                if type(entry) == "table" and type(entry.Pin) == "table" then
+                    local p = Vector3.new(tonumber(entry.Pin[1]) or 0, tonumber(entry.Pin[2]) or 0, tonumber(entry.Pin[3]) or 0)
+                    task.spawn(function() runTo(p + Vector3.new(0, 2.5, 0), 6, 16, "manual") end)
+                    return
+                end
+            end
+            log("No GuideNext pin with coordinates")
+        end,
+    })
+
+    TravelTab:Section({ Title = "Under-map hover (experimental, verified)", Opened = true })
+    registerToggle("UnderMapHover", TravelTab, {
+        Title = "Hover beneath the map (WASD / Space / Ctrl)",
+        Desc = "Steps the character down to the configured depth while keeping it unanchored, then holds it there at 20 Hz. WASD moves camera-relative, Space rises, LeftCtrl descends, LeftShift moves faster. Turning the toggle OFF (or panic/life-loss) automatically steps you back to the recorded surface position. Use only where you accept the risk; no floor exists below the map.",
+        Value = CONFIG.UnderMapHover == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            if v == true then
+                State.actions.hoverStart()
+            else
+                State.actions.hoverStop("toggle off")
+            end
+        end,
+    })
+    TravelTab:Slider({
+        Title = "Under-map depth (Y)",
+        Desc = "Y coordinate held while hovering. Default -20 was verified below all Shimonuma/Tundra collision layers. Do not use positive Y.",
+        Step = 2,
+        Value = { Min = -100, Max = 0, Default = math.floor(CONFIG.UnderMapDepth) },
+        Callback = function(v) setOption("UnderMapDepth", v) end,
+    })
+    TravelTab:Slider({
+        Title = "Horizontal hover speed (studs/s)",
+        Desc = "WASD movement speed while hovering. Default 90.",
+        Step = 5,
+        Value = { Min = 20, Max = 200, Default = math.floor(CONFIG.UnderMapSpeed) },
+        Callback = function(v) setOption("UnderMapSpeed", v) end,
+    })
+    TravelTab:Button({
+        Title = "Return to recorded surface now",
+        Justify = "Center",
+        Icon = "solar:arrow-up-bold",
+        Callback = function() State.actions.hoverStop("manual return") end,
+    })
+    TravelTab:Paragraph({
+        Title = "Travel safety",
+        Desc = "Step travel and hover both refuse to start while your character is missing or dead. Hover has its own return-to-surface path so turning it off does not strand you in the void. Auto-Farm and Auto-Mission pause movement while hover is ON. If Auto-Parry or Auto-Farm is active, hover does not cancel those toggles; turn them off if you want a quiet trip.",
+    })
+
+    -- ── Settings ────────────────────────────────────────────────────────────
+    local Settings = window:Tab({ Title = "Settings", Icon = "solar:settings-bold", Border = true })
+    Settings:Section({ Title = "General", Opened = true })
+    State.ui.settingsInfo = Settings:Paragraph({
+        Title = APP_NAME .. "  v" .. APP_VERSION,
+        Desc = "PlaceId " .. tostring(game.PlaceId) .. (IS_GAMEPLAY and " (gameplay)" or " (not a recognised gameplay place)") .. "\nAll automation starts OFF every session. Options saved to " .. OPTIONS_FILE .. ".",
+    })
+    Settings:Slider({
+        Title = "UI scale (%)",
+        Desc = "WindUI window scale. 100% is the default 980x700 layout.",
+        Step = 5,
+        Value = { Min = 70, Max = 140, Default = math.floor(CONFIG.UIScale) },
+        Callback = function(v)
+            setOption("UIScale", v)
+            if State.ui.window and type(State.ui.window.SetUIScale) == "function" then
+                pcall(State.ui.window.SetUIScale, State.ui.window, clampf(v / 100, 0.70, 1.40))
+            end
+        end,
+    })
+    registerToggle("VerboseLog", Settings, {
+        Title = "Verbose log to developer console",
+        Desc = "Also prints hub log lines with print(). The last 260 lines are always written to " .. LOG_FILE .. ".",
+        Value = CONFIG.VerboseLog == true,
+        Callback = function(v) if not State.uiSyncing then setOption("VerboseLog", v == true) end end,
+    })
+    Settings:Button({
+        Title = "Write diagnostics file",
+        Justify = "Center",
+        Icon = "solar:document-text-bold",
+        Callback = function() State.actions.diagnostics() end,
+    })
+    Settings:Button({
+        Title = "Copy diagnostics to clipboard",
+        Justify = "Center",
+        Icon = "solar:copy-bold",
+        Callback = function()
+            local text = State.actions.diagnostics(true)
+            if typeof(setclipboard) == "function" then
+                pcall(setclipboard, text)
+                log("Diagnostics copied to clipboard")
+            end
+        end,
+    })
+    Settings:Button({
+        Title = "Stop all automation (keep hub open)",
+        Justify = "Center",
+        Callback = function() stopAllAutomation("stopped from Settings", true) end,
+    })
+    Settings:Button({
+        Title = "Unload hub",
+        Justify = "Center",
+        Icon = "solar:logout-2-bold",
+        Callback = function() State.actions.unload() end,
+    })
+    Settings:Section({ Title = "Recent log", Opened = true })
+    State.ui.logBox = Settings:Paragraph({ Title = "Log", Desc = "(empty)" })
+    Settings:Paragraph({
+        Title = "Credits / scope",
+        Desc = "Built for CALAMITY [RELEASE] gameplay place (92364864530407). WindUI by Footagesus. This is a personal game-assist hub; it uses real in-game prompts, remotes and input actions, and it can still get a perma character killed. No admin/purchase/gift/profile-write calls are made.",
+    })
+
+    -- ── Overlay ScreenGui (ESP) ─────────────────────────────────────────────
+    local oldGui = LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("CalamityFieldKitESP")
+    if oldGui then oldGui:Destroy() end
+    local espGui = Instance.new("ScreenGui")
+    espGui.Name = "CalamityFieldKitESP"
+    espGui.ResetOnSpawn = false
+    espGui.IgnoreGuiInset = true
+    espGui.DisplayOrder = 8
+    espGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    espGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+    State.esp.gui = espGui
+    State.esp.entries = {}
+
+    State.booted = true
+    log("%s v%s loaded (PlaceId %s)", APP_NAME, APP_VERSION, tostring(game.PlaceId))
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Prompt / pickup activation
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function triggerPickupPrompt(prompt)
+    if typeof(prompt) ~= "Instance" then return false end
+    local now = os.clock()
+    if (State.promptCooldown[prompt] or 0) > now then return false end
+    State.promptCooldown[prompt] = now + 2.2
+    local hold = clampf(prompt.HoldDuration or 0, 0, 0.8)
+    pulsePrompt(prompt, hold)
+    local token = now
+    task.delay(math.max(0.4, hold + 0.25), function()
+        if not State.running then return end
+        if State.promptCooldown[prompt] ~= token + 2.2 then return end
+        if prompt.Parent and prompt.Enabled and prompt:IsDescendantOf(workspace) and typeof(fireproximityprompt) == "function" then
+            pcall(fireproximityprompt, prompt)
+            State.promptCooldown[prompt] = os.clock() + 1.0
+        end
+    end)
+    return true
+end
+
+local function missionPromptAllowed(prompt)
+    if typeof(prompt) ~= "Instance" or not prompt.Enabled then return false end
+    if isPromptWhitelisted(prompt) then return true end
+    if prompt:GetAttribute("MissionPrompt") == true then return true end
+    local n = string.lower(tostring(prompt.Name))
+    local path = string.lower(prompt:GetFullName())
+    if n:find("mission", 1, true) or path:find("missionitem", 1, true) or path:find("missionpickup", 1, true)
+        or path:find("missioncargo", 1, true) or path:find("missiondrop", 1, true) then
+        return true
+    end
+    return false
+end
+
+-- Pick the closest allowed pickup after `radius`. Used by Auto-Pickup and by the
+-- cleanup mission when the cursed object needs collecting.
+local function pickupSweep(radius, includeMission)
+    local _, root = getChar()
+    if not root then return nil end
+    local now = os.clock()
+    local best, bestDist = nil, math.huge
+    for prompt in pairs(getPromptCache()) do
+        if prompt.Parent and prompt.Enabled and (State.promptCooldown[prompt] or 0) <= now then
+            local ok = isPromptWhitelisted(prompt) or (includeMission and missionPromptAllowed(prompt))
+            if ok then
+                local pos = promptPos(prompt)
+                if pos then
+                    local d = (pos - root.Position).Magnitude
+                    if d <= radius and d < bestDist then
+                        best, bestDist = prompt, d
+                    end
+                end
+            end
+        end
+    end
+    if best then
+        State.pickup.lastPrompt = tostring(best.ObjectText ~= "" and best.ObjectText or best.ActionText or best.Name)
+        State.pickup.lastAt = now
+        triggerPickupPrompt(best)
+        return best, bestDist
+    end
+    return nil
+end
+
+local function findPromptByPath(fragment, maxDist, playerPos)
+    if not playerPos then return nil, math.huge end
+    local best, bestDist = nil, math.huge
+    for prompt in pairs(getPromptCache()) do
+        if prompt.Parent and prompt.Enabled and prompt:IsA("ProximityPrompt") then
+            local path = prompt:GetFullName()
+            if path:find(fragment, 1, true) then
+                local pos = promptPos(prompt)
+                if pos then
+                    local d = (pos - playerPos).Magnitude
+                    if d <= maxDist and d < bestDist then
+                        best, bestDist = prompt, d
+                    end
+                end
+            end
+        end
+    end
+    return best, bestDist
+end
+
+local function findKagemuraPrompt(playerPos)
+    local p, d = findPromptByPath("StandingTalk", 22, playerPos)
+    if p then return p, d end
+    -- Fallback: any object labelled Kagemura with a talk-style prompt.
+    local best, bestDist = nil, math.huge
+    for prompt in pairs(getPromptCache()) do
+        if prompt.Parent and prompt.Enabled then
+            local path = prompt:GetFullName()
+            if trim(prompt.ObjectText) == "Kagemura" or path:find("Kagemura", 1, true) then
+                local pos = promptPos(prompt)
+                if pos then
+                    local dist = (pos - playerPos).Magnitude
+                    if dist <= 22 and dist < bestDist then best, bestDist = prompt, dist end
+                end
+            end
+        end
+    end
+    return best, bestDist
+end
+
+local KAGEMURA_PIN = Vector3.new(415, 16.3, -2490.3)
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Combat visual hook + reactive auto-parry
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function addParryRecent(text)
+    local recent = State.parry.recent
+    recent[#recent + 1] = string.format("%s %s", os.date("%H:%M:%S"), text)
+    while #recent > 12 do table.remove(recent, 1) end
+end
+
+local function isEnemyCombatant(model)
+    if typeof(model) ~= "Instance" or not model:IsA("Model") then return false end
+    local ch = LocalPlayer.Character
+    if model == ch then return false end
+    if Players:GetPlayerFromCharacter(model) then return false end
+    if model.Name == LocalPlayer.Name then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    return isCurse(model) or isKaisen(model) or model:GetAttribute("Faction") == "Kaisen"
+end
+
+local function startParryBurst(seconds)
+    local now = os.clock()
+    local wasActive = State.parry.burstUntil > now
+    State.parry.burstUntil = math.max(State.parry.burstUntil, now + (seconds or (clampf(CONFIG.ParryBurstMs, 150, 1500) / 1000)))
+    if not wasActive then State.parry.bursts = State.parry.bursts + 1 end
+end
+
+local function onCombatVisual(pkt)
+    if type(pkt) ~= "table" then return end
+    local visual = pkt.Visual
+    local vname = typeof(visual) == "Instance" and visual.Name or tostring(visual)
+    local props = pkt.Props
+    if type(props) ~= "table" then return end
+    local attacker = props.Character or props.Attacker or props.Caster or props.By
+    local isAttackVisual = vname == "Swing" or vname == "Indicator"
+    local isRelevant = isAttackVisual or vname == "HitFlash" or vname == "Parry" or vname == "Parried" or vname == "Feint" or vname == "Hits"
+    if not isRelevant then return end
+    local ch = LocalPlayer.Character
+    local involvedLocal = false
+    if ch and (attacker == ch or props.Victim == ch or props.Target == ch or props.Body == ch) then involvedLocal = true end
+    local enemyOK = isEnemyCombatant(attacker)
+    local distance = math.huge
+    if enemyOK then
+        local pos = entityPos(attacker)
+        local _, root = getChar()
+        if pos and root then distance = (pos - root.Position).Magnitude end
+    end
+    if isAttackVisual and enemyOK and distance <= clampf(CONFIG.ParryRange, 6, 60) then
+        if vname == "Indicator" and not CONFIG.ParryUseIndicator then return end
+        if CONFIG.AutoParry then
+            startParryBurst()
+            State.parry.swings = State.parry.swings + 1
+            State.parry.lastSwingAt = os.clock()
+            State.parry.lastEnemy = tostring(attacker:GetAttribute("CurseName") or attacker:GetAttribute("KaisenName") or attacker.Name)
+            State.parry.lastVisual = vname
+            addParryRecent(string.format("enemy %s from %s @%.0f", vname, State.parry.lastEnemy, distance))
+        end
+        return
+    end
+    -- Parry success feedback (best-effort; exact payload varies by attack).
+    local idx = tostring(props.Index or "")
+    if not isAttackVisual then
+        local parryEvent = vname == "Parry" or vname == "Parried" or (vname == "HitFlash" and (idx == "Parry" or idx == "Parried"))
+        if parryEvent and (involvedLocal or enemyOK and distance <= 30) then
+            State.parry.parries = State.parry.parries + 1
+            addParryRecent(string.format("PARRIED (%s%s)", vname, idx ~= "" and ("/" .. idx) or ""))
+        elseif vname == "HitFlash" and involvedLocal then
+            addParryRecent(string.format("local HitFlash/%s", idx ~= "" and idx or "?"))
+        end
+    end
+end
+
+local function parryLoop()
+    while State.running do
+        task.wait(0.02)
+        ensureApi()
+        local vk = API.VirtualKeys
+        if not vk then continue end
+        local now = os.clock()
+        local active = CONFIG.AutoParry and IS_GAMEPLAY and not CONFIG.UnderMapHover and State.running
+        local burst = active and now < State.parry.burstUntil
+        if burst then
+            local hold = clampf(CONFIG.ParryHoldMs, 25, 150) / 1000
+            local gap = clampf(CONFIG.ParryGapMs, 20, 150) / 1000
+            if State.parry.autoDown then
+                if now >= State.parry.releaseAt then
+                    pcall(vk.Press, "Block", false)
+                    State.keysHeld["Block"] = nil
+                    State.parry.autoDown = false
+                    State.parry.nextPressAt = now + gap
+                end
+            elseif now >= State.parry.nextPressAt then
+                -- If the user already holds Block, do not fight their input.
+                local userDown = false
+                pcall(function() userDown = vk.IsDown("Block") == true end)
+                if userDown then
+                    State.parry.nextPressAt = now + 0.05
+                else
+                    local ok = pcall(vk.Press, "Block", true)
+                    if ok then
+                        State.keysHeld["Block"] = true
+                        State.parry.autoDown = true
+                        State.parry.releaseAt = now + hold
+                    end
+                end
+            end
+        elseif State.parry.autoDown then
+            pcall(vk.Press, "Block", false)
+            State.keysHeld["Block"] = nil
+            State.parry.autoDown = false
+        end
+    end
+end
+
+local function setupVisualHook()
+    ensureApi()
+    if State.conns.visual or not API.VisualPacket then return false end
+    local ok, conn = pcall(function()
+        return API.VisualPacket.OnClientEvent:Connect(onCombatVisual)
+    end)
+    if ok then
+        State.conns.visual = conn
+        log("Combat visual hook attached")
+        return true
+    end
+    log("Combat visual hook failed: %s", tostring(conn))
+    return false
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Auto-farm curses / hostile NPCs
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function farmTargetAllowed(model, job)
+    if not model:IsA("Model") then return false, false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false, false end
+    if model == LocalPlayer.Character or Players:GetPlayerFromCharacter(model) then return false, false end
+    local curse = isCurse(model)
+    local npc = isKaisen(model) and not curse
+    local allow = false
+    if curse then
+        allow = true
+    elseif npc then
+        allow = CONFIG.FarmTargets == "both"
+        if not allow and CONFIG.AutoMission and job and tostring(job.Kind) == "hit" then
+            local pinName = tostring(job.PinName or "")
+            local kn = tostring(model:GetAttribute("KaisenName") or "")
+            if pinName ~= "" and (kn == pinName or tostring(model:GetAttribute("Kaisen")) == tostring(job.PinKaisen)) then
+                allow = true
+            end
+        end
+    end
+    return allow, curse
+end
+
+local function selectFarmTarget(rootPos, job)
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if not ents or not rootPos then return nil end
+    local range = clampf(CONFIG.FarmRange, 20, 400)
+    local best, bestScore, bestPos, bestHum, bestName, bestDist = nil, math.huge, nil, nil, "", 0
+    for _, model in ipairs(ents:GetChildren()) do
+        if model:IsA("Model") then
+            local allow, curse = farmTargetAllowed(model, job)
+            if allow then
+                local pos = entityPos(model)
+                local hum = model:FindFirstChildOfClass("Humanoid")
+                if pos and hum and hum.Health > 0 then
+                    local d = (pos - rootPos).Magnitude
+                    if d <= range then
+                        local score = d
+                        -- Mission jobs: strongly prefer the job's own target.
+                        if job and CONFIG.AutoMission then
+                            local pin = job.PinVector
+                            if pin then
+                                local pinDist = (pos - pin).Magnitude
+                                if pinDist <= 35 then score = score * 0.3 end
+                                if pinDist <= 12 then score = score * 0.5 end
+                                if tostring(job.Kind) == "cleanup" and curse and pinDist <= 45 then score = score * 0.4 end
+                            end
+                            local pinName = tostring(job.PinName or "")
+                            local nm = tostring(model:GetAttribute("KaisenName") or model:GetAttribute("CurseName") or "")
+                            if pinName ~= "" and nm == pinName then score = score * 0.15 end
+                        end
+                        if score < bestScore then
+                            best, bestScore, bestPos, bestHum, bestDist = model, score, pos, hum, d
+                            bestName = tostring(model:GetAttribute("CurseName") or model:GetAttribute("KaisenName") or model.Name)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestPos, bestHum, bestName, bestDist
+end
+
+local function stopFarmMovement()
+    local lock = State.moveLock
+    if lock and lock.owner == "farm" then State.moveLock = nil end
+end
+
+local function farmLoop()
+    while State.running do
+        task.wait(0.08)
+        local now = os.clock()
+        if not CONFIG.AutoFarm then
+            State.farm.target = nil
+            State.farm.reason = "Off"
+            stopFarmMovement()
+            -- nothing to release here; toggle-off already released inputs
+        elseif CONFIG.UnderMapHover then
+            State.farm.target = nil
+            State.farm.reason = "Paused: under-map hover"
+            stopFarmMovement()
+        else
+            local ch, root, hum = getChar()
+            if not (ch and root and hum) or hum.Health <= 0 then
+                State.farm.target = nil
+                State.farm.reason = "Waiting for character"
+                pressVirtual("M1", false)
+            elseif CONFIG.FarmLowHPStop and hum.Health <= CONFIG.FarmLowHP then
+                stopAllAutomation(string.format("low HP (%d/%d)", math.floor(hum.Health), math.floor(hum.MaxHealth or 100)), false)
+            elseif moveBlocked("farm") then
+                State.farm.reason = "Waiting for mission travel"
+            else
+                local job = CONFIG.AutoMission and getJob() or nil
+                local target, pos, thum, name, dist = selectFarmTarget(root.Position, job)
+                if not target then
+                    State.farm.target = nil
+                    State.farm.reason = CONFIG.FarmTargets == "both" and "No curse/NPC in range" or "No curse in range"
+                else
+                    State.farm.target = target
+                    State.farm.targetName = name
+                    State.farm.targetHP = thum and thum.Health or 0
+                    State.farm.targetDist = dist or 0
+                    local engage = clampf(CONFIG.FarmEngage, 4, 14)
+                    if dist and dist > engage then
+                        State.farm.reason = string.format("Approaching %s (%.0f studs)", name, dist)
+                        if now >= State.farm.nextMoveAt then
+                            local _, reason = stepToward(pos, engage, "farm", { face = true, step = CONFIG.FarmStepSize, delay = CONFIG.FarmStepDelay })
+                            State.farm.nextMoveAt = now + clampf(CONFIG.FarmStepDelay, 0.12, 0.4)
+                            if reason == "blocked" or reason == "busy" then
+                                State.farm.reason = "Waiting for movement lock"
+                            end
+                        end
+                    else
+                        State.farm.reason = string.format("Attacking %s (%.0f%% HP)", name, thum and (thum.Health / math.max(thum.MaxHealth, 1) * 100) or 0)
+                        facePosition(pos)
+                        if State.parry.burstUntil > now + 0.02 and CONFIG.AutoParry then
+                            State.farm.reason = string.format("Guarding / parrying %s", name)
+                        else
+                            if now >= State.farm.nextAttackAt then
+                                tapVirtual("M1", 0.075)
+                                State.farm.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.2, 1.2)
+                                State.farm.lastAttackAt = now
+                            end
+                            if CONFIG.FarmUseCritical and now >= State.farm.nextCritAt then
+                                tapVirtual("Critical", 0.07)
+                                State.farm.nextCritAt = now + clampf(CONFIG.FarmCritInterval, 1.5, 15)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Auto-pickup worker
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function pickupLoop()
+    while State.running do
+        task.wait(0.22)
+        if not CONFIG.AutoPickup then
+            State.pickup.reason = "Off"
+        elseif CONFIG.UnderMapHover then
+            State.pickup.reason = "Paused: under-map hover"
+        else
+            local _, root, hum = getChar()
+            if not (root and hum) or hum.Health <= 0 then
+                State.pickup.reason = "Waiting for character"
+            else
+                local prompt, dist = pickupSweep(clampf(CONFIG.PickupRange, 6, 70), false)
+                if prompt then
+                    State.pickup.count = State.pickup.count + 1
+                    State.pickup.reason = string.format("Picked up %s (%.0f studs)", State.pickup.lastPrompt, dist or 0)
+                    log("Pickup: %s", State.pickup.lastPrompt)
+                else
+                    State.pickup.reason = "No whitelisted pickup in range"
+                end
+            end
+        end
+    end
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Mission helpers
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function parseDebt(job)
+    local text = tostring(job and job.PinSub or "") .. " " .. tostring(job and job.Line or "")
+    local amount = text:match("¥%s*(%d+)") or text:match("(%d+)")
+    return tonumber(amount) or 0
+end
+
+local function findKaisenTarget(job)
+    if not job then return nil end
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if not ents then return nil end
+    local pinName = job.PinName and string.lower(tostring(job.PinName)) or nil
+    local pinId = job.PinKaisen and tostring(job.PinKaisen) or nil
+    local pinPos = job.PinVector
+    local exact, byName, byId, byPin
+    for _, model in ipairs(ents:GetChildren()) do
+        if model:IsA("Model") and not isPlayerCharacter(model) then
+            local kn = model:GetAttribute("KaisenName")
+            local kid = model:GetAttribute("Kaisen")
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            local pos = entityPos(model)
+            if pos and hum and hum.Health > 0 and kn ~= nil then
+                local knL = string.lower(tostring(kn))
+                local nameOK = pinName ~= nil and knL == pinName
+                local idOK = pinId ~= nil and tostring(kid) == pinId
+                if nameOK and idOK then exact = exact or { model, pos, hum } end
+                if nameOK and not byName then byName = { model, pos, hum } end
+                if idOK and not byId then byId = { model, pos, hum } end
+                if pinPos and not byPin and (pos - pinPos).Magnitude <= 5 then byPin = { model, pos, hum } end
+            end
+        end
+    end
+    local pick = exact or byName or byId or byPin
+    if pick then return pick[1], pick[2], pick[3] end
+    return nil
+end
+
+local function findCurseNear(point, radius)
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if not ents or not point then return nil end
+    local best, bestPos, bestHum, bestName, bestD = nil, nil, nil, "", math.huge
+    for _, model in ipairs(ents:GetChildren()) do
+        if model:IsA("Model") and isCurse(model) then
+            local hum = model:FindFirstChildOfClass("Humanoid")
+            local pos = entityPos(model)
+            if pos and hum and hum.Health > 0 then
+                local d = (pos - point).Magnitude
+                if d <= radius and d < bestD then
+                    best, bestPos, bestHum, bestD = model, pos, hum, d
+                    bestName = tostring(model:GetAttribute("CurseName") or model.Name)
+                end
+            end
+        end
+    end
+    return best, bestPos, bestHum, bestName, bestD
+end
+
+local function missionFirstRow(job)
+    if not job or type(job.Rows) ~= "table" then return "" end
+    for _, row in ipairs(job.Rows) do
+        if type(row) == "table" and row.Done ~= true then return tostring(row.Text or "") end
+    end
+    return ""
+end
+
+local function missionRowDone(job, index)
+    if not job or type(job.Rows) ~= "table" then return false end
+    local row = job.Rows[index]
+    return type(row) == "table" and row.Done == true
+end
+
+local function missionIsTurnIn(job, pin)
+    if not job then return false end
+    local state = string.lower(tostring(job.State or ""))
+    local pinName = string.lower(tostring(job.PinName or ""))
+    if state:find("bring", 1, true) or state:find("return", 1, true) or state:find("turnin", 1, true) or state:find("report", 1, true) then
+        return true
+    end
+    if pinName:find("kagemura", 1, true) then return true end
+    if pin and (pin - KAGEMURA_PIN).Magnitude <= 16 then return true end
+    local rows = job.Rows
+    if type(rows) == "table" and #rows >= 2 then
+        local allEarlier = true
+        for i = 1, #rows - 1 do
+            if not (type(rows[i]) == "table" and rows[i].Done == true) then allEarlier = false break end
+        end
+        if allEarlier and not (type(rows[#rows]) == "table" and rows[#rows].Done == true) then
+            local lastText = string.lower(tostring(type(rows[#rows]) == "table" and rows[#rows].Text or ""))
+            if lastText:find("kagemura", 1, true) or lastText:find("done", 1, true) or lastText:find("report", 1, true) or lastText:find("bring", 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function findMissionPrompt(pin, playerPos, radius)
+    if not playerPos then return nil, math.huge end
+    local best, bestDist = nil, math.huge
+    for prompt in pairs(getPromptCache()) do
+        if prompt.Parent and prompt.Enabled and prompt:IsA("ProximityPrompt") then
+            local path = prompt:GetFullName()
+            if not path:find("KaisenGreet", 1, true) and not path:find("KaisenLoot", 1, true) and not path:find("BankPrompt", 1, true) then
+                local allowed = missionPromptAllowed(prompt)
+                if not allowed and pin then
+                    local pos0 = promptPos(prompt)
+                    if pos0 and (pos0 - pin).Magnitude <= 7 then
+                        local n = string.lower(prompt.Name .. " " .. path)
+                        local action = string.lower(tostring(prompt.ActionText or ""))
+                        if n:find("cargo", 1, true) or n:find("box", 1, true) or n:find("mission", 1, true)
+                            or action:find("pick", 1, true) or action:find("take", 1, true) or action:find("hand", 1, true)
+                            or action:find("deliver", 1, true) or action:find("give", 1, true) or action:find("steal", 1, true) then
+                            allowed = true
+                        end
+                    end
+                end
+                if allowed then
+                    local pos = promptPos(prompt)
+                    if pos then
+                        local d = (pos - playerPos).Magnitude
+                        if d <= radius and d < bestDist then best, bestDist = prompt, d end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestDist
+end
+
+local function handleMissionCallState(now)
+    local callState = LocalPlayer:GetAttribute("MissionCall")
+    if callState ~= State.mission.lastCallState then
+        State.mission.lastCallState = callState
+        if callState == "ringing" then
+            State.mission.callAnsweredAt = 0
+        end
+    end
+    if not (CONFIG.AutoMission and CONFIG.MissionAutoCalls) then return end
+    if callState == "ringing" then
+        if now - State.mission.lastCallActionAt > 1.0 then
+            pcall(function()
+                if API.MissionAction then API.MissionAction:FireServer("answer") end
+            end)
+            State.mission.lastCallActionAt = now
+            State.mission.callAnsweredAt = now
+            addParryRecent("MissionCall answer")
+        end
+    elseif callState == "talking" then
+        if State.mission.callAnsweredAt == 0 then State.mission.callAnsweredAt = now end
+        if now - State.mission.callAnsweredAt > 1.2 and now - State.mission.lastCallActionAt > 2.5 then
+            pcall(function()
+                if API.MissionAction then API.MissionAction:FireServer("go") end
+            end)
+            State.mission.lastCallActionAt = now
+            addParryRecent("MissionCall go")
+        end
+    end
+end
+
+local function handleKaisenDialogue(job, now)
+    local info = readDialogue("KaisenTalk")
+    if not info or not info.open then return false end
+    if #info.choices > 0 then
+        if now - State.mission.lastChoiceAt < 0.8 then return true end
+        local debt = parseDebt(job)
+        local yen = getYen()
+        local canPay = yen - debt >= CONFIG.MissionPayReserve and yen >= debt
+        local mode = CONFIG.MissionDebtMode
+        local collectPatterns = { "kagemura wants his money", "kagemura wants", "wants his money", "lean on them", "owes", "from kagemura" }
+        local payPatterns = { "pay it yourself", "pay it", "here's what i owe", "here is what i owe" }
+        local genericPatterns = { "it's done", "its done", "done", "here's what i owe", "take it", "hand it over" }
+        local patterns = {}
+        if mode == "pay" then
+            if canPay then
+                for _, p in ipairs(payPatterns) do patterns[#patterns + 1] = p end
+            end
+            if not canPay or not (info.choices and #info.choices > 0 and table.concat(dialogueChoiceTexts("KaisenTalk"), " "):lower():find("pay it", 1, true)) then
+                -- If paying is unavailable/refused, collecting is still the useful fallback.
+                for _, p in ipairs(collectPatterns) do patterns[#patterns + 1] = p end
+            end
+        else
+            for _, p in ipairs(collectPatterns) do patterns[#patterns + 1] = p end
+            if canPay and mode == "collect_pay" then
+                for _, p in ipairs(payPatterns) do patterns[#patterns + 1] = p end
+            end
+        end
+        for _, p in ipairs(genericPatterns) do patterns[#patterns + 1] = p end
+        local chosen = chooseDialogueOption("KaisenTalk", patterns)
+        if chosen then
+            State.mission.lastChoiceAt = now
+            State.mission.lastProgressAt = now
+            log("Kaisen dialogue choice: %s", chosen)
+            addParryRecent("choice: " .. chosen)
+            return true
+        end
+        if now - State.mission.lastChoiceAt > 2.0 then
+            State.mission.lastChoiceAt = now
+            local choices = dialogueChoiceTexts("KaisenTalk")
+            log("Unhandled Kaisen choices: %s", table.concat(choices, " | "))
+        end
+        return true
+    end
+    if now - State.mission.lastDialogAdvanceAt >= 0.55 then
+        if clickDialogueAdvance("KaisenTalk") then State.mission.lastDialogAdvanceAt = now end
+    end
+    return true
+end
+
+local function handleStandingDialogue(job, now)
+    local info = readDialogue("Standing")
+    if not info or not info.open then return false end
+    if #info.choices > 0 then
+        if now - State.mission.lastChoiceAt < 0.9 then return true end
+        local patterns = {
+            "it's done", "its done", "here's what i owe", "here is what i owe", "here's the money",
+            "from kagemura", "hand it over", "take it", "done",
+        }
+        local chosen = chooseDialogueOption("Standing", patterns)
+        if chosen then
+            State.mission.lastChoiceAt = now
+            State.mission.lastProgressAt = now
+            log("Standing dialogue choice: %s", chosen)
+            addParryRecent("Kagemura choice: " .. chosen)
+            return true
+        end
+        if now - State.mission.lastChoiceAt > 2.2 then
+            State.mission.lastChoiceAt = now
+            log("Unhandled Standing choices: %s", table.concat(dialogueChoiceTexts("Standing"), " | "))
+        end
+        return true
+    end
+    if now - State.mission.lastDialogAdvanceAt >= 0.55 then
+        if clickDialogueAdvance("Standing") then State.mission.lastDialogAdvanceAt = now end
+    end
+    return true
+end
+
+-- Close a leftover conversation when no UnderworldJob is active (for example
+-- Kagemura's "Good. I'll take that." line after a successful turn-in).
+local function dismissDialogue(guiName, now)
+    local info = readDialogue(guiName)
+    if not info or not info.open then return nil end
+    local started = State.mission.dismissStartedAt or 0
+    if started == 0 then
+        started = now
+        State.mission.dismissStartedAt = now
+    end
+    if #info.choices > 0 then
+        if now - State.mission.lastChoiceAt < 0.9 then return "Waiting to close dialogue" end
+        local chosen = chooseDialogueOption(guiName, {
+            "leave", "close", "goodbye", "forget it", "never mind", "not now", "that's all",
+        })
+        if chosen then
+            State.mission.lastChoiceAt = now
+            log("Dismissed %s dialogue with: %s", guiName, chosen)
+            return "Closing dialogue (" .. chosen .. ")"
+        end
+        if now - State.mission.lastChoiceAt > 2.0 then
+            State.mission.lastChoiceAt = now
+            log("Dialogue close waiting; available: %s", table.concat(dialogueChoiceTexts(guiName), " | "))
+        end
+        return "Waiting for a safe way to close the dialogue"
+    end
+    if now - started < 4.0 then
+        if now - State.mission.lastDialogAdvanceAt >= 0.55 then
+            if clickDialogueAdvance(guiName) then State.mission.lastDialogAdvanceAt = now end
+        end
+        return "Closing the completed-job dialogue"
+    end
+    return "Job complete — press E (or click the dialogue) to close Kagemura's final line. Auto-Mission resumes after it closes."
+end
+
+local function openKagemuraTurnIn(job, pin, root, now)
+    local prompt, d = findKagemuraPrompt(root.Position)
+    if prompt and d <= 22 then
+        if now - State.mission.lastPromptAt >= 1.8 then
+            State.mission.lastPromptAt = now
+            pulsePrompt(prompt, prompt.HoldDuration or 0)
+            log("Prompted Kagemura (%.1f studs)", d)
+        end
+        return "At Kagemura — opening turn-in dialogue"
+    end
+    -- Fallback for the Standing remote: ask Kagemura directly when the prompt
+    -- cannot be found in the cache. Only used at his stall.
+    if pin and (pin - KAGEMURA_PIN).Magnitude <= 20 and now - State.mission.lastPromptAt >= 2.2 then
+        State.mission.lastPromptAt = now
+        if API.StandingRemote then
+            pcall(function() API.StandingRemote:FireServer("Hello") end)
+            log("Standing Hello fallback while at Kagemura")
+        end
+    end
+    return "At Kagemura — waiting for StandingTalk prompt"
+end
+
+local function missionThink()
+    local now = os.clock()
+    local ch, root, hum = getChar()
+    if not (ch and root and hum) or hum.Health <= 0 then
+        State.mission.status = "Waiting for character"
+        return
+    end
+    handleMissionCallState(now)
+    local job = getJob()
+    local oldJob = State.mission.job
+    State.mission.job = job
+    if job then
+        if not oldJob or oldJob.Id ~= job.Id then
+            log("Job detected: %s [%s] state=%s", tostring(job.Title), tostring(job.Kind), tostring(job.State))
+            State.mission.lastProgressAt = now
+            State.mission.lastJobTitle = job.Id or job.Title
+            State.mission.lastSeenJobAt = now
+            State.mission.fieldHold = false
+            State.mission.settleUntil = 0
+        end
+        State.mission.lastSeenJobAt = now
+    end
+
+    local callState = LocalPlayer:GetAttribute("MissionCall")
+    if not job then
+        State.mission.fieldHold = false
+        releaseMove("mission")
+        State.mission.phase = "idle"
+        if readDialogue("KaisenTalk") and readDialogue("KaisenTalk").open then
+            if State.mission.phase ~= "dismiss_dialogue" then State.mission.dismissStartedAt = now end
+            State.mission.phase = "dismiss_dialogue"
+            State.mission.status = dismissDialogue("KaisenTalk", now) or "Closing leftover Kaisen dialogue"
+            return
+        end
+        if readDialogue("Standing") and readDialogue("Standing").open then
+            if State.mission.phase ~= "dismiss_dialogue" then State.mission.dismissStartedAt = now end
+            State.mission.phase = "dismiss_dialogue"
+            State.mission.status = dismissDialogue("Standing", now) or "Closing leftover Kagemura dialogue"
+            return
+        end
+        if State.mission.lastJobTitle ~= nil and now - State.mission.lastSeenJobAt <= 8 then
+            log("No UnderworldJob now — previous job cleared/completed")
+            State.mission.lastJobTitle = nil
+            State.mission.nextWorkAt = now + 1.0
+        end
+        if CONFIG.MissionAutoStart and (callState == nil) and now >= (State.mission.nextWorkAt or 0) then
+            State.mission.lastStartAt = now
+            State.mission.nextWorkAt = now + 12.0
+            ensureApi()
+            if API.StandingRemote then
+                pcall(function() API.StandingRemote:FireServer("Work") end)
+                State.mission.status = "Requested new work from Kagemura (Standing Work) — retry in 12s if none arrives"
+                log("Requested Work")
+            else
+                State.mission.status = "Standing remote not found yet"
+            end
+        elseif CONFIG.MissionAutoStart and (callState == nil) then
+            State.mission.status = string.format("No active job — waiting %.0fs before the next Get work attempt", math.max(0, (State.mission.nextWorkAt or 0) - now))
+        else
+            State.mission.status = (callState and callState ~= "off") and ("Handling mission call: " .. tostring(callState)) or "No active job — waiting"
+        end
+        return
+    end
+    State.mission.nextWorkAt = 0
+
+    local pin = job.PinVector
+    local kind = tostring(job.Kind or "")
+    local remain = jobRemaining(job)
+    local remainTxt = remain and string.format("%d:%02d", math.max(0, math.floor(remain / 60)), math.max(0, math.floor(remain % 60))) or "--:--"
+    State.mission.objective = missionFirstRow(job)
+
+    -- Open dialogue has top priority.
+    if readDialogue("KaisenTalk") and readDialogue("KaisenTalk").open then
+        State.mission.phase = "kaisen_dialogue"
+        State.mission.fieldHold = false
+        releaseMove("mission")
+        handleKaisenDialogue(job, now)
+        State.mission.status = string.format("%s • %s • talking to %s", tostring(job.Title), remainTxt, tostring(job.PinName or "target"))
+        return
+    end
+    if readDialogue("Standing") and readDialogue("Standing").open then
+        State.mission.phase = "standing_dialogue"
+        State.mission.fieldHold = false
+        releaseMove("mission")
+        handleStandingDialogue(job, now)
+        State.mission.status = string.format("%s • %s • talking to Kagemura", tostring(job.Title), remainTxt)
+        return
+    end
+
+    local turnIn = missionIsTurnIn(job, pin)
+    if turnIn then
+        State.mission.phase = "turn_in"
+        State.mission.fieldHold = false
+        local goal = pin or KAGEMURA_PIN
+        local d = (goal - root.Position).Magnitude
+        if d > 9 then
+            releaseMove("mission")
+            local ok, reason = runTo(goal + Vector3.new(0, 2.5, 0), 7, 8, "mission")
+            State.mission.status = string.format("%s • %s • returning to Kagemura (%s)", tostring(job.Title), remainTxt, tostring(reason))
+            return
+        end
+        State.mission.status = string.format("%s • %s • %s", tostring(job.Title), remainTxt, openKagemuraTurnIn(job, pin, root, now))
+        return
+    end
+
+    -- Cleanup: travel to the pinned curse, let Auto-Farm kill it, pick up the object.
+    if kind == "cleanup" then
+        local row2 = missionRowDone(job, 2)
+        local row3 = missionRowDone(job, 3)
+        local fightReady = CONFIG.AutoFarm == true
+        if not row2 then
+            State.mission.phase = "cleanup_kill"
+            local curse, cpos, chum, cname, cdist = findCurseNear(pin or root.Position, 140)
+            local goal = cpos or pin
+            if not fightReady then
+                -- Do not walk into a hostile curse when combat automation is off.
+                if pin and (pin - root.Position).Magnitude > 32 then
+                    releaseMove("mission")
+                    local ok, reason = runTo(pin + Vector3.new(0, 2.5, 0), 30, 8, "mission")
+                    State.mission.status = string.format("%s • %s • approaching pin safely (%s) — enable Auto-Farm to clear the curse", tostring(job.Title), remainTxt, tostring(reason))
+                else
+                    State.mission.status = string.format("%s • %s • curse of the job is nearby — enable Auto-Farm (and Auto-Parry) to put it down", tostring(job.Title), remainTxt)
+                end
+                return
+            end
+            if goal and (goal - root.Position).Magnitude > 12 then
+                releaseMove("mission")
+                local ok, reason = runTo(goal, 9, 8, "mission")
+                State.mission.status = string.format("%s • %s • moving to %s (%s)", tostring(job.Title), remainTxt, cname ~= "" and cname or "curse pin", tostring(reason))
+                return
+            end
+            releaseMove("mission")
+            State.mission.fieldHold = true
+            State.mission.status = string.format("%s • %s • Auto-Farm is clearing %s", tostring(job.Title), remainTxt, cname ~= "" and cname or "the curse")
+            return
+        end
+        if not row3 then
+            State.mission.phase = "cleanup_pickup"
+            releaseMove("mission")
+            State.mission.fieldHold = true
+            local prompt = pickupSweep(38, true)
+            if prompt then
+                State.mission.status = string.format("%s • %s • picking up the cursed object", tostring(job.Title), remainTxt)
+            else
+                local mp, md = findMissionPrompt(pin, root.Position, 38)
+                if mp and now - State.mission.lastPromptAt >= 1.6 then
+                    State.mission.lastPromptAt = now
+                    pulsePrompt(mp, mp.HoldDuration or 0)
+                    State.mission.status = string.format("%s • %s • using mission prompt at the drop", tostring(job.Title), remainTxt)
+                else
+                    State.mission.status = string.format("%s • %s • waiting for the cursed object pickup", tostring(job.Title), remainTxt)
+                end
+            end
+            return
+        end
+        -- Rows 1-3 done; turn-in should have been detected above. If the pin
+        -- has not moved yet, keep the worker idle for a moment.
+        State.mission.status = string.format("%s • %s • object collected — waiting for the pin to Kagemura", tostring(job.Title), remainTxt)
+        return
+    end
+
+    -- Hit: find the target and let Auto-Farm (with mission-target support) kill it.
+    if kind == "hit" then
+        local row2 = missionRowDone(job, 2)
+        if not row2 then
+            State.mission.phase = "hit_kill"
+            local target, tpos, thum = findKaisenTarget(job)
+            if not CONFIG.AutoFarm then
+                local goal = tpos or pin
+                if goal and (goal - root.Position).Magnitude > 34 then
+                    releaseMove("mission")
+                    local ok, reason = runTo(goal, 30, 8, "mission")
+                    State.mission.status = string.format("%s • %s • approaching hit target safely (%s) — enable Auto-Farm to finish", tostring(job.Title), remainTxt, tostring(reason))
+                else
+                    State.mission.status = string.format("%s • %s • hit target is nearby — enable Auto-Farm (and Auto-Parry)", tostring(job.Title), remainTxt)
+                end
+                return
+            end
+            if target and tpos then
+                if (tpos - root.Position).Magnitude > 12 then
+                    releaseMove("mission")
+                    local ok, reason = runTo(function()
+                        local _, p = findKaisenTarget(job)
+                        return p
+                    end, 9, 8, "mission")
+                    State.mission.status = string.format("%s • %s • chasing hit target (%s)", tostring(job.Title), remainTxt, tostring(reason))
+                else
+                    releaseMove("mission")
+                    State.mission.fieldHold = true
+                    State.mission.status = string.format("%s • %s • Auto-Farm is eliminating the hit target", tostring(job.Title), remainTxt)
+                end
+                return
+            end
+            if pin and (pin - root.Position).Magnitude > 9 then
+                releaseMove("mission")
+                runTo(pin + Vector3.new(0, 2.5, 0), 8, 8, "mission")
+            end
+            State.mission.status = string.format("%s • %s • looking for the hit target", tostring(job.Title), remainTxt)
+            return
+        end
+        State.mission.status = string.format("%s • %s • target down — waiting for return pin", tostring(job.Title), remainTxt)
+        return
+    end
+
+    -- Collection: chase the debtor and drive the KaisenGreet dialogue.
+    if kind == "collection" then
+        State.mission.phase = "collection"
+        local target, tpos, thum = findKaisenTarget(job)
+        if target and tpos then
+            State.mission.targetModel = target
+            State.mission.targetName = tostring(job.PinName or target:GetAttribute("KaisenName") or target.Name)
+            State.mission.targetDist = (tpos - root.Position).Magnitude
+            State.mission.fieldHold = false
+            if State.mission.targetDist > 5.2 then
+                releaseMove("mission")
+                local ok, reason = runTo(function()
+                    local _, p = findKaisenTarget(job)
+                    return p
+                end, 4.2, 8, "mission")
+                State.mission.status = string.format("%s • %s • chasing %s (%s)", tostring(job.Title), remainTxt, State.mission.targetName, tostring(reason))
+                return
+            end
+            releaseMove("mission")
+            local hrp = target:FindFirstChild("HumanoidRootPart")
+            local prompt = hrp and hrp:FindFirstChild("KaisenGreet")
+            if prompt and prompt.Enabled and now - State.mission.lastPromptAt >= 1.3 then
+                State.mission.lastPromptAt = now
+                pulsePrompt(prompt, prompt.HoldDuration or 0)
+                log("Prompted KaisenGreet on %s at %.1f studs", State.mission.targetName, State.mission.targetDist)
+                State.mission.status = string.format("%s • %s • greeting %s", tostring(job.Title), remainTxt, State.mission.targetName)
+            elseif not prompt then
+                State.mission.status = string.format("%s • %s • at %s but no KaisenGreet prompt", tostring(job.Title), remainTxt, State.mission.targetName)
+            else
+                State.mission.status = string.format("%s • %s • waiting to greet %s", tostring(job.Title), remainTxt, State.mission.targetName)
+            end
+            return
+        end
+        State.mission.targetModel = nil
+        State.mission.targetDist = pin and (pin - root.Position).Magnitude or 0
+        if pin and State.mission.targetDist > 6 then
+            releaseMove("mission")
+            local ok, reason = runTo(pin + Vector3.new(0, 2.5, 0), 5, 8, "mission")
+            State.mission.status = string.format("%s • %s • moving to %s at %s (%s)", tostring(job.Title), remainTxt, tostring(job.PinName or "debtor"), tostring(job.Where or "pin"), tostring(reason))
+        else
+            State.mission.status = string.format("%s • %s • waiting for %s to stream in", tostring(job.Title), remainTxt, tostring(job.PinName or "debtor"))
+        end
+        return
+    end
+
+    -- Drop / lift / other: follow the pin and use mission prompts near it.
+    State.mission.phase = "waypoint"
+    if pin then
+        local d = (pin - root.Position).Magnitude
+        if d > 8 then
+            releaseMove("mission")
+            local ok, reason = runTo(pin + Vector3.new(0, 2.5, 0), 6, 9, "mission")
+            State.mission.status = string.format("%s • %s • following pin (%s)", tostring(job.Title), remainTxt, tostring(reason))
+            return
+        end
+        local prompt, pd = findMissionPrompt(pin, root.Position, 14)
+        if prompt and now - State.mission.lastPromptAt >= 1.6 then
+            State.mission.lastPromptAt = now
+            if prompt:GetAttribute("LootPrompt") then
+                triggerPickupPrompt(prompt)
+            else
+                pulsePrompt(prompt, prompt.HoldDuration or 0)
+            end
+            State.mission.status = string.format("%s • %s • using %s (%s)", tostring(job.Title), remainTxt, tostring(prompt.Name), tostring(prompt.ActionText))
+            return
+        end
+        State.mission.status = string.format("%s • %s • at pin — waiting for a mission prompt", tostring(job.Title), remainTxt)
+        return
+    end
+    State.mission.status = string.format("%s • %s • waiting for a pin", tostring(job.Title), remainTxt)
+end
+
+local function missionLoop()
+    while State.running do
+        task.wait(0.14)
+        if not CONFIG.AutoMission then
+            State.mission.status = "Off"
+            State.mission.phase = "idle"
+            State.mission.fieldHold = false
+            releaseMove("mission")
+        elseif CONFIG.UnderMapHover then
+            State.mission.status = "Paused: under-map hover"
+        else
+            local ok, err = pcall(missionThink)
+            if not ok then
+                State.mission.status = "Error: " .. tostring(err)
+                if CONFIG.VerboseLog then log("missionThink error: %s", tostring(err)) end
+                task.wait(0.5)
+            end
+        end
+    end
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Under-map hover mover
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function hoverStepReturn()
+    local h = State.hover
+    local ch, root, hum = getChar()
+    if not (root and hum) or not h.surface then
+        h.active = false
+        h.returning = false
+        h.pos = nil
+        return true, "character lost"
+    end
+    local p = root.Position
+    local target = h.surface
+    local delta = target - p
+    if delta.Magnitude <= 26 or p.Y >= target.Y - 1 then
+        root.Anchored = false
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = CFrame.new(target)
+        h.active = false
+        h.returning = false
+        h.pos = nil
+        return true, "arrived"
+    end
+    local dy = math.min(22, target.Y - p.Y)
+    root.Anchored = false
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.CFrame = CFrame.new(p + Vector3.new(0, dy, 0))
+    return false, "rising"
+end
+
+local function hoverLoop()
+    while State.running do
+        task.wait(UNDERMAP_TICK)
+        local h = State.hover
+        if h.active and h.returning then
+            local done, reason = hoverStepReturn()
+            if done then
+                CONFIG.UnderMapHover = false
+                syncToggle("UnderMapHover", false)
+                log("Under-map hover returned to surface (%s)", tostring(reason))
+            end
+        elseif h.active then
+            local ch, root, hum = getChar()
+            if not (root and hum) or hum.Health <= 0 then
+                h.active = false
+                h.returning = false
+                h.pos = nil
+                CONFIG.UnderMapHover = false
+                syncToggle("UnderMapHover", false)
+                log("Under-map hover ended: character unavailable")
+            else
+                local pos = root.Position
+                local targetY = clampf(CONFIG.UnderMapDepth, -120, 0)
+                local cam = workspace.CurrentCamera
+                local look = cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)
+                local forward = Vector3.new(look.X, 0, look.Z)
+                if forward.Magnitude < 0.02 then forward = Vector3.new(0, 0, -1) end
+                forward = forward.Unit
+                local right = Vector3.new(-forward.Z, 0, forward.X)
+                local movement = Vector3.zero
+                if pos.Y > targetY + 0.5 then
+                    movement = Vector3.new(0, math.max(targetY, pos.Y - 22) - pos.Y, 0)
+                else
+                    local wish = Vector3.zero
+                    if UserInputService:IsKeyDown(Enum.KeyCode.W) then wish += forward end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.S) then wish -= forward end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.D) then wish += right end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.A) then wish -= right end
+                    if wish.Magnitude > 0 then wish = wish.Unit end
+                    local speed = clampf(CONFIG.UnderMapSpeed, 20, 220)
+                    if UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then speed = speed * 1.75 end
+                    local vertical = 0
+                    if UserInputService:IsKeyDown(Enum.KeyCode.Space) then vertical = vertical + 1 end
+                    if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then vertical = vertical - 1 end
+                    movement = wish * (speed * UNDERMAP_TICK) + Vector3.new(0, vertical * speed * 0.55 * UNDERMAP_TICK, 0)
+                    -- Without vertical input, actively hold the configured depth.
+                    -- Gravity still acts on the unanchored character between ticks.
+                    if vertical == 0 then
+                        movement = Vector3.new(movement.X, targetY - pos.Y, movement.Z)
+                    end
+                end
+                local np = pos + movement
+                np = Vector3.new(np.X, math.clamp(np.Y, targetY - 35, targetY + 10), np.Z)
+                if h.surface and np.Y > h.surface.Y - 6 then
+                    np = Vector3.new(np.X, h.surface.Y - 6, np.Z)
+                end
+                root.Anchored = false
+                root.AssemblyLinearVelocity = Vector3.zero
+                -- Always re-apply the CFrame: below the map there is no floor,
+                -- so this is the hover. Unanchored steps are accepted by the server.
+                root.CFrame = CFrame.lookAt(np, np + forward)
+                h.pos = np
+            end
+        end
+    end
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- ESP overlay
+-- ────────────────────────────────────────────────────────────────────────────
+
+local ESP_COLORS = {
+    player = Color3.fromRGB(92, 176, 255),
+    curse = Color3.fromRGB(255, 84, 96),
+    npc = Color3.fromRGB(104, 224, 158),
+    pickup = Color3.fromRGB(255, 212, 92),
+    mission = Color3.fromRGB(244, 186, 104),
+}
+
+local function newEspEntry()
+    local frame = Instance.new("Frame")
+    frame.Name = "Box"
+    frame.BackgroundTransparency = 1
+    frame.BorderSizePixel = 0
+    frame.Visible = false
+    frame.ZIndex = 2
+    frame.Parent = State.esp.gui
+    local stroke = Instance.new("UIStroke")
+    stroke.Thickness = 1.6
+    stroke.Transparency = 0.08
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.Parent = frame
+    local nameLabel = Instance.new("TextLabel")
+    nameLabel.Name = "Name"
+    nameLabel.BackgroundTransparency = 1
+    nameLabel.AnchorPoint = Vector2.new(0.5, 1)
+    nameLabel.Font = Enum.Font.GothamBold
+    nameLabel.TextSize = 13
+    nameLabel.TextColor3 = Color3.new(1, 1, 1)
+    nameLabel.TextStrokeTransparency = 0.55
+    nameLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
+    nameLabel.Text = ""
+    nameLabel.Visible = false
+    nameLabel.ZIndex = 5
+    nameLabel.Parent = State.esp.gui
+    local distLabel = Instance.new("TextLabel")
+    distLabel.Name = "Dist"
+    distLabel.BackgroundTransparency = 1
+    distLabel.AnchorPoint = Vector2.new(0.5, 0)
+    distLabel.Font = Enum.Font.Gotham
+    distLabel.TextSize = 11
+    distLabel.TextColor3 = Color3.fromRGB(224, 224, 232)
+    distLabel.TextStrokeTransparency = 0.6
+    distLabel.TextStrokeColor3 = Color3.new(0, 0, 0)
+    distLabel.Text = ""
+    distLabel.Visible = false
+    distLabel.ZIndex = 5
+    distLabel.Parent = State.esp.gui
+    local hpBack = Instance.new("Frame")
+    hpBack.Name = "HPBack"
+    hpBack.BackgroundColor3 = Color3.fromRGB(14, 14, 18)
+    hpBack.BackgroundTransparency = 0.2
+    hpBack.BorderSizePixel = 0
+    hpBack.Visible = false
+    hpBack.ZIndex = 4
+    hpBack.Parent = State.esp.gui
+    local hpFill = Instance.new("Frame")
+    hpFill.Name = "HPFill"
+    hpFill.BackgroundColor3 = Color3.fromRGB(107, 208, 155)
+    hpFill.BorderSizePixel = 0
+    hpFill.Size = UDim2.fromScale(1, 1)
+    hpFill.ZIndex = 5
+    hpFill.Parent = hpBack
+    return { frame = frame, stroke = stroke, nameLabel = nameLabel, distLabel = distLabel, hpBack = hpBack, hpFill = hpFill }
+end
+
+local function hideEspEntry(e)
+    e.frame.Visible = false
+    e.nameLabel.Visible = false
+    e.distLabel.Visible = false
+    e.hpBack.Visible = false
+end
+
+local function renderEsp()
+    local cam = workspace.CurrentCamera
+    if not (cam and State.esp.gui and State.esp.gui.Parent) then return end
+    local viewport = cam.ViewportSize
+    local _, root = getChar()
+    local myPos = root and root.Position or Vector3.zero
+    local maxRange = clampf(CONFIG.EspRange, 30, 1000)
+    local targets = {}
+    local counts = { player = 0, curse = 0, npc = 0, pickup = 0, mission = 0 }
+    local function addTarget(key, kind, pos, name, opts)
+        if typeof(pos) ~= "Vector3" then return end
+        local d = root and (pos - myPos).Magnitude or 0
+        if d > maxRange then return end
+        targets[#targets + 1] = {
+            key = key, kind = kind, pos = pos, name = tostring(name or kind),
+            dist = d, color = opts.color, hpFrac = opts.hpFrac, height = opts.height or 5.2,
+            score = opts.score or d, isBox = opts.isBox ~= false,
+        }
+    end
+
+    if CONFIG.EspPlayers then
+        for _, pl in ipairs(Players:GetPlayers()) do
+            if pl == LocalPlayer and not CONFIG.EspShowLocal then
+                -- skip self unless requested
+            elseif pl.Character and pl.Character.Parent then
+                local hrp = pl.Character:FindFirstChild("HumanoidRootPart")
+                local hum = pl.Character:FindFirstChildOfClass("Humanoid")
+                if hrp and hum then
+                    local frac = hum.MaxHealth > 0 and math.clamp(hum.Health / hum.MaxHealth, 0, 1) or 1
+                    addTarget("P_" .. tostring(pl.UserId), "player", hrp.Position,
+                        string.format("%s (@%s)", pl.DisplayName, pl.Name),
+                        { color = ESP_COLORS.player, hpFrac = frac, height = 5.3 })
+                    counts.player = counts.player + 1
+                end
+            end
+        end
+    end
+
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if ents and (CONFIG.EspCurses or CONFIG.EspNPCs) then
+        for _, model in ipairs(ents:GetChildren()) do
+            if model:IsA("Model") then
+                local curse = isCurse(model)
+                local npc = isKaisen(model) and not curse
+                if (curse and CONFIG.EspCurses) or (npc and CONFIG.EspNPCs) then
+                    if not isPlayerCharacter(model) and not (CONFIG.EspShowLocal == false and model == LocalPlayer.Character) then
+                        local pos = entityPos(model)
+                        local hum = model:FindFirstChildOfClass("Humanoid")
+                        if pos and hum then
+                            local frac = hum.MaxHealth > 0 and math.clamp(hum.Health / hum.MaxHealth, 0, 1) or 1
+                            if curse then
+                                local nm = tostring(model:GetAttribute("CurseName") or model.Name)
+                                addTarget("C_" .. tostring(model), "curse", pos, nm,
+                                    { color = ESP_COLORS.curse, hpFrac = frac, height = 5.5 })
+                                counts.curse = counts.curse + 1
+                            else
+                                local nm = tostring(model:GetAttribute("KaisenName") or model.Name)
+                                local role = tostring(model:GetAttribute("KaisenTitle") or "")
+                                if role ~= "" then nm = nm .. " · " .. role end
+                                addTarget("N_" .. tostring(model), "npc", pos, nm,
+                                    { color = ESP_COLORS.npc, hpFrac = frac, height = 5.2 })
+                                counts.npc = counts.npc + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if CONFIG.EspPickups then
+        for prompt in pairs(getPromptCache()) do
+            if prompt.Parent and prompt.Enabled and isPromptWhitelisted(prompt) then
+                local pos = promptPos(prompt)
+                if pos then
+                    local obj = trim(prompt.ObjectText)
+                    local act = trim(prompt.ActionText)
+                    local label = obj ~= "" and obj or (act ~= "" and act or "Pickup")
+                    addTarget("K_" .. tostring(prompt), "pickup", pos, label,
+                        { color = ESP_COLORS.pickup, height = 2.0, isBox = false })
+                    counts.pickup = counts.pickup + 1
+                end
+            end
+        end
+    end
+
+    if CONFIG.EspMission then
+        local job = getJob()
+        if job and job.PinVector then
+            local objective = missionFirstRow(job)
+            if objective == "" then objective = tostring(job.Title or "Mission") end
+            addTarget("M_mission_pin", "mission", job.PinVector + Vector3.new(0, 3, 0),
+                "JOB · " .. objective, { color = ESP_COLORS.mission, height = 2.6, isBox = false, score = -100000 })
+            counts.mission = 1
+        end
+    end
+
+    table.sort(targets, function(a, b) return a.score < b.score end)
+    local maxTargets = math.floor(clampf(CONFIG.EspMaxTargets, 10, 160))
+    local used = {}
+    for i = 1, math.min(#targets, maxTargets) do
+        local t = targets[i]
+        local vp = cam:WorldToViewportPoint(t.pos)
+        local sx, sy, sz = vp.X, vp.Y, vp.Z
+        if sz > 0.5 then
+            local topY, botY, halfW
+            if t.isBox then
+                local height = math.clamp(t.height or 5.2, 2, 14)
+                local topPos = t.pos + Vector3.new(0, height * 0.58, 0)
+                local botPos = t.pos - Vector3.new(0, height * 0.48, 0)
+                local tvp = cam:WorldToViewportPoint(topPos)
+                local bvp = cam:WorldToViewportPoint(botPos)
+                local tx, ty, tz = tvp.X, tvp.Y, tvp.Z
+                local bx, by, bz = bvp.X, bvp.Y, bvp.Z
+                if tz > 0.2 and bz > 0.2 then
+                    topY, botY = ty, by
+                else
+                    topY, botY = sy - 32, sy + 32
+                end
+                if botY < topY then topY, botY = botY, topY end
+                local h = math.max(14, botY - topY)
+                halfW = math.clamp(h * 0.38, 12, 150)
+                if topY > viewport.Y + 60 or botY < -60 or sx < -halfW - 20 or sx > viewport.X + halfW + 20 then
+                    -- offscreen: keep the box hidden for now
+                else
+                    if not used[t.key] then
+                        local e = State.esp.entries[t.key]
+                        if not e then
+                            e = newEspEntry()
+                            State.esp.entries[t.key] = e
+                        end
+                        used[t.key] = true
+                        local left = sx - halfW
+                        local top = topY
+                        e.frame.Position = UDim2.fromOffset(left, top)
+                        e.frame.Size = UDim2.fromOffset(halfW * 2, h)
+                        e.frame.Visible = true
+                        e.stroke.Color = t.color
+                        e.nameLabel.Text = t.name:sub(1, 34)
+                        e.nameLabel.TextColor3 = t.color
+                        e.nameLabel.Position = UDim2.fromOffset(sx, top - 4)
+                        e.nameLabel.Size = UDim2.fromOffset(math.max(120, halfW * 2), 18)
+                        e.nameLabel.Visible = true
+                        if CONFIG.EspDistance then
+                            e.distLabel.Text = string.format("%d studs", math.floor(t.dist))
+                            e.distLabel.Position = UDim2.fromOffset(sx, top + h + 3)
+                            e.distLabel.Size = UDim2.fromOffset(100, 14)
+                            e.distLabel.Visible = true
+                        else
+                            e.distLabel.Visible = false
+                        end
+                        if CONFIG.EspHealth and t.hpFrac ~= nil then
+                            e.hpBack.Position = UDim2.fromOffset(left, top + h + 2)
+                            e.hpBack.Size = UDim2.fromOffset(math.max(24, halfW * 2), 3)
+                            e.hpBack.Visible = true
+                            e.hpFill.Size = UDim2.new(clampf(t.hpFrac, 0, 1), 0, 1, 0)
+                            if t.hpFrac > 0.6 then
+                                e.hpFill.BackgroundColor3 = Color3.fromRGB(107, 208, 155)
+                            elseif t.hpFrac > 0.3 then
+                                e.hpFill.BackgroundColor3 = Color3.fromRGB(240, 190, 100)
+                            else
+                                e.hpFill.BackgroundColor3 = Color3.fromRGB(239, 100, 100)
+                            end
+                        else
+                            e.hpBack.Visible = false
+                        end
+                    end
+                end
+            else
+                -- Marker-only ESP (pickups, mission pin): diamond-ish small box + label.
+                if sx > -80 and sx < viewport.X + 80 and sy > -40 and sy < viewport.Y + 40 then
+                    if not used[t.key] then
+                        local e = State.esp.entries[t.key]
+                        if not e then
+                            e = newEspEntry()
+                            State.esp.entries[t.key] = e
+                        end
+                        used[t.key] = true
+                        local w = 14
+                        e.frame.Position = UDim2.fromOffset(sx - w / 2, sy - w / 2)
+                        e.frame.Size = UDim2.fromOffset(w, w)
+                        e.frame.Visible = true
+                        e.stroke.Color = t.color
+                        e.stroke.Thickness = 1.8
+                        e.nameLabel.Text = t.name:sub(1, 40)
+                        e.nameLabel.TextColor3 = t.color
+                        e.nameLabel.Position = UDim2.fromOffset(sx, sy - 14)
+                        e.nameLabel.Size = UDim2.fromOffset(220, 18)
+                        e.nameLabel.Visible = true
+                        if CONFIG.EspDistance then
+                            e.distLabel.Text = string.format("%d studs", math.floor(t.dist))
+                            e.distLabel.Position = UDim2.fromOffset(sx, sy + 10)
+                            e.distLabel.Size = UDim2.fromOffset(100, 14)
+                            e.distLabel.Visible = true
+                        else
+                            e.distLabel.Visible = false
+                        end
+                        e.hpBack.Visible = false
+                    end
+                end
+            end
+        end
+    end
+    for key, e in pairs(State.esp.entries) do
+        if not used[key] then hideEspEntry(e) end
+    end
+    State.esp.counts = counts
+    State.esp.lastCount = 0
+    for _, n in pairs(counts) do State.esp.lastCount = State.esp.lastCount + n end
+    State.esp.lastUpdate = os.clock()
+end
+
+local function espLoop()
+    while State.running do
+        task.wait(1 / 24)
+        local now = os.clock()
+        local any = CONFIG.EspPlayers or CONFIG.EspCurses or CONFIG.EspNPCs or CONFIG.EspPickups or CONFIG.EspMission
+        if any and State.esp.gui and State.esp.gui.Parent then
+            local ok, err = pcall(renderEsp)
+            if not ok and CONFIG.VerboseLog and now - (State.esp.lastErrorLog or 0) > 2.0 then
+                State.esp.lastErrorLog = now
+                log("ESP error: %s", tostring(err))
+            end
+            State.esp.enabled = true
+        else
+            if State.esp.enabled then
+                for _, e in pairs(State.esp.entries) do hideEspEntry(e) end
+                State.esp.enabled = false
+                State.esp.lastCount = 0
+                State.esp.counts = { player = 0, curse = 0, npc = 0, pickup = 0, mission = 0 }
+            end
+            task.wait(0.2)
+        end
+    end
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Status paragraphs
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function countEnabledTables(t)
+    local out = {}
+    if type(t) ~= "table" then return out end
+    for k, v in pairs(t) do
+        if type(v) == "number" then out[#out + 1] = tostring(k) .. "=" .. tostring(v) end
+    end
+    table.sort(out)
+    return out
+end
+
+local function refreshStatus(force)
+    if not State.booted then return end
+    local now = os.clock()
+    if not force and now - State.lastStatusRefresh < 0.35 then return end
+    State.lastStatusRefresh = now
+    local _, root, hum = getChar()
+    local hp = hum and hum.Health or 0
+    local maxHp = hum and hum.MaxHealth or 0
+    local lives = tonumber(LocalPlayer:GetAttribute("Lives"))
+    local lifeMode = tostring(LocalPlayer:GetAttribute("LifeMode") or "?")
+    local area = tostring(LocalPlayer:GetAttribute("Area") or "?")
+    local region = tostring(LocalPlayer:GetAttribute("Region") or "?")
+    local yen = getYen()
+    local level = tostring(LocalPlayer:GetAttribute("Level") or "?")
+    local job = getJob()
+    local jobLine = "None"
+    if job then
+        local remain = jobRemaining(job)
+        local remainTxt = remain and string.format("%d:%02d", math.max(0, math.floor(remain / 60)), math.max(0, math.floor(remain % 60))) or "--:--"
+        jobLine = string.format("%s [%s] • %s • %s left", tostring(job.Title or job.Kind), tostring(job.Kind), tostring(job.State), remainTxt)
+        local rows = jobRowsText(job)
+        if rows ~= "" then jobLine = jobLine .. "\n  " .. rows end
+    end
+    local fieldLines = {}
+    fieldLines[#fieldLines + 1] = string.format("Character: %s  •  %d/%d HP  •  %s lives %s  •  Level %s", root and "loaded" or "not loaded", math.floor(hp), math.floor(maxHp), tostring(lives or "?"), lifeMode == "perma" and "(PERMA)" or "(" .. lifeMode .. ")", level)
+    fieldLines[#fieldLines + 1] = string.format("Location: %s / %s  •  Yen %s", area, region, tostring(yen))
+    fieldLines[#fieldLines + 1] = "Kagemura job: " .. jobLine
+    if job and job.PinVector and root then
+        fieldLines[#fieldLines + 1] = string.format("Mission pin: %s  •  %.0f studs away", tostring(job.PinName or "?"), (job.PinVector - root.Position).Magnitude)
+    end
+    fieldLines[#fieldLines + 1] = string.format("Automation: Parry %s  •  Farm %s  •  Pickup %s  •  Mission %s  •  Hover %s",
+        CONFIG.AutoParry and "ON" or "OFF", CONFIG.AutoFarm and "ON" or "OFF", CONFIG.AutoPickup and "ON" or "OFF",
+        CONFIG.AutoMission and "ON" or "OFF", (State.hover.active and (State.hover.returning and "RETURNING" or "ON") or "OFF"))
+    fieldLines[#fieldLines + 1] = "Low-HP stop: " .. (CONFIG.FarmLowHPStop and ("ON at " .. tostring(CONFIG.FarmLowHP) .. " HP") or "OFF") .. (State.lastPanic ~= "" and ("  •  last stop: " .. State.lastPanic) or "")
+    setDesc(State.ui.fieldStatus, table.concat(fieldLines, "\n"))
+
+    local p = State.parry
+    local parryLines = {
+        string.format("%s  •  swings seen %d  •  bursts %d  •  parries detected %d", CONFIG.AutoParry and "ON" or "OFF", p.swings, p.bursts, p.parries),
+        string.format("Cadence: hold %dms + gap %dms  •  burst %dms  •  range %d", math.floor(CONFIG.ParryHoldMs), math.floor(CONFIG.ParryGapMs), math.floor(CONFIG.ParryBurstMs), math.floor(CONFIG.ParryRange)),
+        p.lastEnemy ~= "" and string.format("Last enemy attack: %s via %s", p.lastEnemy, p.lastVisual) or "No enemy attack visuals captured yet.",
+    }
+    for i = math.max(1, #p.recent - 2), #p.recent do parryLines[#parryLines + 1] = "  " .. p.recent[i] end
+    setDesc(State.ui.parryStatus, table.concat(parryLines, "\n"))
+
+    local f = State.farm
+    local farmLines = {
+        string.format("%s  •  %s", CONFIG.AutoFarm and "ON" or "OFF", tostring(f.reason or "Off")),
+        string.format("Targets: %s  •  range %d  •  engage %d  •  M1 every %.2fs", CONFIG.FarmTargets == "both" and "curses + NPCs" or "curses only", math.floor(CONFIG.FarmRange), math.floor(CONFIG.FarmEngage), CONFIG.AttackInterval),
+    }
+    if f.target then
+        farmLines[#farmLines + 1] = string.format("Current: %s  •  %.0f HP  •  %.1f studs", f.targetName, f.targetHP, f.targetDist)
+    end
+    setDesc(State.ui.farmStatus, table.concat(farmLines, "\n"))
+
+    local pk = State.pickup
+    setDesc(State.ui.pickupStatus, string.format("%s  •  %s\nPicked up %d  •  range %d  •  corpse loot %s  •  severed heads %s",
+        CONFIG.AutoPickup and "ON" or "OFF", tostring(pk.reason or "Off"), pk.count, math.floor(CONFIG.PickupRange),
+        CONFIG.PickupCorpses and "ON" or "OFF", CONFIG.PickupHeads and "ON" or "OFF"))
+
+    local m = State.mission
+    local mlines = { string.format("%s  •  phase: %s", CONFIG.AutoMission and "ON" or "OFF", tostring(m.phase)) }
+    if job then
+        mlines[#mlines + 1] = string.format("Job: %s [%s] • %s", tostring(job.Title or job.Kind), tostring(job.Kind), tostring(job.State))
+        mlines[#mlines + 1] = "Rows: " .. jobRowsText(job)
+    end
+    mlines[#mlines + 1] = tostring(m.status or "Off")
+    if CONFIG.AutoMission and job then
+        mlines[#mlines + 1] = string.format("Debt policy: %s  •  reserve %d Yen", tostring(CONFIG.MissionDebtMode), math.floor(CONFIG.MissionPayReserve))
+    end
+    setDesc(State.ui.missionStatus, table.concat(mlines, "\n"))
+
+    local h = State.hover
+    local travelLines = {
+        string.format("Step travel: %d studs / %.2fs  •  hover %s  •  depth Y=%d  •  speed %d",
+            math.floor(CONFIG.TravelStep), CONFIG.TravelDelay, h.active and (h.returning and "RETURNING" or "ON") or "OFF",
+            math.floor(CONFIG.UnderMapDepth), math.floor(CONFIG.UnderMapSpeed)),
+        h.active and string.format("Hover pos: %s%s", tostring(root and root.Position or h.pos or "?"), h.returning and "  •  stepping back to surface" or "") or "Hover idle. Toggle it on Travel to descend and hold.",
+        "Anchor rule: never anchor for step travel; unanchored steps were accepted across the map and below it.",
+    }
+    setDesc(State.ui.travelStatus, table.concat(travelLines, "\n"))
+
+    local counts = State.esp.counts or {}
+    local layers = {}
+    if CONFIG.EspPlayers then layers[#layers + 1] = "players" end
+    if CONFIG.EspCurses then layers[#layers + 1] = "curses" end
+    if CONFIG.EspNPCs then layers[#layers + 1] = "NPCs" end
+    if CONFIG.EspPickups then layers[#layers + 1] = "pickups" end
+    if CONFIG.EspMission then layers[#layers + 1] = "mission pin" end
+    setDesc(State.ui.espStatus, string.format("Active layers: %s\nDrawn targets: %d  •  range %d  •  cap %d\nboxes: players %d • curses %d • NPCs %d • pickups %d • mission %d",
+        #layers > 0 and table.concat(layers, ", ") or "none", State.esp.lastCount or 0, math.floor(CONFIG.EspRange), math.floor(CONFIG.EspMaxTargets),
+        counts.player or 0, counts.curse or 0, counts.npc or 0, counts.pickup or 0, counts.mission or 0))
+
+    if State.ui.logBox then
+        local lines = {}
+        for i = math.max(1, #State.logs - 11), #State.logs do lines[#lines + 1] = State.logs[i] end
+        setDesc(State.ui.logBox, #lines > 0 and table.concat(lines, "\n") or "(empty)")
+    end
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Diagnostics
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function buildDiagnostics()
+    local _, root, hum = getChar()
+    local lines = {}
+    local function add(fmt, ...)
+        if select("#", ...) > 0 then
+            lines[#lines + 1] = string.format(fmt, ...)
+        else
+            lines[#lines + 1] = tostring(fmt)
+        end
+    end
+    add("%s v%s — diagnostics @ %s", APP_NAME, APP_VERSION, os.date("%Y-%m-%d %H:%M:%S"))
+    add("PlaceId=%s JobId=%s", tostring(game.PlaceId), tostring(game.JobId))
+    add("Character: root=%s hp=%s/%s lives=%s lifeMode=%s area=%s region=%s yen=%s",
+        tostring(root and root.Position), tostring(hum and hum.Health), tostring(hum and hum.MaxHealth),
+        tostring(LocalPlayer:GetAttribute("Lives")), tostring(LocalPlayer:GetAttribute("LifeMode")),
+        tostring(LocalPlayer:GetAttribute("Area")), tostring(LocalPlayer:GetAttribute("Region")), tostring(getYen()))
+    add("UnderworldJob=%s", tostring(LocalPlayer:GetAttribute("UnderworldJob")))
+    add("GuideNext=%s", tostring(LocalPlayer:GetAttribute("GuideNext")))
+    add("Config=%s", HttpService:JSONEncode(sanitizedConfigCopy()))
+    add("Parry: swings=%d bursts=%d parries=%d lastEnemy=%s lastVisual=%s", State.parry.swings, State.parry.bursts, State.parry.parries, State.parry.lastEnemy, State.parry.lastVisual)
+    add("Farm: reason=%s target=%s hp=%s dist=%s", State.farm.reason, State.farm.targetName, tostring(State.farm.targetHP), tostring(State.farm.targetDist))
+    add("Pickup: reason=%s count=%d last=%s", State.pickup.reason, State.pickup.count, State.pickup.lastPrompt)
+    add("Mission: phase=%s status=%s", tostring(State.mission.phase), tostring(State.mission.status))
+    add("Hover: active=%s returning=%s surface=%s pos=%s", tostring(State.hover.active), tostring(State.hover.returning), tostring(State.hover.surface), tostring(State.hover.pos))
+    add("ESP: lastCount=%d entries=%d", State.esp.lastCount or 0, (function() local n = 0 for _ in pairs(State.esp.entries) do n = n + 1 end return n end)())
+    add("Parry recent:")
+    for _, r in ipairs(State.parry.recent) do add("  " .. r) end
+    add("Nearby entities:")
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    local listed = {}
+    if ents and root then
+        for _, model in ipairs(ents:GetChildren()) do
+            if model:IsA("Model") then
+                local pos = entityPos(model)
+                local h = model:FindFirstChildOfClass("Humanoid")
+                if pos and h then
+                    local d = (pos - root.Position).Magnitude
+                    if d <= 150 then
+                        listed[#listed + 1] = { d = d, text = string.format("  %.0f %s faction=%s curse=%s kaisen=%s hp=%.0f pos=%s",
+                            d, model.Name, tostring(model:GetAttribute("Faction")), tostring(model:GetAttribute("CurseName")),
+                            tostring(model:GetAttribute("KaisenName")), h.Health, tostring(pos)) }
+                    end
+                end
+            end
+        end
+        table.sort(listed, function(a, b) return a.d < b.d end)
+        for i = 1, math.min(#listed, 24) do add(listed[i].text) end
+    end
+    add("Nearby pickups/mission prompts:")
+    local nearPrompts = {}
+    for prompt in pairs(getPromptCache()) do
+        if prompt.Parent and prompt.Enabled then
+            local pos = promptPos(prompt)
+            if pos and root then
+                local d = (pos - root.Position).Magnitude
+                if d <= 70 and (isPromptWhitelisted(prompt) or missionPromptAllowed(prompt) or prompt:GetAttribute("KaisenPrompt") == true or prompt:GetFullName():find("StandingTalk", 1, true)) then
+                    nearPrompts[#nearPrompts + 1] = { d = d, text = string.format("  %.0f %s action=%s object=%s attrs=%s", d, prompt:GetFullName(), tostring(prompt.ActionText), tostring(prompt.ObjectText), tostring(prompt:GetAttribute("MissionPrompt"))) }
+                end
+            end
+        end
+    end
+    table.sort(nearPrompts, function(a, b) return a.d < b.d end)
+    for i = 1, math.min(#nearPrompts, 20) do add(nearPrompts[i].text) end
+    add("Recent log:")
+    for i = math.max(1, #State.logs - 39), #State.logs do add("  " .. State.logs[i]) end
+    return table.concat(lines, "\n")
+end
+
+local function refreshDiagnostics(copyOnly)
+    local text = buildDiagnostics()
+    if typeof(writefile) == "function" then pcall(writefile, DIAG_FILE, text) end
+    if not copyOnly then log("Diagnostics written to %s", DIAG_FILE) end
+    return text
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- Background monitors, actions, unload and boot
+-- ────────────────────────────────────────────────────────────────────────────
+
+local function monitorLoop()
+    while State.running do
+        task.wait(0.5)
+        local lives = tonumber(LocalPlayer:GetAttribute("Lives"))
+        if State.lastLives and lives and lives < State.lastLives then
+            State.lastLifeLossAt = os.clock()
+            log("LIFE LOST: %s -> %s", tostring(State.lastLives), tostring(lives))
+            if State.hover.active then State.actions.hoverStop("life lost") end
+            stopAllAutomation(string.format("a life was lost (%s -> %s)", tostring(State.lastLives), tostring(lives)), true)
+        end
+        State.lastLives = lives
+        local _, root, hum = getChar()
+        if hum and hum.Health <= 0 and (CONFIG.AutoFarm or CONFIG.AutoMission or CONFIG.AutoParry or CONFIG.AutoPickup) then
+            stopAllAutomation("character died", true)
+        elseif CONFIG.FarmLowHPStop and hum and hum.Health > 0 and hum.Health <= CONFIG.FarmLowHP and (CONFIG.AutoFarm or CONFIG.AutoMission) then
+            stopAllAutomation(string.format("low HP (%d/%d)", math.floor(hum.Health), math.floor(hum.MaxHealth or 100)), false)
+        end
+    end
+end
+
+local function statusLoop()
+    while State.running do
+        task.wait(0.25)
+        pcall(refreshStatus, false)
+    end
+end
+
+State.actions = State.actions or {}
+
+State.actions.hoverStart = function()
+    if State.hover.active or State.hover.returning then
+        log("Hover already active/returning")
+        syncToggle("UnderMapHover", State.hover.active)
+        return
+    end
+    if CONFIG.UnderMapHover then CONFIG.UnderMapHover = false end
+    local ch, root, hum = getChar()
+    if not (ch and root and hum) or hum.Health <= 0 then
+        State.hover.active = false
+        CONFIG.UnderMapHover = false
+        syncToggle("UnderMapHover", false)
+        State.lastPanic = "hover refused: no living character"
+        return
+    end
+    if readDialogue("KaisenTalk") and readDialogue("KaisenTalk").open then
+        CONFIG.UnderMapHover = false
+        syncToggle("UnderMapHover", false)
+        State.lastPanic = "hover refused while Kaisen dialogue is open"
+        return
+    end
+    if readDialogue("Standing") and readDialogue("Standing").open then
+        CONFIG.UnderMapHover = false
+        syncToggle("UnderMapHover", false)
+        State.lastPanic = "hover refused while Kagemura dialogue is open"
+        return
+    end
+    releaseAllVirtual()
+    releaseMove("farm")
+    releaseMove("mission")
+    State.hover.surface = root.Position
+    State.hover.pos = root.Position
+    State.hover.active = true
+    State.hover.returning = false
+    State.hover.lastStep = os.clock()
+    CONFIG.UnderMapHover = true
+    syncToggle("UnderMapHover", true)
+    log("Under-map hover started from %s toward Y=%d", tostring(root.Position), math.floor(clampf(CONFIG.UnderMapDepth, -120, 0)))
+end
+
+State.actions.hoverStop = function(reason)
+    local h = State.hover
+    if not h.active and not h.returning then
+        CONFIG.UnderMapHover = false
+        syncToggle("UnderMapHover", false)
+        return
+    end
+    if h.returning then return end
+    h.returning = true
+    releaseAllVirtual()
+    syncToggle("UnderMapHover", false)
+    State.lastPanic = "hover return: " .. tostring(reason or "stopped")
+    log("Under-map hover returning to surface (%s)", tostring(reason or "stopped"))
+end
+
+State.actions.hoverRestoreBlocking = function()
+    local h = State.hover
+    if not h.active and not h.returning then
+        CONFIG.UnderMapHover = false
+        return true
+    end
+    h.returning = true
+    releaseAllVirtual()
+    local ok = false
+    for _ = 1, 40 do
+        local done = hoverStepReturn()
+        if done then ok = true break end
+        task.wait(0.055)
+    end
+    h.active = false
+    h.returning = false
+    h.pos = nil
+    CONFIG.UnderMapHover = false
+    syncToggle("UnderMapHover", false)
+    return ok
+end
+
+State.actions.diagnostics = function(copyOnly)
+    return refreshDiagnostics(copyOnly)
+end
+
+State.actions.panic = function(reason)
+    stopAllAutomation(reason or "panic", true)
+    if State.hover.active then
+        State.actions.hoverStop("panic")
+    end
+end
+
+State.actions.unload = function()
+    if not State.running and not State.booted then return end
+    State.running = false
+    State.booted = false
+    pcall(function()
+        if State.hover.active then State.actions.hoverRestoreBlocking() end
+    end)
+    releaseAllVirtual()
+    for _, conn in pairs(State.conns) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(State.conns)
+    if State.esp.gui then pcall(function() State.esp.gui:Destroy() end) end
+    if State.ui.window then
+        pcall(function()
+            if type(State.ui.window.Destroy) == "function" then State.ui.window:Destroy() end
+        end)
+    end
+    local ok, env = pcall(getgenv)
+    if ok and type(env) == "table" and env.CalamityGameHub and env.CalamityGameHub.state == State then
+        env.CalamityGameHub = nil
+    end
+    pcall(print, "[CalamityFieldKit] unloaded")
+end
+
+State.actions.open = function()
+    if State.ui.window then
+        if type(State.ui.window.Open) == "function" then pcall(State.ui.window.Open, State.ui.window)
+        elseif type(State.ui.window.Show) == "function" then pcall(State.ui.window.Show, State.ui.window) end
+    end
+end
+
+local function bindGlobalInputs()
+    local conn = UserInputService.InputBegan:Connect(function(input, _processed)
+        if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode == PANIC_KEY then
+            State.actions.panic("panic key F9")
+        end
+    end)
+    State.conns.keys = conn
+end
+
+local function setupPromptCache()
+    getPromptCache()
+    local addConn = workspace.DescendantAdded:Connect(function(d)
+        if d:IsA("ProximityPrompt") then State.promptCache[d] = true end
+    end)
+    State.conns.promptAdd = addConn
+end
+
+local okInit, initErr = pcall(function()
+    loadConfig()
+    for _, k in ipairs(AUTOMATION_KEYS) do CONFIG[k] = false end
+    ensureApi()
+    buildUI()
+    setupPromptCache()
+    bindGlobalInputs()
+    setupVisualHook()
+    State.uiSyncing = false
+    local function launch(name, fn)
+        local thread = task.spawn(function()
+            local ok, err = pcall(fn)
+            if not ok then
+                log("Worker %s crashed: %s", name, tostring(err))
+            end
+        end)
+        State.threads[name] = thread
+    end
+    launch("parry", parryLoop)
+    launch("farm", farmLoop)
+    launch("pickup", pickupLoop)
+    launch("mission", missionLoop)
+    launch("hover", hoverLoop)
+    launch("esp", espLoop)
+    launch("monitor", monitorLoop)
+    launch("status", statusLoop)
+    launch("visual-retry", function()
+        while State.running do
+            if not State.conns.visual then setupVisualHook() end
+            task.wait(2.0)
+        end
+    end)
+    refreshStatus(true)
+    log("All workers started")
+end)
+
+if not okInit then
+    State.booted = false
+    log("BOOT ERROR: %s", tostring(initErr))
+    if typeof(writefile) == "function" then
+        pcall(writefile, DIAG_FILE, "BOOT ERROR\n" .. tostring(initErr) .. "\n" .. table.concat(State.logs, "\n"))
+    end
+    error(initErr)
+end
+
+getgenv().CalamityGameHub = {
+    state = State,
+    config = CONFIG,
+    actions = State.actions,
+    version = APP_VERSION,
+    app = APP_NAME,
+}
+
+if not IS_GAMEPLAY then
+    log("Loaded outside the known gameplay place; only UI, ESP and read-only diagnostics are recommended.")
+end
+
+return State
