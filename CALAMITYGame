@@ -179,6 +179,25 @@
 --     InputHoldBegin/End (E fallback), checks ShrinesKnown and then fires
 --     Shrine:FireServer("leave"). Travel tab button "Unlock all shrine travel
 --     points" runs the whole loop (16 shrines on the map).
+--
+-- v1.1.18 (2026-12-31 ~16:40 ET, user request: "you gotta detect it faster
+-- during missions it keeps getting me low when you dont detect the npc and it
+-- needed to be auto attached"):
+--   * Mission-enemy detection for "The crowd": the hidden curse user carries
+--     Faction="CurseUser" + MissionCrowd=<MissionWith> (no MissionTarget
+--     attribute — that is only the Jujutsu Tech "hit" enemies). Live
+--     crowd_undercity at 16:31–16:32 ET: Auto-Farm reported "No curse in
+--     range" while the revealed curse user (149 HP) chased and hit us down
+--     from 111 to 65 HP. farmTargetAllowed and selectMissionAutoTarget now
+--     accept MissionCrowd too, so the revealed curse user is picked up on
+--     the next 80 ms scan and glued above (auto-attach) with M1s — never the
+--     disguised crowd members (no Faction) or the Kaisen assessor.
+--   * Shrine unlock: retry each unknown shrine up to 3 times with <= 4-stud
+--     unanchored CFrame step-in hops, fire the Kneel prompt only when the
+--     real prompt distance is d <= MaxActivationDistance (the old d <=
+--     maxDist + 2 gate fired from outside reach), and leave + settle 1 s
+--     between attempts (the live pass-1/2 misses were east_road d=62,
+--     north_woods d=12.5/11.0 and tokyo d=2.8).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -191,7 +210,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.17"
+local APP_VERSION = "1.1.18"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1283,6 +1302,22 @@ end
 local function isKaisen(model)
     if typeof(model) ~= "Instance" or not model:IsA("Model") then return false end
     return model:GetAttribute("Faction") == "Kaisen" or model:GetAttribute("Kaisen") ~= nil
+end
+
+-- v1.1.18: the active mission's own tagged curse users. "Hit" missions use
+-- MissionTarget=<MissionWith>; "The crowd" (crowd_undercity) uses
+-- MissionCrowd=<MissionWith> and only gets Faction="CurseUser" once the game
+-- reveals the curse user (disguised crowd members carry no Faction at all, so
+-- they are never selected here — and civilians are explicitly excluded).
+local function isMissionEnemy(model, missionWith)
+    if typeof(model) ~= "Instance" or not model:IsA("Model") then return false end
+    if model:GetAttribute("CivilianName") ~= nil then return false end
+    local faction = model:GetAttribute("Faction")
+    if faction ~= "CurseUser" and model:GetAttribute("CurseUser") ~= true then return false end
+    missionWith = missionWith or LocalPlayer:GetAttribute("MissionWith")
+    if missionWith == nil then return false end
+    return model:GetAttribute("MissionTarget") == missionWith
+        or model:GetAttribute("MissionCrowd") == missionWith
 end
 
 local function isPlayerCharacter(model)
@@ -4897,15 +4932,13 @@ local function farmTargetAllowed(model, job)
     if not hum or hum.Health <= 0 then return false, false end
     if model == LocalPlayer.Character or Players:GetPlayerFromCharacter(model) then return false, false end
     local curse = isCurse(model)
-    -- Jujutsu Tech mission enemies (live 06:10 "The Takeover"): the curse users
-    -- are Faction="CurseUser" with MissionTarget=<MissionWith> and MissionStage=<n>.
-    -- isKaisen() only accepts Faction="Kaisen"/Kaisen, so Auto-Farm used to ignore
-    -- the very enemies the mission asks us to beat (and Auto-Abilities never armed).
-    -- Treat the active mission's own tagged enemies as valid targets.
-    local missionWith = LocalPlayer:GetAttribute("MissionWith")
-    local missionEnemy = (not curse) and missionWith ~= nil
-        and model:GetAttribute("MissionTarget") == missionWith
-        and (model:GetAttribute("Faction") == "CurseUser" or model:GetAttribute("CurseUser") == true)
+    -- Jujutsu Tech mission enemies (live 06:10 "The Takeover") are Faction=
+    -- "CurseUser" + MissionTarget=<MissionWith> + MissionStage=<n>; "The crowd"
+    -- (live 16:32 round 24) tags its revealed curse user with MissionCrowd=
+    -- <MissionWith> instead. isKaisen() only accepts Faction="Kaisen"/Kaisen, so
+    -- Auto-Farm used to ignore the very enemies the mission asks us to beat
+    -- (and Auto-Abilities never armed). isMissionEnemy accepts both tags.
+    local missionEnemy = (not curse) and isMissionEnemy(model)
     local npc = (isKaisen(model) or missionEnemy) and not curse
     local allow = false
     if curse or missionEnemy then
@@ -5472,6 +5505,27 @@ selectMissionAutoTarget = function(rootPos, job, now)
             end
         end
         if ybest then return pack(ybest, ybestPos, ybestHum, ybestName) end
+    end
+    -- v1.1.18: "The crowd" missions tag the revealed curse user with
+    -- Faction="CurseUser" + MissionCrowd=<MissionWith> (no MissionTarget).
+    -- Engage and chase them the moment they're revealed; disguised crowd
+    -- members carry no Faction and are never selected here.
+    if ents then
+        local mbest, mbestPos, mbestHum, mbestName, mbestD = nil, nil, nil, "", math.huge
+        for _, model in ipairs(ents:GetChildren()) do
+            if model:IsA("Model") and isMissionEnemy(model) then
+                local hum = model:FindFirstChildOfClass("Humanoid")
+                local pos = entityPos(model)
+                if pos and hum and hum.Health > 0 and not safeZoneAt(pos) then
+                    local d = (pos - rootPos).Magnitude
+                    if d <= fightRange and d < mbestD then
+                        mbest, mbestPos, mbestHum, mbestD = model, pos, hum, d
+                        mbestName = tostring(model:GetAttribute("CurseName") or model:GetAttribute("CurseUserName") or model.Name)
+                    end
+                end
+            end
+        end
+        if mbest then return pack(mbest, mbestPos, mbestHum, mbestName) end
     end
     -- Curses close to us are threats; during a fight row use the full radius.
     local phase = tostring(State.mission.phase or "")
@@ -10644,41 +10698,64 @@ State.actions.unlockShrines = function()
                 local goal = s.at + Vector3.new(0, 2.5, 0)
                 local ok = runTo(goal, 4.5, 30, "shrine")
                 if not ok then ok = runTo(goal, 6, 16, "shrine") end
-                local _, root = getChar()
-                local d = root and (s.at - root.Position).Magnitude or 999
+                -- v1.1.18: live pass-1/2 misses (east_road d=62, north_woods
+                -- d=12.5/11.0, tokyo d=2.8) came from firing the Kneel prompt
+                -- at d=maxDist+2 (outside reach) and from one-shot kneels.
+                -- Step in with small unanchored CFrame hops (large hops get
+                -- rewound), only fire when the real prompt distance is
+                -- d <= MaxActivationDistance, and retry up to 3 times with a
+                -- leave + 1 s settle between tries.
                 local prompt = s.prompt
                 local maxDist = (prompt and tonumber(prompt.MaxActivationDistance)) or 9
-                if root and d > (maxDist - 1) and State.running then
-                    -- final short CFrame step to get inside the prompt's reach
-                    local np = Vector3.new(s.at.X, root.Position.Y, s.at.Z)
-                    root.Anchored = false
-                    root.AssemblyLinearVelocity = Vector3.zero
-                    root.CFrame = CFrame.new(np)
-                    task.wait(0.25)
-                end
-                _, root = getChar()
-                d = root and (s.at - root.Position).Magnitude or 999
-                if prompt and prompt.Enabled and d <= (maxDist + 2) then
-                    pcall(function() prompt:InputHoldBegin() end)
-                    task.wait(0.12)
-                    pcall(function() prompt:InputHoldEnd() end)
-                    for i = 1, 8 do
-                        task.wait(0.25)
-                        if shrinesKnownIds()[s.id] then break end
-                        if i == 3 and FN.tapKeyCode then pcall(function() FN.tapKeyCode(Enum.KeyCode.E, 0.07) end) end
+                local ppos = (prompt and promptPos(prompt)) or s.at
+                local reach = math.max(2.0, maxDist - 1.0)
+                local learned = shrinesKnownIds()[s.id]
+                local attempt, lastD = 0, 999
+                while not learned and attempt < 3 and State.running do
+                    attempt = attempt + 1
+                    for _ = 1, 10 do
+                        local _, root = getChar()
+                        if not root then break end
+                        local flat = Vector3.new(ppos.X - root.Position.X, 0, ppos.Z - root.Position.Z)
+                        local fd = flat.Magnitude
+                        if fd <= reach then break end
+                        local stepLen = math.min(4.0, math.max(0.8, fd - reach * 0.5))
+                        local np = root.Position + flat.Unit * stepLen
+                        root.Anchored = false
+                        root.AssemblyLinearVelocity = Vector3.zero
+                        root.CFrame = CFrame.new(np)
+                        task.wait(0.13)
+                    end
+                    local _, root = getChar()
+                    lastD = root and (ppos - root.Position).Magnitude or 999
+                    if prompt and prompt.Enabled and lastD <= maxDist then
+                        pcall(function() prompt:InputHoldBegin() end)
+                        task.wait(0.12)
+                        pcall(function() prompt:InputHoldEnd() end)
+                        for i = 1, 8 do
+                            task.wait(0.25)
+                            if shrinesKnownIds()[s.id] then learned = true break end
+                            if i == 3 and FN.tapKeyCode then pcall(function() FN.tapKeyCode(Enum.KeyCode.E, 0.07) end) end
+                        end
+                    end
+                    if shrinesKnownIds()[s.id] then learned = true end
+                    if not learned then
+                        log("Shrine unlock: %s attempt %d/3 not learned (d=%.1f, maxDist=%s, prompt=%s, enabled=%s)", s.id, attempt, lastD, tostring(maxDist), tostring(prompt ~= nil), tostring(prompt and prompt.Enabled))
+                        pcall(function() if API.ShrineRemote then API.ShrineRemote:FireServer("leave") end end)
+                        task.wait(1.0)
                     end
                 end
-                if shrinesKnownIds()[s.id] then
+                if learned then
                     State.shrines.unlocked = (State.shrines.unlocked or 0) + 1
                     log("Shrine unlocked: %s — %d/%d shrine travel points known", s.id, shrineKnownCount(), total)
                     if State.shrines.unlocked == 1 or State.shrines.unlocked % 3 == 0 then
                         setShrineStatus(string.format("Shrine unlocked: %s — %d/%d known", s.id, shrineKnownCount(), total))
                     end
                 else
-                    log("Shrine unlock: %s not learned (d=%.1f, prompt=%s, enabled=%s)", s.id, d, tostring(prompt ~= nil), tostring(prompt and prompt.Enabled))
+                    log("Shrine unlock: %s not learned after %d attempt(s) (d=%.1f, maxDist=%s, prompt=%s, enabled=%s)", s.id, attempt, lastD, tostring(maxDist), tostring(prompt ~= nil), tostring(prompt and prompt.Enabled))
                 end
                 pcall(function() if API.ShrineRemote then API.ShrineRemote:FireServer("leave") end end)
-                task.wait(0.35)
+                task.wait(1.0)
             end
         end
         State.shrines.known = shrineKnownCount()
