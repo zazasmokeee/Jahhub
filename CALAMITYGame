@@ -337,6 +337,23 @@
 --     already-dead Ice Serpent spawn while Mahoraga/adds attacked, because a
 --     natural pick only ever allowed natural-boss targets.
 --   * Code-only: not live-tested in combat (safe-only round on the last life).
+--
+-- v1.1.29 (2026-12-31 ~18:20 ET):
+--   * AutoChargeCE: the status no longer claims "Charging while idle & safe"
+--     when the game is not actually charging. Live 18:10-18:18 ET: at the
+--     teahouse and just outside the safe zone in Kagenuma the hub held Charge
+--     (VirtualKeys.IsDown("Charge")=true) yet CursedCharging stayed false and
+--     CursedEnergy stayed 0/192 — the game blocks charging there (Round 3
+--     verified charging works in the wild). The loop now remembers CE at hold
+--     start; if CursedCharging is false and CE has not risen after 2.0 s of
+--     holding it logs once and shows "Holding Charge — CE not rising
+--     (charging looks blocked here)"; it still stops on movement/threat and
+--     returns to the normal "Charging while idle & safe" text once CE rises.
+--   * Panic at a safe zone no longer logs "AUTOMATION STOP: <reason>" twice:
+--     the second stopAllAutomation call (already_safe / busy / unavailable)
+--     passes quiet=true; the webhook and the "Panic: already inside a safe
+--     zone; all automation stopped" line are unchanged.
+--   * Both live-verified on v1.1.29 at the safe teahouse (Round 35).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -349,7 +366,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.28"
+local APP_VERSION = "1.1.29"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2820,7 +2837,7 @@ function FN.inventoryScanText(force)
     return text
 end
 
-local function stopAllAutomation(reason, stopParryToo, skipWebhook)
+local function stopAllAutomation(reason, stopParryToo, skipWebhook, quiet)
     reason = reason or "stopped"
     CONFIG.AutoFarm = false
     CONFIG.AutoMission = false
@@ -2863,7 +2880,7 @@ local function stopAllAutomation(reason, stopParryToo, skipWebhook)
     State.farm.reason = "Stopped: " .. tostring(reason)
     State.mission.status = "Stopped: " .. tostring(reason)
     State.pickup.reason = "Stopped: " .. tostring(reason)
-    log("AUTOMATION STOP: %s", tostring(reason))
+    if not quiet then log("AUTOMATION STOP: %s", tostring(reason)) end
     local lower = string.lower(tostring(reason or ""))
     if not skipWebhook and (lower:find("low hp", 1, true) or lower:find("life", 1, true) or lower:find("panic", 1, true) or lower:find("died", 1, true)) then
         local _, _, hum = getChar()
@@ -4211,6 +4228,8 @@ local function buildUI()
             if v ~= true then
                 pcall(function() FN.setChargeKey(false) end)
                 State.charge.holding = false
+                State.charge.blockedHere = false
+                State.charge.startCe = nil
                 State.charge.status = "Off"
             end
         end,
@@ -7947,6 +7966,8 @@ function FN.chargeLoop()
         if not CONFIG.AutoChargeCE then
             if Q.holding then FN.setChargeKey(false) end
             Q.holding = false
+            Q.blockedHere = false
+            Q.startCe = nil
             Q.status = "Off"
             continue
         end
@@ -8009,15 +8030,39 @@ function FN.chargeLoop()
                 local ok = FN.setChargeKey(true)
                 Q.holding = ok
                 Q.startedAt = os.clock()
+                Q.startCe = ce
+                Q.blockedHere = false
                 log("Auto-charge CE: holding Charge (CE %.0f/%.0f)", ce, maxCE)
             end
-            Q.status = string.format("Charging while idle & safe — CE %.0f/%.0f (stops on movement/threat)", ce, maxCE)
+            -- v1.1.29: only report charging when the game is actually charging.
+            -- In Kagenuma (safe zone and the open ground just outside) the game
+            -- accepts Charge (IsDown true) but CursedCharging stays false and
+            -- CE stays at 0, while the old status still said "Charging".
+            local charging = lp:GetAttribute("CursedCharging") == true
+            local startCe = tonumber(Q.startCe) or ce
+            if charging or ce > startCe + 0.5 then
+                Q.blockedHere = false
+            elseif Q.holding and (os.clock() - (Q.startedAt or os.clock())) >= 2.0 then
+                if not Q.blockedHere then
+                    Q.blockedHere = true
+                    log("Auto-charge CE: held Charge %.1fs but CE is not rising (%.0f/%.0f) — charging looks blocked here (safe zone/town region?)", os.clock() - (Q.startedAt or os.clock()), ce, maxCE)
+                end
+            end
+            if not Q.holding then
+                Q.status = "Could not hold Charge (key send failed)"
+            elseif Q.blockedHere then
+                Q.status = string.format("Holding Charge — CE not rising (charging looks blocked here) • CE %.0f/%.0f", ce, maxCE)
+            else
+                Q.status = string.format("Charging while idle & safe — CE %.0f/%.0f (stops on movement/threat)", ce, maxCE)
+            end
         else
             if Q.holding then
                 FN.setChargeKey(false)
                 Q.holding = false
                 log("Auto-charge CE: stopped (%s)", reason)
             end
+            Q.blockedHere = false
+            Q.startCe = nil
             Q.status = string.format("Idle — not charging (%s) • CE %.0f/%.0f", reason, ce, maxCE)
         end
     end
@@ -11829,7 +11874,7 @@ State.actions.panic = function(reason, forceRetreat)
             )
             return
         end
-        stopAllAutomation(reason, true)
+        stopAllAutomation(reason, true, nil, true)
         if res == "already_safe" then
             log("Panic: already inside a safe zone; all automation stopped")
         elseif res == "busy" then
