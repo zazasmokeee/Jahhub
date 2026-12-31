@@ -272,6 +272,16 @@
 --     engaged and fought; if every place is on cooldown the hub waits and
 --     re-checks readiness every loop instead of circling. The status line
 --     shows the current place, circle countdown and skipped (cooldown) bosses.
+--
+-- v1.1.23 (2026-12-31 ~17:09 ET, live picker integration fixes):
+--   * WindUI Dropdown:Refresh()/Set() re-fires the picker's callback with the
+--     same value; v1.1.22 therefore reset the boss hunt on every list refresh
+--     (the log repeated "Auto-kill target" / "Boss hunt: target" and
+--     re-issued travel every ~2 s, so the character barely moved). The
+--     callback now ignores a value equal to CONFIG.FarmPick.
+--   * The currently selected value is kept in the refreshed list even when it
+--     is not alive right now (dead living target / boss on cooldown), so the
+--     dropdown does not silently jump to another entry while hunting it.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -284,7 +294,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.22"
+local APP_VERSION = "1.1.23"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2980,6 +2990,10 @@ local function buildUI()
         Callback = function(v)
             local val = tostring(v or "Auto (nearest)")
             if val == "Auto (nearest)" then val = "" end
+            -- v1.1.23: WindUI Refresh()/Set() re-fires the callback with the same
+            -- value; ignore those so they do not reset the hunt / spam logs.
+            local cur = trim(tostring(CONFIG.FarmPick or ""))
+            if val == cur then return end
             setOption("FarmPick", val)
             State.boss.lastRefresh = 0
             State.boss.startedAt = os.clock()
@@ -5146,6 +5160,28 @@ function FN.refreshFarmPickList(force)
         end
         push(display, e)
     end
+    -- v1.1.23: keep the currently selected value in the list even if it is not
+    -- alive right now (a dead living target, a boss on cooldown), so the
+    -- dropdown does not silently jump to another entry while we hunt it.
+    local wanted = trim(tostring(CONFIG.FarmPick or ""))
+    if wanted ~= "" and not map[wanted] then
+        local kind, name = "living", wanted
+        local n1 = wanted:match("^BOSS (.-) · ")
+        local n2 = wanted:match("^CHALLENGE (.-) %(talk to start%)")
+        local n3 = wanted:match("^FEAST (.-) %(boss%)")
+        if n1 then kind, name = "natural", n1
+        elseif n2 then kind, name = "challenge", n2
+        elseif n3 then kind, name = "feast", n3
+        else name = string.gsub(wanted, " · alive$", "") end
+        local parsed = { kind = kind, name = name, key = kind .. "|" .. name }
+        if kind ~= "living" then
+            for _, ce in ipairs(catalog) do
+                if ce.name == name and ce.kind == kind then parsed = ce break end
+            end
+        end
+        list[#list + 1] = wanted
+        map[wanted] = parsed
+    end
     map["Auto (nearest)"] = nil
     local changed = false
     local old = B.list
@@ -5159,9 +5195,8 @@ function FN.refreshFarmPickList(force)
     local dd = State.ui and State.ui.farmPickDropdown
     if changed and dd then
         pcall(function() dd:Refresh(list) end)
-        local want = trim(tostring(CONFIG.FarmPick or ""))
-        if want ~= "" and map[want] then
-            pcall(function() if dd.Set then dd:Set(want) elseif dd.SetValue then dd:SetValue(want) end end)
+        if wanted ~= "" and map[wanted] then
+            pcall(function() if dd.Set then dd:Set(wanted) elseif dd.SetValue then dd:SetValue(wanted) end end)
         end
     end
     return list
