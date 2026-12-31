@@ -1902,7 +1902,10 @@ function Chrome.clampRoot()
     local x, y = pos.X.Offset, pos.Y.Offset
     if sw >= vp.X then x = (vp.X - sw) / 2 else x = Util.clamp(x, 0, vp.X - sw) end
     if sh >= vp.Y then y = (vp.Y - sh) / 2 else y = Util.clamp(y, 0, vp.Y - sh) end
-    App.root.Position = UDim2.fromOffset(math.floor(x), math.floor(y))
+    x, y = math.floor(x), math.floor(y)
+    if x ~= pos.X.Offset or y ~= pos.Y.Offset then
+        App.root.Position = UDim2.fromOffset(x, y)
+    end
 end
 
 function Chrome.centerRoot()
@@ -5768,17 +5771,21 @@ local function bootHub()
 
     App.running = true
     task.spawn(function()
+        local tick = 0
         while App.running do
             task.wait(1)
+            tick = tick + 1
             if not App.running then break end
             if not App.screen or not App.screen.Parent then break end
             Chrome.updateScale()
-            Chrome.update()
+            -- Header text/colors rarely change; refresh them every other tick
+            -- instead of touching every label every second.
+            if tick % 2 == 0 then Chrome.update() end
             if App.visible and not App.fetching and Game.ok and not App.noFetch then
                 local now = os.time()
-                if App.tab == "life" and now - (App.data.listAt or 0) >= 15 then
+                if App.tab == "life" and now - (App.data.listAt or 0) >= 25 then
                     App.fetchData(false, true)
-                elseif App.tab == "specials" and now - (App.data.specialAt or 0) >= 4 then
+                elseif App.tab == "specials" and now - (App.data.specialAt or 0) >= 8 then
                     App.fetchData(false, true)
                 end
             end

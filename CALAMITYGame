@@ -153,6 +153,14 @@ local DEFAULT_CONFIG = {
     AutoChants = false,
     ChantDelayMs = 350,
 
+    -- Hidden (stealth) movement: smooth tweened hops that avoid nearby players
+    HiddenMode = false,
+    HiddenRoute = "around", -- around | air
+    HiddenSpeed = 18,
+    HiddenHop = 8,
+    HiddenAvoidRadius = 26,
+    HiddenAirHeight = 10,
+
     -- Category 1: hardening
     ParryMode = "burst", -- burst | single | hold
     ParryDelayMs = 0,
@@ -231,6 +239,16 @@ local PROFILE_KEYS = {
 
 local CONFIG = {}
 local FN = {} -- namespaced helpers keep the main chunk under Luau's 200-local register limit
+FN.PROFILE_SLOTS = { "default", "Farm", "Mission", "AFK", "Test" }
+FN.ABILITY_SLOT_LABELS = { "Slot 1 (Veil)", "Slot 2 (Divine Dogs)", "Slot 3 (Toad)", "Slot 4 (Rabbit Escape)", "Slot 5", "Slot 6" }
+FN.BLACKLIST_LABELS = { "Severed heads", "Rations / food", "Junk words (junk, trash, scrap)" }
+FN.INVEST_PRESETS = {
+    { label = "Balanced — Strength first", value = "Strength,Agility,Defense,Reserves,Output,Barrier,Intelligence" },
+    { label = "Agility first", value = "Agility,Strength,Defense,Reserves,Output,Barrier,Intelligence" },
+    { label = "Defense first", value = "Defense,Agility,Strength,Reserves,Output,Barrier,Intelligence" },
+    { label = "Cursed energy first (Output, Reserves, Barrier)", value = "Output,Reserves,Barrier,Agility,Strength,Defense,Intelligence" },
+    { label = "Intelligence first", value = "Intelligence,Agility,Defense,Reserves,Output,Barrier,Strength" },
+}
 for k, v in pairs(DEFAULT_CONFIG) do CONFIG[k] = v end
 
 local function sanitizedConfigCopy()
@@ -335,6 +353,60 @@ end
 
 CONFIG.InvestPriority = sanitizeInvestPriority(CONFIG.InvestPriority)
 
+function FN.investPresetLabel(value)
+    local norm = sanitizeInvestPriority(value)
+    for _, p in ipairs(FN.INVEST_PRESETS) do
+        if p.value == norm then return p.label end
+    end
+    return FN.INVEST_PRESETS[1].label
+end
+
+function FN.abilityLabelsFromConfig(cfg)
+    local out = {}
+    for token in string.gmatch(tostring(cfg or ""), "[^,]+") do
+        local n = tonumber(trim(token))
+        if n and n == math.floor(n) and n >= 1 and n <= 6 then
+            local label = FN.ABILITY_SLOT_LABELS[n]
+            if label and not table.find(out, label) then out[#out + 1] = label end
+        end
+    end
+    return out
+end
+
+function FN.abilitySlotsFromLabels(labels)
+    local slots, seen = {}, {}
+    if type(labels) == "string" then labels = { labels } end
+    for _, label in ipairs(type(labels) == "table" and labels or {}) do
+        local n = tonumber(string.match(tostring(label), "Slot (%d)"))
+        if n and n >= 1 and n <= 6 and not seen[n] then
+            seen[n] = true
+            slots[#slots + 1] = n
+        end
+    end
+    table.sort(slots)
+    return table.concat(slots, ",")
+end
+
+function FN.blacklistLabelsFromConfig(cfg)
+    local s = string.lower(tostring(cfg or ""))
+    local out = {}
+    if s:find("head", 1, true) then out[#out + 1] = FN.BLACKLIST_LABELS[1] end
+    if s:find("ration", 1, true) or s:find("food", 1, true) then out[#out + 1] = FN.BLACKLIST_LABELS[2] end
+    if s:find("junk", 1, true) or s:find("trash", 1, true) or s:find("scrap", 1, true) then out[#out + 1] = FN.BLACKLIST_LABELS[3] end
+    return out
+end
+
+function FN.blacklistFromLabels(labels)
+    local sel = {}
+    if type(labels) == "string" then labels = { labels } end
+    for _, label in ipairs(type(labels) == "table" and labels or {}) do sel[tostring(label)] = true end
+    local tokens = {}
+    if sel[FN.BLACKLIST_LABELS[1]] then tokens[#tokens + 1] = "head" end
+    if sel[FN.BLACKLIST_LABELS[2]] then tokens[#tokens + 1] = "ration" tokens[#tokens + 1] = "food" end
+    if sel[FN.BLACKLIST_LABELS[3]] then tokens[#tokens + 1] = "junk" tokens[#tokens + 1] = "trash" tokens[#tokens + 1] = "scrap" end
+    return table.concat(tokens, ",")
+end
+
 local FARM_PRIORITIES = { nearest = true, lowest_hp = true, boss = true, threat = true, mission = true }
 if not FARM_PRIORITIES[tostring(CONFIG.FarmPriority or "")] then CONFIG.FarmPriority = "nearest" end
 CONFIG.DodgeDelayMs = clampf(CONFIG.DodgeDelayMs, 0, 250)
@@ -358,6 +430,11 @@ CONFIG.AutoHealInterval = clampf(CONFIG.AutoHealInterval, 1, 15)
 CONFIG.AntiAFKIdleSeconds = clampf(CONFIG.AntiAFKIdleSeconds, 10, 600)
 CONFIG.AntiAFKInterval = clampf(CONFIG.AntiAFKInterval, 10, 600)
 CONFIG.AntiAFKKey = tostring(CONFIG.AntiAFKKey or ""):sub(1, 24)
+if CONFIG.HiddenRoute ~= "around" and CONFIG.HiddenRoute ~= "air" then CONFIG.HiddenRoute = "around" end
+CONFIG.HiddenSpeed = clampf(CONFIG.HiddenSpeed, 8, 40)
+CONFIG.HiddenHop = clampf(CONFIG.HiddenHop, 4, 14)
+CONFIG.HiddenAvoidRadius = clampf(CONFIG.HiddenAvoidRadius, 10, 60)
+CONFIG.HiddenAirHeight = clampf(CONFIG.HiddenAirHeight, 4, 30)
 if CONFIG.RitualTarget ~= "auto" and not TEN_SHADOWS_SET[CONFIG.RitualTarget] then
     CONFIG.RitualTarget = "auto"
 end
@@ -407,6 +484,9 @@ local State = {
     lastPanic = "",
     uiRebuilding = false,
     waypointNotice = "",
+    waypointSlot = "Slot 1",
+    manualTravelSeq = 0,
+    statusCache = {},
     session = {
         startYen = tonumber(LocalPlayer:GetAttribute("Yen")),
         startExp = tonumber(LocalPlayer:GetAttribute("Exp")),
@@ -460,7 +540,7 @@ local State = {
         lastResult = "",
     },
     webhook = { queue = {}, lastSent = 0, sent = 0, failed = 0, lastError = "", lastStatus = "Idle" },
-    profile = { name = "", notice = "" },
+    profile = { name = "", notice = "", slot = "default" },
     market = {
         board = nil,
         status = "Idle",
@@ -479,6 +559,7 @@ local State = {
     },
     bounty = { status = "Not read yet", lastAt = 0 },
     dodge = { at = nil, lastAt = 0, count = 0 },
+    hidden = { status = "Off", hops = 0, lastAt = 0, lastMode = "", rewinds = 0, lastOff = 0, aroundHops = 0, airHops = 0 },
     abilities = { status = "Off", count = 0, lastSlot = 0, index = 0, nextAt = 0 },
     chants = { pending = {}, status = "Idle", count = 0, last = "" },
     retreat = { active = false, startedAt = 0, targetName = "", reason = "", disableParryOnEnd = false },
@@ -1105,6 +1186,134 @@ end
 -- Move by one unanchored CFrame step. Anchored movement is intentionally not
 -- used: the live server rewind test showed anchored warps get corrected, while
 -- unanchored steps are accepted (24 studs / 0.15s verified across the map).
+-- Hidden (stealth) movement: short linear TweenService moves at a natural speed.
+-- When another player is close it bends the path around them (ground) or rises
+-- above them (air). It never touches the camera. After each tween the resulting
+-- position is compared with the target so server pullbacks are detected/logged.
+function FN.hiddenStep(cur, goal, d, stopDist, owner, opts)
+    local hop = clampf(CONFIG.HiddenHop, 4, 14)
+    local speed = clampf(CONFIG.HiddenSpeed, 8, 40)
+    local dir = goal - cur
+    if dir.Magnitude < 0.01 then return d, "arrived" end
+    local travel = math.min(hop, d - stopDist)
+    if travel < 0.5 then travel = math.min(hop, d) end
+    local nextPos = cur + dir.Unit * travel
+    local flat = Vector3.new(dir.X, 0, dir.Z)
+    local H = State.hidden
+    local route = tostring(CONFIG.HiddenRoute or "around")
+    local nearest, nearestD = nil, math.huge
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LocalPlayer and pl.Character then
+            local hrp = pl.Character:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                local pd = (hrp.Position - cur).Magnitude
+                if pd < nearestD then nearest, nearestD = hrp.Position, pd end
+            end
+        end
+    end
+    local corridor = clampf(CONFIG.HiddenAvoidRadius, 10, 500)
+    local remaining = math.max(0, d - stopDist)
+    local avoiding = false
+    if route == "air" then
+        -- Air route: rise whenever another player is within the avoid radius.
+        avoiding = nearest ~= nil and nearestD <= corridor
+    elseif nearest ~= nil then
+        -- Around route: only sidestep a player who is near the remaining path
+        -- ahead, or very close. Detouring for someone far to the side/behind
+        -- made the path orbit and could push it onto stalls without a reason.
+        local toP = Vector3.new(nearest.X - cur.X, 0, nearest.Z - cur.Z)
+        local dirH = flat.Magnitude > 0.1 and flat.Unit or Vector3.zero
+        local along = dirH.Magnitude > 0.1 and toP:Dot(dirH) or 0
+        local lateral = dirH.Magnitude > 0.1 and (toP - dirH * along).Magnitude or toP.Magnitude
+        local closeEnough = nearestD <= math.min(corridor, 14)
+        local onPath = along > -2 and along < remaining + 6 and lateral <= corridor
+        avoiding = closeEnough or onPath
+    end
+    if avoiding then
+        -- Taper avoidance near the destination: full detour/lift while
+        -- travelling, none in the final few studs so the runTo arrival check
+        -- can actually succeed instead of circling or hovering at the goal.
+        if route == "air" then
+            local lift = clampf(CONFIG.HiddenAirHeight, 4, 30) * clampf(remaining / 14, 0, 1)
+            if lift > 0.5 then
+                if not H.airBaseY then H.airBaseY = cur.Y end
+                local targetY = math.max(nextPos.Y, math.min(H.airBaseY + lift, cur.Y + lift * 0.5))
+                nextPos = Vector3.new(nextPos.X, targetY, nextPos.Z)
+            else
+                H.airBaseY = nil
+            end
+        else
+            H.airBaseY = nil
+            if flat.Magnitude > 0.1 then
+                local fd = flat.Unit
+                local side = Vector3.new(-fd.Z, 0, fd.X)
+                local toPlayer = Vector3.new(nearest.X - cur.X, 0, nearest.Z - cur.Z)
+                if side:Dot(toPlayer) > 0 then side = -side end
+                local detour = math.min(6, hop * 0.75) * clampf(remaining / 16, 0, 1)
+                if detour > 0.3 then
+                    nextPos = Vector3.new(nextPos.X + side.X * detour, nextPos.Y, nextPos.Z + side.Z * detour)
+                end
+            end
+        end
+    else
+        H.airBaseY = nil
+    end
+    local duration = math.clamp(travel / speed, 0.2, 1.2)
+    if not claimMove(owner, duration + 0.4) then return d, "busy" end
+    local _, root = getChar()
+    if not root then return nil, "no character" end
+    local look = Vector3.new(goal.X, nextPos.Y, goal.Z)
+    local targetCF
+    if (look - nextPos).Magnitude > 0.25 then
+        targetCF = CFrame.lookAt(nextPos, look)
+    else
+        targetCF = root.CFrame - root.CFrame.Position + nextPos
+    end
+    root.Anchored = false
+    root.AssemblyLinearVelocity = Vector3.zero
+    local okT, tween = pcall(function()
+        return TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = targetCF })
+    end)
+    if okT and tween then
+        local okPlay = pcall(function() tween:Play() end)
+        if okPlay then
+            task.wait(duration + 0.04)
+        else
+            root.CFrame = targetCF
+            task.wait(0.06)
+        end
+    else
+        root.CFrame = targetCF
+        task.wait(0.06)
+    end
+    -- A superseded manual hop was overridden mid-tween by the newer travel, so
+    -- its off-target distance is meaningless. Skip the counters and the pullback
+    -- warning; runTo notices the supersede at the top of its next iteration.
+    local mseq = tostring(owner or ""):match("^manual:(%d+)$")
+    local superseded = mseq ~= nil and tonumber(mseq) ~= State.manualTravelSeq
+    local _, root2 = getChar()
+    if not superseded then
+        H.hops = (H.hops or 0) + 1
+        H.lastAt = os.clock()
+        H.lastMode = avoiding and route or "direct"
+        if avoiding then
+            if route == "air" then H.airHops = (H.airHops or 0) + 1 else H.aroundHops = (H.aroundHops or 0) + 1 end
+        end
+        if root2 then
+            local off = (root2.Position - nextPos).Magnitude
+            H.lastOff = off
+            if off > math.max(5, travel * 0.7) then
+                H.rewinds = (H.rewinds or 0) + 1
+                H.status = string.format("Hop %d ended %.1f studs off target — possible server pullback", H.hops, off)
+                log("Hidden tween: possible pullback (off=%.1f, target=%s)", off, tostring(nextPos))
+            else
+                H.status = string.format("Hop %d: %.1f studs in %.2fs (%s), off by %.1f", H.hops, travel, duration, avoiding and route or "direct", off)
+            end
+        end
+    end
+    return d, "stepping"
+end
+
 local function stepToward(goal, stopDist, owner, opts)
     opts = opts or {}
     if moveBlocked(owner) then return nil, "blocked" end
@@ -1118,6 +1327,9 @@ local function stepToward(goal, stopDist, owner, opts)
     if d <= stopDist then
         if opts.face ~= false then facePosition(goal) end
         return d, "arrived"
+    end
+    if CONFIG.HiddenMode == true then
+        return FN.hiddenStep(cur, goal, d, stopDist, owner, opts)
     end
     if not claimMove(owner, (tonumber(opts.delay) or CONFIG.TravelDelay) + 0.3) then return d, "busy" end
     local step = clampf(tonumber(opts.step) or CONFIG.TravelStep, 10, 32)
@@ -1135,6 +1347,14 @@ local function runTo(goalFn, stopDist, timeout, owner)
     local started = os.clock()
     local lastReason = "moving"
     while State.running and os.clock() - started < (timeout or 6) do
+        -- A newer manual travel supersedes this one. Without this, two quick
+        -- "go to" clicks both held owner "manual" and tweened the character at
+        -- the same time, fighting each other and looking like server pullbacks.
+        local manualSeq = owner and tostring(owner):match("^manual:(%d+)$")
+        if manualSeq and tonumber(manualSeq) ~= State.manualTravelSeq then
+            releaseMove(owner)
+            return false, "superseded by newer travel"
+        end
         -- Cancel an in-flight automated run the moment its feature is switched
         -- off (panic, toggle, low-HP stop). Without this the current runTo kept
         -- stepping until its 8-9s timeout even after automation was turned OFF.
@@ -1305,7 +1525,7 @@ end
 
 local function webhookLoop()
     while State.running do
-        task.wait(0.35)
+        task.wait(#State.webhook.queue > 0 and 0.35 or 0.8)
         if #State.webhook.queue > 0 then
             if CONFIG.WebhookEnabled ~= true then
                 table.clear(State.webhook.queue)
@@ -1352,6 +1572,8 @@ local function nearestSafePoint(pos)
     end
     return bestPos, bestName
 end
+FN.safeZoneAt = safeZoneAt
+FN.nearestSafePoint = nearestSafePoint
 
 local function startSafeRetreat(reason)
     if State.retreat.active then return "busy" end
@@ -1380,9 +1602,12 @@ local function startSafeRetreat(reason)
             local ch2, root2, hum2 = getChar()
             if not (ch2 and root2 and hum2) or hum2.Health <= 0 then break end
             if safeZoneAt(root2.Position) then arrived = true break end
-            if (root2.Position - targetPos).Magnitude <= 7 then arrived = true break end
+            -- Same flat-goal idea as gotoNearestSafe: the safe-zone marker can
+            -- be far above the floor, so measure horizontal distance instead.
+            local flatTarget = Vector3.new(targetPos.X, root2.Position.Y, targetPos.Z)
+            if (flatTarget - root2.Position).Magnitude <= 7 then arrived = true break end
             if CONFIG.UnderMapHover then break end
-            local _, why = stepToward(targetPos, 4, "retreat", { face = false, step = 22, delay = 0.14 })
+            local _, why = stepToward(flatTarget, 4, "retreat", { face = false, step = 22, delay = 0.14 })
             if not why or why == "blocked" or why == "no character" then break end
             if why == "busy" then task.wait(0.06) else task.wait(0.14) end
         end
@@ -1438,7 +1663,7 @@ local function profileListText()
         string.format("Saved automation profiles: %d  •  load %s automation", #names, CONFIG.ProfileLoadEnablesAutomation and "ENABLES" or "keeps OFF"),
     }
     if #names == 0 then
-        lines[#lines + 1] = "No custom profiles yet. Type a name and press Save current settings."
+        lines[#lines + 1] = "No custom profiles yet. Pick a slot in the dropdown and press Save current settings."
     else
         for _, name in ipairs(names) do
             lines[#lines + 1] = (name == CONFIG.ActiveProfile and "• " or "  ") .. name
@@ -1489,7 +1714,7 @@ function FN.waypointListText()
     table.sort(names)
     local lines = { string.format("Saved waypoints: %d", #names) }
     if #names == 0 then
-        lines[#lines + 1] = "None yet. Type a name, then press 'Save current position'."
+        lines[#lines + 1] = "None yet. Pick a slot in the dropdown, then press 'Save current position'."
     else
         for _, name in ipairs(names) do
             local p = FN.waypointPosFromData(wps[name])
@@ -1502,7 +1727,7 @@ end
 
 function FN.saveWaypointData(name, pos)
     name = FN.sanitizeWaypointName(name)
-    if name == "" then return false, "enter a waypoint name first" end
+    if name == "" then return false, "select a waypoint slot first" end
     if typeof(pos) ~= "Vector3" then return false, "no character position available" end
     local wps = FN.parseWaypoints()
     local round = function(v) return math.floor(v * 100 + 0.5) / 100 end
@@ -1517,9 +1742,9 @@ end
 
 function FN.deleteWaypointData(name)
     name = FN.sanitizeWaypointName(name)
-    if name == "" then return false, "enter a waypoint name first" end
+    if name == "" then return false, "select a waypoint slot first" end
     local wps = FN.parseWaypoints()
-    if wps[name] == nil then return false, "no waypoint named '" .. name .. "'" end
+    if wps[name] == nil then return false, "no waypoint saved in slot '" .. name .. "'" end
     wps[name] = nil
     local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, wps)
     if not okEnc or type(encoded) ~= "string" then return false, "could not encode waypoints" end
@@ -1544,16 +1769,13 @@ local function sanitizeProfileName(raw)
 end
 
 local function currentProfileName()
-    local fromUi = getInputValue(State.ui.profileNameInput)
-    if fromUi ~= "" then
-        local clean = sanitizeProfileName(fromUi)
-        if clean ~= "" then return clean end
-    end
+    local slot = sanitizeProfileName(State.profile.slot or "")
+    if slot ~= "" then return slot end
     if State.profile.name ~= "" then
         local clean = sanitizeProfileName(State.profile.name)
         if clean ~= "" then return clean end
     end
-    return ""
+    return "default"
 end
 
 local function sanitizeProfileValue(key, value)
@@ -1857,6 +2079,15 @@ local function setDesc(obj, text)
     else
         pcall(function() obj.Desc = text end)
     end
+end
+
+-- Only touch the WindUI paragraph when its text actually changed. This keeps
+-- the lag down when several live status blocks are refreshed twice a second.
+function FN.setStatusDesc(key, obj, text)
+    if not obj then return end
+    if State.statusCache[key] == text then return end
+    State.statusCache[key] = text
+    setDesc(obj, text)
 end
 
 local function registerToggle(key, tab, opts)
@@ -2199,25 +2430,18 @@ local function buildUI()
         Value = CONFIG.AutoAbilities == true,
         Callback = function(v) if not State.uiSyncing then setOption("AutoAbilities", v == true); if v ~= true then State.abilities.nextAt = 0 end end end,
     })
-    State.ui.abilitySlotsInput = Combat:Input({
-        Title = "Hotbar slots to rotate (1-6, comma-separated)",
-        Desc = "Slot numbers are the game's hotbar keys. Current Zen'in: 1 Veil, 2 Divine Dogs, 3 Toad, 4 Rabbit Escape. Default 2,3,4 (summons only; leaves Veil alone).",
-        Placeholder = "2,3,4",
-        Value = CONFIG.AutoAbilitySlots or "2,3,4",
+    State.ui.abilitySlotsDropdown = Combat:Dropdown({
+        Title = "Hotbar slots to rotate",
+        Desc = "Pick any slots from the multi-select menu. Current Zen'in: 1 Veil, 2 Divine Dogs, 3 Toad, 4 Rabbit Escape. Default 2,3,4 (summons only; leaves Veil alone).",
+        Values = FN.ABILITY_SLOT_LABELS,
+        Value = FN.abilityLabelsFromConfig(CONFIG.AutoAbilitySlots),
+        Multi = true,
+        AllowNone = true,
+        Width = 420,
+        MenuWidth = 480,
         Callback = function(v)
-            local s = trim(type(v) == "table" and (v.Value or v.Text or v[1]) or v)
-            setOption("AutoAbilitySlots", s:sub(1, 32))
-        end,
-    })
-    Combat:Button({
-        Title = "Apply ability slots from input",
-        Justify = "Center",
-        Icon = "solar:check-circle-bold",
-        Callback = function()
-            local s = trim(getInputValue(State.ui.abilitySlotsInput))
-            setOption("AutoAbilitySlots", s:sub(1, 32))
-            log("Auto ability slots set: %s", tostring(CONFIG.AutoAbilitySlots))
-            State.lastStatusRefresh = 0
+            local slots = FN.abilitySlotsFromLabels(v)
+            setOption("AutoAbilitySlots", slots)
         end,
     })
     Combat:Slider({
@@ -2739,12 +2963,15 @@ local function buildUI()
 
     TravelTab:Section({ Title = "Saved waypoints", Opened = true })
     State.ui.waypointInfo = TravelTab:Paragraph({ Title = "Waypoints", Desc = FN.waypointListText() })
-    State.ui.waypointNameInput = TravelTab:Input({
-        Title = "Waypoint name",
-        Desc = "Letters, digits, spaces, '_' and '-' (max 24 chars). Saved waypoints persist in the options file and are listed above.",
-        Placeholder = "e.g. Kagemura stand",
-        Value = "",
-        Callback = function() end,
+    State.ui.waypointDropdown = TravelTab:Dropdown({
+        Title = "Waypoint slot",
+        Desc = "Pick a slot from the dropdown — no typing. Save stores your current position in the selected slot; Step walks there; Delete clears it.",
+        Values = { "Slot 1", "Slot 2", "Slot 3", "Slot 4", "Slot 5", "Slot 6" },
+        Value = State.waypointSlot or "Slot 1",
+        AllowNone = false,
+        Width = 320,
+        MenuWidth = 320,
+        Callback = function(v) State.waypointSlot = tostring(type(v) == "table" and v[1] or v or "Slot 1") end,
     })
     TravelTab:Button({
         Title = "Save current position as waypoint",
@@ -2752,23 +2979,23 @@ local function buildUI()
         Icon = "solar:bookmark-bold",
         Callback = function()
             local _, root = getChar()
-            local ok, detail = FN.saveWaypointData(getInputValue(State.ui.waypointNameInput), root and root.Position)
+            local ok, detail = FN.saveWaypointData(State.waypointSlot or "Slot 1", root and root.Position)
             State.waypointNotice = ok and ("saved '" .. tostring(detail) .. "'") or tostring(detail)
             if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
             log("Waypoint save: %s (%s)", tostring(ok), tostring(detail))
         end,
     })
     TravelTab:Button({
-        Title = "Step to named waypoint",
+        Title = "Step to selected waypoint",
         Justify = "Center",
         Icon = "solar:map-point-wave-bold",
-        Callback = function() State.actions.gotoWaypoint(getInputValue(State.ui.waypointNameInput)) end,
+        Callback = function() State.actions.gotoWaypoint(State.waypointSlot or "Slot 1") end,
     })
     TravelTab:Button({
-        Title = "Delete named waypoint",
+        Title = "Delete selected waypoint",
         Justify = "Center",
         Icon = "solar:trash-bin-trash-bold",
-        Callback = function() State.actions.deleteWaypoint(getInputValue(State.ui.waypointNameInput)) end,
+        Callback = function() State.actions.deleteWaypoint(State.waypointSlot or "Slot 1") end,
     })
     TravelTab:Button({
         Title = "Quick: step to Kagemura's stall",
@@ -2785,6 +3012,62 @@ local function buildUI()
     TravelTab:Paragraph({
         Title = "Waypoint notes",
         Desc = "Waypoints are plain coordinates saved from your current position. Step-to-waypoint uses the same unanchored step travel as other Travel buttons (camera is never written). It stops early on low HP, hover, character loss or when another action holds the move lock. Quick buttons use Kagemura's live stall point and Titan.SafeZone's nearest safe point; they are not saved waypoints.",
+    })
+
+    TravelTab:Section({ Title = "Hidden mode (stealth movement)", Opened = true })
+    State.ui.hiddenStatus = TravelTab:Paragraph({ Title = "Hidden mode", Desc = "Off." })
+    registerToggle("HiddenMode", TravelTab, {
+        Title = "Hidden mode — smooth tween movement, route around/above players",
+        Desc = "OFF by default. Replaces instant unanchored CFrame hops with short linear TweenService moves at a natural speed. When another player is within the avoid radius, the path bends around them (ground) or rises above them (air). The camera is never moved; character orientation is tweened, not snapped. Applies to every stepToward user (Auto-Farm approach, Auto-Mission travel, Guide, waypoints, retreat). The monitor shows each hop and flags possible server pullbacks.",
+        Value = CONFIG.HiddenMode == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            setOption("HiddenMode", v == true)
+            State.hidden.status = v and "Waiting for movement" or "Off"
+            State.hidden.airBaseY = nil
+        end,
+    })
+    State.ui.hiddenRouteDropdown = TravelTab:Dropdown({
+        Title = "Hidden route",
+        Desc = "Around: bends sideways around nearby players on the ground. Air: rises above nearby players while passing them, then descends gradually toward the goal (opt-in; air travel can interact with fall physics).",
+        Values = { "Around players (ground)", "Above players (air)" },
+        Value = CONFIG.HiddenRoute == "air" and "Above players (air)" or "Around players (ground)",
+        AllowNone = false,
+        Width = 420,
+        MenuWidth = 480,
+        Callback = function(v) setOption("HiddenRoute", v == "Above players (air)" and "air" or "around") end,
+    })
+    TravelTab:Slider({
+        Title = "Hidden movement speed (studs/s)",
+        Desc = "Movement speed of tweened hops. Default 18 studs/s (natural jogging pace).",
+        Step = 1,
+        Value = { Min = 8, Max = 40, Default = math.floor(CONFIG.HiddenSpeed) },
+        Callback = function(v) setOption("HiddenSpeed", v) end,
+    })
+    TravelTab:Slider({
+        Title = "Hidden hop length (studs)",
+        Desc = "Distance per tween. Smaller hops are smoother; larger hops cover ground faster. Default 8.",
+        Step = 1,
+        Value = { Min = 4, Max = 14, Default = math.floor(CONFIG.HiddenHop) },
+        Callback = function(v) setOption("HiddenHop", v) end,
+    })
+    TravelTab:Slider({
+        Title = "Player avoid radius (studs)",
+        Desc = "While any other player is within this distance, hidden mode routes around (or above) them. Default 26.",
+        Step = 2,
+        Value = { Min = 10, Max = 60, Default = math.floor(CONFIG.HiddenAvoidRadius) },
+        Callback = function(v) setOption("HiddenAvoidRadius", v) end,
+    })
+    TravelTab:Slider({
+        Title = "Air route lift (studs)",
+        Desc = "Used only when Hidden route is 'Above players (air)'. Maximum height gained above the starting ground level while avoiding players. Default 10.",
+        Step = 2,
+        Value = { Min = 4, Max = 30, Default = math.floor(CONFIG.HiddenAirHeight) },
+        Callback = function(v) setOption("HiddenAirHeight", v) end,
+    })
+    TravelTab:Paragraph({
+        Title = "Hidden mode notes",
+        Desc = "Hidden mode never writes the camera. Each hop tweens the unanchored HumanoidRootPart's CFrame linearly for hop/speed seconds (plus a tiny settle wait). After the tween the hub compares the resulting position with the target; if the server pulls the character back, it increments 'pullbacks' and logs the deviation, and the movement loop retries on its next tick. 'Around players' keeps the normal ground path but bends sideways away from the nearest nearby player; 'air' raises the hop target by up to the lift setting while a player is close. Hidden mode is a movement style, not a guarantee of invisibility to other players or the server.",
     })
 
     TravelTab:Section({ Title = "Under-map hover (experimental, verified)", Opened = true })
@@ -2859,25 +3142,17 @@ local function buildUI()
         Value = CONFIG.PickupSkipUnknown == true,
         Callback = function(v) if not State.uiSyncing then setOption("PickupSkipUnknown", v == true) end end,
     })
-    State.ui.pickupBlacklistInput = Economy:Input({
-        Title = "Pickup name blacklist",
-        Desc = "Comma-separated words/phrases. Auto-Pickup skips a prompt when its object text, action text, prompt/model name or the model's ItemName/Label/Dropped attribute contains one (case-insensitive). Example: head, ration, junk",
-        Placeholder = "e.g. head, ration, junk",
-        Value = CONFIG.PickupBlacklist or "",
+    State.ui.pickupBlacklistDropdown = Economy:Dropdown({
+        Title = "Pickup blacklist (multi-select)",
+        Desc = "Select loot categories to skip. Auto-Pickup rejects a prompt when its object/action/prompt/model name or model ItemName/Label/Dropped attribute contains a selected category's words. No typing needed.",
+        Values = FN.BLACKLIST_LABELS,
+        Value = FN.blacklistLabelsFromConfig(CONFIG.PickupBlacklist),
+        Multi = true,
+        AllowNone = true,
+        Width = 420,
+        MenuWidth = 480,
         Callback = function(v)
-            local s = trim(type(v) == "table" and (v.Value or v.Text or v[1]) or v)
-            setOption("PickupBlacklist", s:sub(1, 400))
-        end,
-    })
-    Economy:Button({
-        Title = "Apply blacklist from input",
-        Justify = "Center",
-        Icon = "solar:check-circle-bold",
-        Callback = function()
-            local s = trim(getInputValue(State.ui.pickupBlacklistInput))
-            setOption("PickupBlacklist", s:sub(1, 400))
-            log("Pickup blacklist set: %s", s ~= "" and s or "(empty)")
-            State.lastStatusRefresh = 0
+            setOption("PickupBlacklist", FN.blacklistFromLabels(v):sub(1, 400))
         end,
     })
     Economy:Paragraph({
@@ -2905,23 +3180,17 @@ local function buildUI()
         Icon = "solar:coins-bold",
         Callback = function() task.spawn(function() State.actions.sellHeadsNow() end) end,
     })
-    State.ui.marketItemInput = Economy:Input({
-        Title = "Black Market item to buy (name or id)",
-        Desc = "Exact name or id from the board, e.g. 'Chain of a Thousand Miles'. Used by 'Buy configured item now' and auto-buy.",
-        Placeholder = "e.g. Chain of a Thousand Miles",
-        Value = CONFIG.MarketBuyItem or "",
+    State.ui.marketItemDropdown = Economy:Dropdown({
+        Title = "Black Market item to buy",
+        Desc = "Scan the board first — stock items (and the currently configured item) appear in this dropdown. Pick one for 'Buy selected item now' and auto-buy. No typing.",
+        Values = { CONFIG.MarketBuyItem ~= "" and CONFIG.MarketBuyItem or "Scan the board first" },
+        Value = CONFIG.MarketBuyItem ~= "" and CONFIG.MarketBuyItem or "Scan the board first",
+        AllowNone = false,
+        Width = 420,
+        MenuWidth = 480,
         Callback = function(v)
-            local s = trim(type(v) == "table" and (v.Value or v.Text or v[1]) or v)
-            setOption("MarketBuyItem", s:sub(1, 48))
-        end,
-    })
-    Economy:Button({
-        Title = "Apply item name from input",
-        Justify = "Center",
-        Icon = "solar:check-circle-bold",
-        Callback = function()
-            setOption("MarketBuyItem", trim(getInputValue(State.ui.marketItemInput)):sub(1, 48))
-            State.lastStatusRefresh = 0
+            local s = trim(tostring(type(v) == "table" and v[1] or v or ""))
+            if s ~= "" and s ~= "Scan the board first" then setOption("MarketBuyItem", s:sub(1, 48)) end
         end,
     })
     Economy:Slider({
@@ -2939,13 +3208,13 @@ local function buildUI()
         Callback = function(v) setOption("MarketBuyReserve", v) end,
     })
     registerToggle("AutoBuyMarket", Economy, {
-        Title = "Auto-buy the configured item at the Black Market",
+        Title = "Auto-buy the selected item at the Black Market",
         Desc = "OFF by default. While ON (with an item name and max price above 0), the hub re-reads the board and buys ONE unit when the item is in stock, unlocked, at or below max price, and the Yen reserve would remain. Works only while you stand near the Black Market vendor.",
         Value = CONFIG.AutoBuyMarket == true,
         Callback = function(v) if not State.uiSyncing then setOption("AutoBuyMarket", v == true) end end,
     })
     Economy:Button({
-        Title = "Buy configured item now",
+        Title = "Buy selected item now",
         Justify = "Center",
         Icon = "solar:cart-large-bold",
         Callback = function() task.spawn(function() State.actions.buyMarketItemNow() end) end,
@@ -2978,24 +3247,22 @@ local function buildUI()
         Value = CONFIG.AutoInvest == true,
         Callback = function(v) if not State.uiSyncing then setOption("AutoInvest", v == true) end end,
     })
-    State.ui.investPriorityInput = Progression:Input({
-        Title = "Stat priority (comma-separated)",
-        Desc = "Allowed: Strength, Agility, Defense, Reserves, Output, Barrier, Intelligence. Unknown names are dropped. Default is Strength,Agility,Defense,Reserves,Output,Barrier,Intelligence.",
-        Placeholder = "Strength,Agility,Defense,Reserves,Output,Barrier,Intelligence",
-        Value = CONFIG.InvestPriority or "",
+    local investLabels = {}
+    for _, p in ipairs(FN.INVEST_PRESETS) do investLabels[#investLabels + 1] = p.label end
+    State.ui.investPriorityDropdown = Progression:Dropdown({
+        Title = "Stat priority",
+        Desc = "Pick the order in which banked points are spent (dropdown, no typing). Only stats below their cap are considered; default is the Balanced preset.",
+        Values = investLabels,
+        Value = FN.investPresetLabel(CONFIG.InvestPriority),
+        AllowNone = false,
+        Width = 480,
+        MenuWidth = 560,
         Callback = function(v)
-            local s = trim(type(v) == "table" and (v.Value or v.Text or v[1]) or v)
-            setOption("InvestPriority", sanitizeInvestPriority(s))
-        end,
-    })
-    Progression:Button({
-        Title = "Apply priority from input",
-        Justify = "Center",
-        Icon = "solar:check-circle-bold",
-        Callback = function()
-            setOption("InvestPriority", sanitizeInvestPriority(getInputValue(State.ui.investPriorityInput)))
-            log("Invest priority set: %s", CONFIG.InvestPriority)
-            State.lastStatusRefresh = 0
+            local label = tostring(type(v) == "table" and v[1] or v or "")
+            for _, p in ipairs(FN.INVEST_PRESETS) do
+                if p.label == label then setOption("InvestPriority", p.value) return end
+            end
+            setOption("InvestPriority", sanitizeInvestPriority(label))
         end,
     })
     Progression:Paragraph({
@@ -3134,14 +3401,25 @@ local function buildUI()
 
     Settings:Section({ Title = "Saved automation profiles & Safe Mode", Opened = true })
     State.ui.profilesInfo = Settings:Paragraph({ Title = "Profiles", Desc = profileListText() })
-    State.ui.profileNameInput = Settings:Input({
-        Title = "Profile name",
-        Desc = "Name for saving/loading. Profiles capture combat, automation and travel sliders/toggles (not hotkeys, ESP layers, webhook URL or profile data).",
-        Placeholder = "e.g. Safe parry farm",
-        Value = (CONFIG.ActiveProfile ~= "" and CONFIG.ActiveProfile or State.profile.name ~= "" and State.profile.name or "default"),
+    local function currentProfileSlot()
+        local cur = sanitizeProfileName(State.profile.slot or CONFIG.ActiveProfile or "default")
+        if table.find(FN.PROFILE_SLOTS, cur) then return cur end
+        return "default"
+    end
+    State.ui.profileDropdown = Settings:Dropdown({
+        Title = "Profile slot",
+        Desc = "Pick a profile slot from the dropdown (no typing). Profiles capture combat, automation and travel sliders/toggles (not hotkeys, ESP layers, webhook URL or profile data).",
+        Values = FN.PROFILE_SLOTS,
+        Value = currentProfileSlot(),
+        AllowNone = false,
+        Width = 300,
+        MenuWidth = 300,
         Callback = function(v)
-            local name = trim(type(v) == "table" and (v.Value or v.Text or v[1]) or v)
-            if name ~= "" then State.profile.name = name:sub(1, 24) end
+            local name = sanitizeProfileName(type(v) == "table" and v[1] or v)
+            if name ~= "" then
+                State.profile.slot = name
+                State.profile.name = name
+            end
         end,
     })
     registerToggle("ProfileLoadEnablesAutomation", Settings, {
@@ -3639,7 +3917,7 @@ end
 
 local function parryLoop()
     while State.running do
-        task.wait(0.02)
+        task.wait((CONFIG.AutoParry or (State.parry.calibratingUntil or 0) > 0) and 0.02 or 0.12)
         ensureApi()
         local vk = API.VirtualKeys
         if not vk then continue end
@@ -3868,7 +4146,7 @@ local selectMissionAutoTarget = nil
 
 local function farmLoop()
     while State.running do
-        task.wait(0.08)
+        task.wait((CONFIG.AutoFarm or CONFIG.AutoMission) and 0.08 or 0.25)
         local now = os.clock()
         local missionAuto = CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true
         local active = CONFIG.AutoFarm == true or missionAuto
@@ -3995,7 +4273,7 @@ end
 
 local function pickupLoop()
     while State.running do
-        task.wait(0.22)
+        task.wait(CONFIG.AutoPickup and 0.22 or 0.6)
         if not CONFIG.AutoPickup then
             State.pickup.reason = "Off"
         elseif CONFIG.UnderMapHover then
@@ -5140,7 +5418,7 @@ end
 
 local function missionLoop()
     while State.running do
-        task.wait(0.14)
+        task.wait(CONFIG.AutoMission and 0.14 or 0.4)
         if not CONFIG.AutoMission then
             State.mission.status = "Off"
             State.mission.phase = "idle"
@@ -5195,6 +5473,10 @@ local function hoverLoop()
     while State.running do
         task.wait(UNDERMAP_TICK)
         local h = State.hover
+        if not h.active and not h.returning then
+            task.wait(0.2)
+            continue
+        end
         if h.active and h.returning then
             local done, reason = hoverStepReturn()
             if done then
@@ -5604,9 +5886,9 @@ end
 
 local function espLoop()
     while State.running do
-        task.wait(1 / 24)
-        local now = os.clock()
         local any = CONFIG.EspPlayers or CONFIG.EspCurses or CONFIG.EspNPCs or CONFIG.EspPickups or CONFIG.EspMission
+        task.wait(any and (1 / 24) or 0.3)
+        local now = os.clock()
         if any and State.esp.gui and State.esp.gui.Parent then
             local ok, err = pcall(renderEsp)
             if not ok and CONFIG.VerboseLog and now - (State.esp.lastErrorLog or 0) > 2.0 then
@@ -5759,7 +6041,8 @@ end
 
 function FN.ritualDodgeLoop()
     while State.running do
-        task.wait(0.015)
+        local pendingDodge = (State.dodge and State.dodge.at) or (State.ritual and State.ritual.dodgeAt)
+        task.wait(pendingDodge and 0.02 or 0.1)
         local R = State.ritual
         local D = State.dodge
         if D and D.at and os.clock() >= D.at then
@@ -5805,7 +6088,7 @@ end
 
 function FN.ritualLoop()
     while State.running do
-        task.wait(0.22)
+        task.wait(CONFIG.AutoZeninRitual and 0.22 or 0.5)
         local R = State.ritual
         local now = os.clock()
         local enabled = CONFIG.AutoZeninRitual == true
@@ -6081,7 +6364,7 @@ end
 
 function FN.guideLoop()
     while State.running do
-        task.wait(0.3)
+        task.wait(CONFIG.AutoGuide and 0.3 or 0.8)
         local G = State.guide
         if not CONFIG.AutoGuide then
             G.status = "Off"
@@ -6143,7 +6426,7 @@ end
 
 function FN.investLoop()
     while State.running do
-        task.wait(0.7)
+        task.wait(CONFIG.AutoInvest and 0.7 or 2.0)
         ensureApi()
         local I = State.invest
         if not CONFIG.AutoInvest then
@@ -6235,7 +6518,7 @@ end
 
 function FN.afkLoop()
     while State.running do
-        task.wait(0.15)
+        task.wait(0.25)
         local A = State.afk
         local rem = FN.getStillThereRemote()
         if rem and not State.conns.stillThere then
@@ -6408,7 +6691,7 @@ end
 
 function FN.abilityLoop()
     while State.running do
-        task.wait(0.25)
+        task.wait(CONFIG.AutoAbilities and 0.25 or 1.0)
         local A = State.abilities
         if not CONFIG.AutoAbilities then
             A.status = "Off"
@@ -6486,7 +6769,8 @@ end
 
 function FN.chantLoop()
     while State.running do
-        task.wait(0.03)
+        local pendingChant = next(State.chants.pending) ~= nil
+        task.wait(pendingChant and 0.02 or 0.5)
         ensureApi()
         local vr, cr = API.VeilChantRemote, API.ClashChantRemote
         if vr and not State.conns.veilChant then
@@ -6541,7 +6825,7 @@ end
 -- Category 1: auto-heal with the bag's own healing consumables.
 function FN.healLoop()
     while State.running do
-        task.wait(0.4)
+        task.wait(CONFIG.AutoHeal and 0.4 or 1.5)
         ensureApi()
         local H = State.heal
         if not CONFIG.AutoHeal then
@@ -6776,10 +7060,26 @@ function FN.marketBoardText(board)
     return table.concat(lines, "\n")
 end
 
+function FN.refreshMarketDropdown(board)
+    local dd = State.ui and State.ui.marketItemDropdown
+    if not dd then return end
+    local names, seen = {}, {}
+    local current = trim(tostring(CONFIG.MarketBuyItem or ""))
+    if current ~= "" then names[#names + 1] = current; seen[current] = true end
+    for _, e in ipairs(type(board) == "table" and board.Items or {}) do
+        if type(e) == "table" then
+            local nm = FN.marketItemName(e.Id)
+            if nm ~= "" and not seen[nm] then names[#names + 1] = nm; seen[nm] = true end
+        end
+    end
+    if #names == 0 then names = { "Scan the board first" } end
+    pcall(function() dd:Refresh(names) end)
+end
+
 local function refreshStatus(force)
     if not State.booted then return end
     local now = os.clock()
-    if not force and now - State.lastStatusRefresh < 0.35 then return end
+    if not force and now - State.lastStatusRefresh < 0.5 then return end
     State.lastStatusRefresh = now
     local _, root, hum = getChar()
     local hp = hum and hum.Health or 0
@@ -6818,7 +7118,7 @@ local function refreshStatus(force)
         fieldLines[#fieldLines + 1] = string.format("Zen'in ritual: %s  •  %s", State.ritual.active and ("ACTIVE — " .. tostring(State.ritual.name)) or "waiting", tostring(State.ritual.status))
     end
     fieldLines[#fieldLines + 1] = "Session: " .. sessionStatsText().text
-    setDesc(State.ui.fieldStatus, table.concat(fieldLines, "\n"))
+    FN.setStatusDesc("field", State.ui.fieldStatus, table.concat(fieldLines, "\n"))
 
     local p = State.parry
     local parryLines = {
@@ -6828,7 +7128,7 @@ local function refreshStatus(force)
     }
     if p.calibrationSummary ~= "" then parryLines[#parryLines + 1] = "Calibration: " .. tostring(p.calibrationSummary) end
     for i = math.max(1, #p.recent - 2), #p.recent do parryLines[#parryLines + 1] = "  " .. p.recent[i] end
-    setDesc(State.ui.parryStatus, table.concat(parryLines, "\n"))
+    FN.setStatusDesc("parry", State.ui.parryStatus, table.concat(parryLines, "\n"))
 
     local f = State.farm
     local farmLines = {
@@ -6843,10 +7143,10 @@ local function refreshStatus(force)
     if f.target then
         farmLines[#farmLines + 1] = string.format("Current: %s  •  %.0f HP  •  %.1f studs", f.targetName, f.targetHP, f.targetDist)
     end
-    setDesc(State.ui.farmStatus, table.concat(farmLines, "\n"))
+    FN.setStatusDesc("farm", State.ui.farmStatus, table.concat(farmLines, "\n"))
 
     local pk = State.pickup
-    setDesc(State.ui.pickupStatus, string.format("%s  •  %s\nPicked up %d  •  range %d  •  corpse loot %s  •  severed heads %s\nLoot filter: min ¥%d  •  skip unknown %s  •  blacklist %s",
+    FN.setStatusDesc("pickup", State.ui.pickupStatus, string.format("%s  •  %s\nPicked up %d  •  range %d  •  corpse loot %s  •  severed heads %s\nLoot filter: min ¥%d  •  skip unknown %s  •  blacklist %s",
         CONFIG.AutoPickup and "ON" or "OFF", tostring(pk.reason or "Off"), pk.count, math.floor(CONFIG.PickupRange),
         CONFIG.PickupCorpses and "ON" or "OFF", CONFIG.PickupHeads and "ON" or "OFF",
         math.floor(CONFIG.PickupMinValue), CONFIG.PickupSkipUnknown and "ON" or "OFF",
@@ -6869,7 +7169,7 @@ local function refreshStatus(force)
         mlines[#mlines + 1] = string.format("Phone quests: %s  •  last request: %s",
             CONFIG.PhoneQuestsEnabled and "ON" or "OFF", State.phone.lastLabel ~= "" and tostring(State.phone.lastLabel) or "none")
     end
-    setDesc(State.ui.missionStatus, table.concat(mlines, "\n"))
+    FN.setStatusDesc("mission", State.ui.missionStatus, table.concat(mlines, "\n"))
 
     local h = State.hover
     local travelLines = {
@@ -6879,7 +7179,14 @@ local function refreshStatus(force)
         h.active and string.format("Hover pos: %s%s", tostring(root and root.Position or h.pos or "?"), h.returning and "  •  stepping back to surface" or "") or "Hover idle. Toggle it on Travel to descend and hold.",
         "Anchor rule: never anchor for step travel; unanchored steps were accepted across the map and below it.",
     }
-    setDesc(State.ui.travelStatus, table.concat(travelLines, "\n"))
+    FN.setStatusDesc("travel", State.ui.travelStatus, table.concat(travelLines, "\n"))
+    if State.ui.hiddenStatus then
+        local H = State.hidden
+        local hText = string.format("Hidden mode: %s  •  route %s  •  speed %d/s  •  hop %d  •  avoid %d\nHops %d (around %d, air %d)  •  pullbacks %d  •  last off-target %.1f  •  last mode %s\n%s",
+            CONFIG.HiddenMode and "ON" or "OFF", tostring(CONFIG.HiddenRoute), math.floor(CONFIG.HiddenSpeed), math.floor(CONFIG.HiddenHop), math.floor(CONFIG.HiddenAvoidRadius),
+            H.hops or 0, H.aroundHops or 0, H.airHops or 0, H.rewinds or 0, H.lastOff or 0, H.lastMode ~= "" and tostring(H.lastMode) or "-", tostring(H.status or "Off"))
+        FN.setStatusDesc("hidden", State.ui.hiddenStatus, hText)
+    end
 
     local counts = State.esp.counts or {}
     local layers = {}
@@ -6888,7 +7195,7 @@ local function refreshStatus(force)
     if CONFIG.EspNPCs then layers[#layers + 1] = "NPCs" end
     if CONFIG.EspPickups then layers[#layers + 1] = "pickups" end
     if CONFIG.EspMission then layers[#layers + 1] = "mission pin" end
-    setDesc(State.ui.espStatus, string.format("Active layers: %s\nDrawn targets: %d  •  range %d  •  cap %d\nboxes: players %d • curses %d • NPCs %d • pickups %d • mission %d",
+    FN.setStatusDesc("esp", State.ui.espStatus, string.format("Active layers: %s\nDrawn targets: %d  •  range %d  •  cap %d\nboxes: players %d • curses %d • NPCs %d • pickups %d • mission %d",
         #layers > 0 and table.concat(layers, ", ") or "none", State.esp.lastCount or 0, math.floor(CONFIG.EspRange), math.floor(CONFIG.EspMaxTargets),
         counts.player or 0, counts.curse or 0, counts.npc or 0, counts.pickup or 0, counts.mission or 0))
 
@@ -7088,7 +7395,7 @@ local function refreshStatus(force)
     if State.ui.logBox then
         local lines = {}
         for i = math.max(1, #State.logs - 11), #State.logs do lines[#lines + 1] = State.logs[i] end
-        setDesc(State.ui.logBox, #lines > 0 and table.concat(lines, "\n") or "(empty)")
+        FN.setStatusDesc("log", State.ui.logBox, #lines > 0 and table.concat(lines, "\n") or "(empty)")
     end
 end
 
@@ -7221,7 +7528,7 @@ end
 
 local function statusLoop()
     while State.running do
-        task.wait(0.25)
+        task.wait(0.5)
         pcall(refreshStatus, false)
     end
 end
@@ -7332,6 +7639,9 @@ local function rebuildUI()
         log("UI rebuild failed: %s", tostring(err))
         return false
     end
+    -- New WindUI objects start with their placeholder text. Drop the cache so
+    -- the refresh below paints every status panel on the rebuilt window too.
+    State.statusCache = {}
     State.lastStatusRefresh = 0
     pcall(refreshStatus, true)
     return true
@@ -7405,7 +7715,7 @@ end
 State.actions.saveProfile = function()
     local name = currentProfileName()
     if name == "" then
-        State.profile.notice = "Enter a profile name first (letters, numbers, spaces, _ or -, max 24)."
+        State.profile.notice = "Pick a profile slot from the dropdown first."
         setDesc(State.ui.profilesInfo, profileListText())
         log("Profile save: no valid name")
         return false
@@ -7669,7 +7979,8 @@ State.actions.writeSessionReport = function()
     return wrote, detail, text
 end
 
-function FN.travelToWaypointPos(label, pos)
+function FN.travelToWaypointPos(label, pos, opts)
+    opts = type(opts) == "table" and opts or {}
     if typeof(pos) ~= "Vector3" then
         State.waypointNotice = tostring(label) .. ": no position"
         return false
@@ -7682,11 +7993,34 @@ function FN.travelToWaypointPos(label, pos)
     end
     local _, root = getChar()
     if root then
-        State.waypointNotice = string.format("stepping to %s (%.0f studs)...", tostring(label), (pos - root.Position).Magnitude)
+        local shownPos = opts.flat and Vector3.new(pos.X, root.Position.Y, pos.Z) or pos
+        State.waypointNotice = string.format("stepping to %s (%.0f studs)...", tostring(label), (shownPos - root.Position).Magnitude)
         if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
     end
+    -- Single-flight manual travel: a new request cancels the previous one.
+    State.manualTravelSeq = (State.manualTravelSeq or 0) + 1
+    if State.moveLock and tostring(State.moveLock.owner):sub(1, 6) == "manual" then
+        State.moveLock = nil
+    end
+    local travelOwner = "manual:" .. tostring(State.manualTravelSeq)
+    -- Safe-zone centers are markers, often far above the floor. A flat goal
+    -- tracks the character's current Y at the target XZ, so arrival depends on
+    -- horizontal reach and the marker height can never block it.
+    local goal
+    if opts.flat then
+        goal = function()
+            local _, r = getChar()
+            return Vector3.new(pos.X, r and r.Position.Y or pos.Y, pos.Z)
+        end
+    else
+        goal = pos + Vector3.new(0, 2.5, 0)
+    end
     task.spawn(function()
-        local ok, reason = runTo(pos + Vector3.new(0, 2.5, 0), 4, 30, "manual")
+        local ok, reason = runTo(goal, tonumber(opts.stopDist) or 4, tonumber(opts.timeout) or 30, travelOwner)
+        if not ok and reason == "superseded by newer travel" then
+            log("Waypoint travel %s superseded by a newer travel", tostring(label))
+            return
+        end
         State.waypointNotice = string.format("%s: %s (%s)", tostring(label), ok and "arrived" or "stopped", tostring(reason))
         if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
         log("Waypoint travel %s: %s (%s)", tostring(label), tostring(ok), tostring(reason))
@@ -7697,7 +8031,7 @@ end
 
 State.actions.saveWaypoint = function(name)
     local _, root = getChar()
-    local ok, detail = FN.saveWaypointData(name or getInputValue(State.ui.waypointNameInput), root and root.Position)
+    local ok, detail = FN.saveWaypointData(name or (State.waypointSlot or "Slot 1"), root and root.Position)
     State.waypointNotice = ok and ("saved '" .. tostring(detail) .. "'") or tostring(detail)
     if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
     log("Waypoint save: %s (%s)", tostring(ok), tostring(detail))
@@ -7705,7 +8039,7 @@ State.actions.saveWaypoint = function(name)
 end
 
 State.actions.deleteWaypoint = function(name)
-    local ok, detail = FN.deleteWaypointData(name or getInputValue(State.ui.waypointNameInput))
+    local ok, detail = FN.deleteWaypointData(name or (State.waypointSlot or "Slot 1"))
     State.waypointNotice = ok and ("deleted '" .. tostring(detail) .. "'") or tostring(detail)
     if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
     log("Waypoint delete: %s (%s)", tostring(ok), tostring(detail))
@@ -7713,16 +8047,16 @@ State.actions.deleteWaypoint = function(name)
 end
 
 State.actions.gotoWaypoint = function(name)
-    name = FN.sanitizeWaypointName(name or getInputValue(State.ui.waypointNameInput))
+    name = FN.sanitizeWaypointName(name or (State.waypointSlot or "Slot 1"))
     if name == "" then
-        State.waypointNotice = "enter a waypoint name first"
+        State.waypointNotice = "select a waypoint slot first"
         if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
         return false
     end
     local wps = FN.parseWaypoints()
     local pos = FN.waypointPosFromData(wps[name])
     if not pos then
-        State.waypointNotice = "no waypoint named '" .. name .. "'"
+        State.waypointNotice = "no waypoint saved in slot '" .. name .. "'"
         if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
         return false
     end
@@ -7741,10 +8075,26 @@ State.actions.gotoNearestSafe = function()
         return false
     end
     local target, safeName = nearestSafePoint(root.Position)
-    return FN.travelToWaypointPos("safe zone " .. tostring(safeName), target)
+    if safeZoneAt(root.Position) then
+        State.waypointNotice = "already inside a safe zone (" .. tostring(safeName) .. ")"
+        if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
+        log("Nearest safe zone: already inside %s", tostring(safeName))
+        State.lastStatusRefresh = 0
+        return true
+    end
+    -- SafeZone.At centers can sit far above the walkable floor (The Black
+    -- Market's is Y=24 while the plaza is ~13.6). Travel stops within 4 studs,
+    -- so use a flat goal at the zone's XZ: arrival depends on horizontal reach
+    -- and the marker's height can never block it.
+    return FN.travelToWaypointPos("safe zone " .. tostring(safeName), target, { flat = true })
 end
 
 function FN.refreshMarketBoard()
+    local _, rootNow = getChar()
+    if rootNow and (rootNow.Position - KAGEMURA_PIN).Magnitude > 18 then
+        State.market.board = nil
+        return nil, "stand near Kagemura's stall in the Black Market"
+    end
     local rem = FN.getMarketRemote()
     if not rem then return nil, "Black Market remote not found" end
     local ok, res = pcall(function() return rem:InvokeServer("open") end)
@@ -7756,6 +8106,7 @@ function FN.refreshMarketBoard()
     end
     State.market.board = res
     State.market.lastOpenAt = os.clock()
+    FN.refreshMarketDropdown(res)
     return res
 end
 
@@ -7874,7 +8225,7 @@ end
 
 function FN.marketLoop()
     while State.running do
-        task.wait(1.6)
+        task.wait((CONFIG.AutoSellHeads or CONFIG.AutoBuyMarket) and 1.6 or 3.0)
         local wantSell = CONFIG.AutoSellHeads == true
         local wantBuy = CONFIG.AutoBuyMarket == true and trim(tostring(CONFIG.MarketBuyItem or "")) ~= "" and (tonumber(CONFIG.MarketBuyMaxPrice) or 0) > 0
         if (wantSell or wantBuy) and not State.market.busy and os.clock() >= (State.market.nextAutoAt or 0) then
@@ -8018,7 +8369,7 @@ end
 
 local function keybindSyncLoop()
     while State.running do
-        task.wait(0.35)
+        task.wait(0.9)
         if not State.uiRebuilding and State.ui.keybinds then
             local dirty = false
             for _, hk in ipairs(HOTKEY_FIELDS) do
@@ -8148,6 +8499,7 @@ getgenv().CalamityGameHub = {
     state = State,
     config = CONFIG,
     actions = State.actions,
+    helpers = FN,
     version = APP_VERSION,
     app = APP_NAME,
 }
