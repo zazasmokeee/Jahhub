@@ -59,7 +59,8 @@ local function cleanupFieldKitResidualGUIs()
     end)
     -- WindUI frames: window:Destroy() leaves them behind, and every loadstring
     -- creates its own WindUI ScreenGui. Identify ONLY Field Kit windows by
-    -- their own content so other WindUI users are left alone, then drop any
+    -- their own content (the "Field Kit" title / open button, or our tab set),
+    -- so the launcher's or any other WindUI user's window is left alone, then drop any
     -- WindUI screen that has no frames left (an empty leftover from the old
     -- instance). Live-verified: the old GUI stayed in CoreGui.RobloxGui.WindUI
     -- after window:Destroy(), and a re-execution stacked a second WindUI.
@@ -81,7 +82,7 @@ local function cleanupFieldKitResidualGUIs()
                         if d:IsA("TextLabel") or d:IsA("TextButton") then
                             local txt = tostring(d.Text)
                             local low = string.lower(txt)
-                            if low:find("field kit", 1, true) or low:find("calamity", 1, true) then ours = true end
+                            if low:find("field kit", 1, true) then ours = true end
                             if txt == "Field" or txt == "Combat" or txt == "Automation" or txt == "Zen'in" or txt == "Visuals" or txt == "Travel" then markers = markers + 1 end
                         end
                     end
