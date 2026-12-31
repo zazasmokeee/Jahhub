@@ -467,14 +467,17 @@ local STRATEGY_MODES = {
     burst = {
         label = "Burst / Crit",
         short = "opening crits, first hits, echoes, fast first specials",
-        desc = "Win the opening seconds. Rewards crit chance/damage, first-hit bonuses, echoes, multi-hit and a fast first special; less weight on long-fight durability.",
+        desc = "Win the opening seconds. Rewards crit chance/damage, first-hit bonuses, echoes, multi-hit and a fast first special; less weight on long-fight durability. Requires at least one dedicated DPS role so a balanced/support stack cannot win by default.",
         weights = { burst = 0.52, dps = 0.12, ehp = 0.06, startShield = 0.08, control = 0.07, tempo = 0.05, bonus = 0.05, tank = 0.05 },
+        requirements = { dps = 1 },
     },
     boss = {
         label = "Boss / Raid",
         short = "sustained boss DPS + durability + heals + boss-slayer passives",
-        desc = "Long single-target fight. Rewards sustained boss damage, durability, sustain, DoT and boss/elite damage passives; control is discounted because bosses resist CC.",
-        weights = { boss = 0.42, ehp = 0.20, sustain = 0.16, dps = 0.08, control = 0.04, bonus = 0.05, tank = 0.03, startShield = 0.02 },
+        desc = "Long single-target raid fight. Rewards boss damage, effective HP, control, tank utility, shields and sustain; boss DPS is capped at 1.8× the anchor so one team-up spike cannot ignore survival. Requires at least one Tank frontline.",
+        weights = { boss = 0.42, ehp = 0.25, control = 0.12, tank = 0.08, shields = 0.05, sustain = 0.04, startShield = 0.04 },
+        caps = { boss = 1.8 },
+        requirements = { tank = 1 },
     },
     speed = {
         label = "Speed / Tempo",
@@ -485,8 +488,9 @@ local STRATEGY_MODES = {
     synergy = {
         label = "Team-Up / Aura",
         short = "complete team-ups, auras and party-wide buffs",
-        desc = "Build around complete team-up pairs/trios, auras and party-wide effects, while keeping the lineup combat-capable.",
-        weights = { bonus = 0.08, teamUps = 0.26, buff = 0.04, ehp = 0.26, dps = 0.22, sustain = 0.06, control = 0.04, tank = 0.04 },
+        desc = "Build around complete team-up pairs/trios, auras and party-wide effects. Active team-ups dominate the score and at least two active team-ups are required when the roster can field them; a strong single trio is not enough.",
+        weights = { teamUps = 0.40, ehp = 0.22, dps = 0.16, bonus = 0.06, buff = 0.06, sustain = 0.04, control = 0.02, tank = 0.04 },
+        requirements = { teamUps = 2 },
     },
 }
 local STRATEGY_MODE_BY_ID = STRATEGY_MODES
@@ -1117,6 +1121,36 @@ local function strategyModeRaw(metrics, modeId)
     return score, values
 end
 
+local function strategyMeetsRequirements(metrics, modeId)
+    local mode = type(modeId) == "table" and modeId or strategyMode(modeId)
+    local requirements = mode.requirements
+    if type(requirements) ~= "table" then return true end
+    for key, minimum in pairs(requirements) do
+        local count
+        if key == "teamUps" then
+            count = tonumber(metrics.teamUpCount) or 0
+        else
+            count = tonumber(metrics.roles and metrics.roles[key]) or 0
+        end
+        if count < (tonumber(minimum) or 0) then return false end
+    end
+    return true
+end
+
+local function strategyRequirementText(modeId)
+    local mode = strategyMode(modeId)
+    local parts = {}
+    for key, minimum in pairs(mode.requirements or {}) do
+        if key == "teamUps" then
+            parts[#parts + 1] = tostring(minimum) .. "+ active team-ups"
+        else
+            parts[#parts + 1] = tostring(minimum) .. "+ " .. roleLabel(key)
+        end
+    end
+    table.sort(parts)
+    return table.concat(parts, ", ")
+end
+
 local function strategyRating(raw, baselineRaw)
     if (tonumber(baselineRaw) or 0) > 1e-9 then
         local rating = 100 * (tonumber(raw) or 0) / baselineRaw
@@ -1263,6 +1297,7 @@ local function strategyExplainTeam(s, team, metrics, baselineMetrics, modeId, op
     local baselineRaw = baselineMetrics and strategyModeRaw(baselineMetrics, modeId) or 0
     local raw = strategyModeRaw(metrics, modeId)
     local rating = strategyRating(raw, baselineRaw)
+    local currentMeetsRequirements = not baselineMetrics or strategyMeetsRequirements(baselineMetrics, modeId)
     local lines = {}
     local heading = opts.heading or ("BEST TEAM NOW — " .. mode.label .. " strategy")
     if rating then
@@ -1274,6 +1309,12 @@ local function strategyExplainTeam(s, team, metrics, baselineMetrics, modeId, op
     end
     lines[#lines + 1] = mode.desc
     lines[#lines + 1] = strategyModeEmphasis(modeId)
+    if not opts.projected and type(mode.requirements) == "table" and baselineMetrics and not currentMeetsRequirements then
+        lines[#lines + 1] = string.format("• Your current lineup does not meet this mode's composition requirement (%s), so the recommendation changes the strategy instead of keeping the old team.", strategyRequirementText(modeId))
+    end
+    if opts.usedFallback then
+        lines[#lines + 1] = "• No owned lineup could meet this mode's composition requirement; the best unrestricted fallback is shown."
+    end
     if opts.note then lines[#lines + 1] = opts.note end
     lines[#lines + 1] = strategyMetricSummary(metrics)
     lines[#lines + 1] = ""
@@ -1319,7 +1360,7 @@ local function strategyExplainTeam(s, team, metrics, baselineMetrics, modeId, op
     if not opts.projected then
         if strategySameOrder(s.team or {}, arranged) then
             lines[#lines + 1] = "• Your current team already matches this " .. mode.label .. " recommendation and order."
-        elseif rating and rating <= 100.05 then
+        elseif rating and rating <= 100.05 and currentMeetsRequirements then
             lines[#lines + 1] = "• Your current lineup is effectively tied for " .. mode.label .. "; the listed order simply protects the frontline better."
         end
     end
@@ -1493,21 +1534,30 @@ local function computeBestTeam(s, modeId, context, exhaustive)
         end
     end
 
+    local mode = strategyMode(modeId)
+    local function qualifies(metrics) return strategyMeetsRequirements(metrics, mode) end
     local current = (s.team and #s.team > 0) and copyList(s.team) or {}
     local currentMetrics = strategyTeamMetrics(s, current, context)
     local currentRaw = strategyModeRaw(currentMetrics, modeId)
-    local best, bestRaw, bestMetrics = current, currentRaw, currentMetrics
+    local bestAnyTeam, bestAnyRaw, bestAnyMetrics = current, currentRaw, currentMetrics
+    local bestValidTeam, bestValidRaw, bestValidMetrics = nil, nil, nil
+    if qualifies(currentMetrics) then
+        bestValidTeam, bestValidRaw, bestValidMetrics = current, currentRaw, currentMetrics
+    end
     local maxSize = math.min(tonumber(Defs.TeamSize) or 4, #pool)
     if maxSize <= 0 then maxSize = math.min(4, #pool) end
-    local evalCap = exhaustive and (modeId == "synergy" and 4500 or 3000) or (modeId == "synergy" and 3500 or 2000)
+    local evalCap = exhaustive and (modeId == "synergy" and 4500 or 3300) or (modeId == "synergy" and 3500 or 2400)
     local evaluations = 0
     local top = { { team = copyList(current), raw = currentRaw, metrics = currentMetrics } }
     local function evaluate(team)
         evaluations = evaluations + 1
         local metrics = strategyTeamMetrics(s, team, context)
         local raw = strategyModeRaw(metrics, modeId)
-        if raw > bestRaw + 1e-9 then
-            best, bestRaw, bestMetrics = copyList(team), raw, metrics
+        if raw > bestAnyRaw + 1e-9 then
+            bestAnyTeam, bestAnyRaw, bestAnyMetrics = copyList(team), raw, metrics
+        end
+        if qualifies(metrics) and (not bestValidRaw or raw > bestValidRaw + 1e-9) then
+            bestValidTeam, bestValidRaw, bestValidMetrics = copyList(team), raw, metrics
         end
         if #top < 5 then
             top[#top + 1] = { team = copyList(team), raw = raw, metrics = metrics }
@@ -1515,6 +1565,49 @@ local function computeBestTeam(s, modeId, context, exhaustive)
         elseif raw > top[5].raw then
             top[5] = { team = copyList(team), raw = raw, metrics = metrics }
             table.sort(top, function(a, b) return a.raw > b.raw end)
+        end
+    end
+    -- Evaluate complete team-up groups directly, and every disjoint pair of
+    -- groups with the best remaining solo fillers. This guarantees Team-Up mode
+    -- can see two-pair combinations even if they are not in the main candidate
+    -- pool, and helps other modes discover strong team-up cores.
+    local seedSeen = {}
+    local function evaluateSeed(team)
+        if not team or #team ~= maxSize or evaluations >= evalCap then return end
+        local sorted = copyList(team)
+        table.sort(sorted)
+        local key = table.concat(sorted, ",")
+        if seedSeen[key] then return end
+        seedSeen[key] = true
+        evaluate(copyList(team))
+    end
+    local function fillSeed(keys)
+        local team, seen = {}, {}
+        for _, key in ipairs(keys or {}) do
+            if availableSet[key] and not seen[key] then
+                seen[key] = true
+                team[#team + 1] = key
+            end
+        end
+        if #team > maxSize then return end
+        for _, row in ipairs(soloRows) do
+            if #team >= maxSize then break end
+            if not seen[row.id] then
+                seen[row.id] = true
+                team[#team + 1] = row.id
+            end
+        end
+        if #team == maxSize then evaluateSeed(team) end
+    end
+    if maxSize > 0 then
+        for _, group in ipairs(groupRows) do fillSeed(group.keys) end
+        for i = 1, #groupRows do
+            for j = i + 1, #groupRows do
+                local combined = {}
+                for _, key in ipairs(groupRows[i].keys) do combined[#combined + 1] = key end
+                for _, key in ipairs(groupRows[j].keys) do combined[#combined + 1] = key end
+                fillSeed(combined)
+            end
         end
     end
     if maxSize > 0 and #pool >= maxSize then
@@ -1534,15 +1627,23 @@ local function computeBestTeam(s, modeId, context, exhaustive)
     else
         evaluate(copyList(pool))
     end
-    local arranged = arrangeTeam(s, best)
-    local arrangedMetrics = bestMetrics
+    local chosenTeam, chosenRaw, chosenMetrics, usedFallback
+    if bestValidTeam then
+        chosenTeam, chosenRaw, chosenMetrics, usedFallback = bestValidTeam, bestValidRaw, bestValidMetrics, false
+    else
+        chosenTeam, chosenRaw, chosenMetrics, usedFallback = bestAnyTeam, bestAnyRaw, bestAnyMetrics, true
+    end
+    local arranged = arrangeTeam(s, chosenTeam)
+    local arrangedMetrics = chosenMetrics
     if #arranged > 0 then arrangedMetrics = strategyTeamMetrics(s, arranged, context) end
     local details = {
         modeId = modeId, currentTeam = current, currentMetrics = currentMetrics, currentRaw = currentRaw,
         pool = pool, soloRows = soloRows, groupRows = groupRows, evaluations = evaluations,
         top = top, exhausted = evaluations >= evalCap,
+        requirements = mode.requirements, usedFallback = usedFallback,
+        currentMeetsRequirements = qualifies(currentMetrics), selectedMeetsRequirements = not usedFallback,
     }
-    return arranged, bestRaw, arrangedMetrics, context, details
+    return arranged, chosenRaw, arrangedMetrics, context, details
 end
 
 local function buildProjectedState(s, modeId)
@@ -1618,6 +1719,7 @@ local function futureProjectionText(sim, team, metrics, baselineMetrics, modeId,
         baselineLabel = "a fully-built current lineup",
         note = note,
         projected = true,
+        usedFallback = details and details.usedFallback,
     })
     local lines = {
         text,
@@ -1948,7 +2050,7 @@ local function autoLoadoutTick(s)
             local arranged, score, metrics, context, details = Strategy.computeBestTeam(s, modeId, nil, false)
             if not arranged or #arranged == 0 then State.lastAutoLoadoutStatus = "No owned units found."; return end
             local currentRaw = details.currentRaw
-            local currentExplanation = Strategy.explainTeam(s, arranged, metrics, details.currentMetrics, modeId, {})
+            local currentExplanation = Strategy.explainTeam(s, arranged, metrics, details.currentMetrics, modeId, { usedFallback = details.usedFallback })
             local sim, info = Strategy.buildProjectedState(s, modeId)
             local futureTeam, futureRaw, futureMetrics, futureContext, futureDetails = Strategy.computeBestTeam(sim, modeId, info.context, true)
             local futureExplanation = Strategy.futureProjectionText(sim, futureTeam, futureMetrics, futureDetails.currentMetrics, modeId, info, futureDetails)
@@ -4377,7 +4479,19 @@ local function refreshHubUI(force)
     if ui.topUnits then setDesc(ui.topUnits, topUnitText(s)) end
     if ui.unitDetail then setDesc(ui.unitDetail, unitDetailText(s, State.ui.selectedUnit)) end
     if ui.teamStatus then setDesc(ui.teamStatus, teamOverviewText(s)) end
-    if ui.teamPlan then setDesc(ui.teamPlan, State.lastTeamExplanation) end
+    if ui.teamPlan then
+        local planText = State.lastTeamExplanation or ""
+        if CONFIG.AutoBestCharacters and State.lastRecommendedTeam and #State.lastRecommendedTeam > 0
+            and not sameTeam(s.team or {}, State.lastRecommendedTeam) then
+            local modeLabel = Strategy.mode(Strategy.modeId()).label
+            if isBattleBusy() then
+                planText = planText .. "\n\nAUTO-APPLY WAITING: a battle is in progress. The " .. modeLabel .. " lineup is queued and will be equipped when the fight ends (or press Apply active plan after leaving the fight)."
+            else
+                planText = planText .. "\n\nAUTO-APPLY PENDING: Auto best characters will equip the " .. modeLabel .. " lineup at its next check, or press Apply active plan now."
+            end
+        end
+        setDesc(ui.teamPlan, planText)
+    end
     if ui.teamFuture then setDesc(ui.teamFuture, State.lastFutureTeamExplanation or State.lastTeamExplanation) end
     if ui.autoLoadout then setDesc(ui.autoLoadout, State.lastAutoLoadoutStatus) end
     if ui.scrollStatus then setDesc(ui.scrollStatus, State.lastScrollStatus) end
@@ -4434,7 +4548,7 @@ runTeamAnalysis = function()
         local arranged, score, metrics, context, details = Strategy.computeBestTeam(s, modeId, nil, false)
         local afterCurrent = os.clock()
         if #arranged == 0 then State.lastTeamExplanation = "No owned units were found."; return end
-        local currentExplanation = Strategy.explainTeam(s, arranged, metrics, details.currentMetrics, modeId, {})
+        local currentExplanation = Strategy.explainTeam(s, arranged, metrics, details.currentMetrics, modeId, { usedFallback = details.usedFallback })
         local sim, info = Strategy.buildProjectedState(s, modeId)
         local afterProjection = os.clock()
         local futureTeam, futureScore, futureMetrics, futureContext, futureDetails = Strategy.computeBestTeam(sim, modeId, info.context, true)
@@ -4817,7 +4931,7 @@ local function startWindUI()
         end
         State.ui.teamModeDropdown = Team:Dropdown({
             Title = "Team strategy mode — what should 'best team' optimize?",
-            Desc = "Each mode has its own combat objective and team score. Choose Sustain for lifesteal/healing, Tank for effective HP/taunts/shields, Burst for opening damage, Boss for sustained single-target fights, Speed/Tempo for attack+energy cadence and speed team-ups, Team-Up for pair/trio synergy, or All-Round for a sturdy mix. Team Power is NOT used to choose the team. Speed/Tempo can pick a lower-damage lineup on purpose; Burst/Boss are the max-damage modes. Changing mode only analyzes — press Apply or let Auto best characters act at its next check.",
+            Desc = "Each mode has its own combat objective, score and composition rule. Boss/Raid requires a Tank; Burst/Crit requires a dedicated DPS; Team-Up requires at least two active team-ups when the roster can field them. Choosing a mode analyzes it and, when Auto best characters is ON, queues that mode's lineup to equip as soon as you are out of battle (or press Apply active plan). Team Power is NOT used. Speed/Tempo is deliberately a tempo build.",
             Values = teamModeLabels, Value = currentModeLabel or teamModeLabels[1], AllowNone = false,
             Width = 580, MenuWidth = 760,
             Callback = function(v)
@@ -4825,6 +4939,7 @@ local function startWindUI()
                 local modeId = teamModeByLabel[dropdownText(v)]
                 if not modeId then return end
                 setOption("TeamStrategyMode", modeId)
+                State.autoLoadout.nextTeamAt = 0
                 State.lastStrategyMode = modeId
                 local mode = Strategy.mode(modeId)
                 State.lastTeamExplanation = "Analyzing best team for " .. mode.label .. " — scoring the roster by strategy (not Team Power)…"
@@ -5520,6 +5635,7 @@ HUB_ENV.PixelLegendsHub = {
         setTeamStrategy = function(modeId)
             if not Strategy.modes[modeId] then return false, "unknown strategy mode" end
             setOption("TeamStrategyMode", modeId)
+            State.autoLoadout.nextTeamAt = 0
             State.lastStrategyMode = modeId
             task.spawn(runTeamAnalysis)
             return true, Strategy.mode(modeId).label
