@@ -161,6 +161,24 @@
 --   * escape mode logged: [safe] / [outside] / [overlap].
 -- The M1 stream is unchanged (still continuous); live ritual verification
 -- of the dodge+M1 combination is pending.
+--
+-- v1.1.17 (2026-12-31 ~16:00 ET, user request: "add auto codex claim and get
+-- all travel points like where you kneel you get all the shrines"):
+--   * Auto Codex claim: the game's JournalPage module claims via
+--     Journal:FireServer("claimall") only while the server-sent journal data
+--     has Codex.Ready > 0. The Journal RemoteEvent pushes ("list", json) with
+--     json.Codex = {Ready, ReadyExp, Found, Cats[].Entries[]}. codexLoop
+--     listens for that payload, asks for a refresh with "open" when stale and
+--     fires "claimall" as soon as Ready > 0, logging the EXP change. Live
+--     15:54 ET: 255 codex entries, Ready=0 (nothing claimable yet) — claimall
+--     was a correct no-op; the loop waits for Ready > 0.
+--   * Shrine travel points: unlock all shrine fast-travel destinations by
+--     kneeling at each. Uses the game's own Shrine.IdOf(model) for the id,
+--     Shrine.KneelOf(model) for the kneel CFrame, the hub's unanchored CFrame
+--     step travel to reach each unknown shrine, the Kneel prompt through
+--     InputHoldBegin/End (E fallback), checks ShrinesKnown and then fires
+--     Shrine:FireServer("leave"). Travel tab button "Unlock all shrine travel
+--     points" runs the whole loop (16 shrines on the map).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -173,7 +191,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.16"
+local APP_VERSION = "1.1.17"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -492,6 +510,7 @@ local DEFAULT_CONFIG = {
     InvestPriority = "Strength,Agility,Defense,Reserves,Output,Barrier,Intelligence",
     AutoInvest = false,
     AutoStillThere = false,
+    AutoCodexClaim = false,
 
     -- Category 2: combat
     AutoDodge = false,
@@ -924,6 +943,8 @@ local State = {
     },
     guide = { status = "Off", lastEntryId = "", lastWalkAt = 0 },
     invest = { status = "Off", total = 0, lastAt = 0, lastStat = "", errors = 0 },
+    codex = { status = "Off", ready = 0, total = 0, exp = 0, found = 0, claims = 0, lastClaimAt = 0, lastOpenAt = 0, dataAt = 0, hooked = false, lastResult = "" },
+    shrines = { status = "Idle", busy = false, total = 0, known = 0, unlocked = 0 },
     afk = {
         active = false, choices = {}, correct = "", seenAt = 0, answerAt = nil, count = 0, lastChoice = "", status = "Idle",
         lastUserInput = os.clock(), lastNudgeAt = 0, nudgeCount = 0, nudgeGuardUntil = 0, nudgeKey = "",
@@ -1077,6 +1098,9 @@ local API = {
     VeilChantRemote = nil,
     ClashChantRemote = nil,
     UseItemRemote = nil,
+    JournalRemote = nil,
+    ShrineRemote = nil,
+    ShrineModule = nil,
 }
 
 local function ensureApi()
@@ -1146,6 +1170,17 @@ local function ensureApi()
     if not API.UseItemRemote then
         local rem = titan and titan:FindFirstChild("Remotes")
         API.UseItemRemote = rem and rem:FindFirstChild("UseItem")
+    end
+    if not API.JournalRemote or not API.ShrineRemote then
+        local rem = titan and titan:FindFirstChild("Remotes")
+        API.JournalRemote = API.JournalRemote or (rem and rem:FindFirstChild("Journal"))
+        API.ShrineRemote = API.ShrineRemote or (rem and rem:FindFirstChild("Shrine"))
+    end
+    if titan and not API.ShrineModule then
+        local ok, mod = pcall(function()
+            return require(titan:WaitForChild("Shrine", 5))
+        end)
+        if ok and type(mod) == "table" then API.ShrineModule = mod end
     end
 end
 
@@ -3563,6 +3598,15 @@ local function buildUI()
         end,
     })
 
+    TravelTab:Section({ Title = "Shrine travel points (kneel to unlock)", Opened = true })
+    State.ui.shrineInfo = TravelTab:Paragraph({ Title = "Shrine travel points", Desc = "Kneel at a shrine (E) to learn it — known shrines become fast-travel destinations. The button visits every shrine on the map with unanchored CFrame step travel and kneels, then leaves." })
+    TravelTab:Button({
+        Title = "Unlock all shrine travel points (kneel at every shrine)",
+        Justify = "Center",
+        Icon = "solar:map-point-bold",
+        Callback = function() State.actions.unlockShrines() end,
+    })
+
     TravelTab:Section({ Title = "Saved waypoints", Opened = true })
     State.ui.waypointInfo = TravelTab:Paragraph({ Title = "Waypoints", Desc = FN.waypointListText() })
     State.ui.waypointDropdown = TravelTab:Dropdown({
@@ -3876,6 +3920,19 @@ local function buildUI()
     Progression:Paragraph({
         Title = "Auto-invest notes",
         Desc = "Remote and argument shape were read from the game's CursedMenu statistics screen: Remotes.InvestStat:InvokeServer(statId, amount), where statId is the attribute name (Strength, Agility, Defense, ...) and amount is 1 (Shift-click uses 10). The hub always sends amount 1 so a changed cap can never overspend. Caps come from the live <Stat>Cap attributes (falling back to StatCap); points come from InvestmentPoints. There is no undo: invest only what you want spent.",
+    })
+
+    Progression:Section({ Title = "Journal / Codex rewards", Opened = true })
+    State.ui.codexStatus = Progression:Paragraph({ Title = "Codex claims", Desc = "Auto-claim is OFF." })
+    registerToggle("AutoCodexClaim", Progression, {
+        Title = "Auto-claim Codex rewards (Journal)",
+        Desc = "OFF by default. Reads the game's Journal data (Journal RemoteEvent 'list' payload: Codex.Ready / ReadyExp / Cats[].Entries[]) and fires Journal:FireServer('claimall') as soon as any Codex entry is ready to claim, then re-reads the data. Claiming gives EXP ('Claim +N EXP'). It never opens a UI and never touches Seen/New markers. Off ⇒ nothing is claimed.",
+        Value = CONFIG.AutoCodexClaim == true,
+        Callback = function(v) if not State.uiSyncing then setOption("AutoCodexClaim", v == true) end end,
+    })
+    Progression:Paragraph({
+        Title = "Codex notes",
+        Desc = "Claim mechanics read from the game's JournalPage module (decompiled): Claim/Claim-all only runs when data.Codex.Ready > 0, then Journal:FireServer('claim', id) or ('claimall'); the server answers with a new 'list' payload and the exp bar updates. Live 15:54 ET: 255 codex entries, Ready=0 (nothing claimable yet), JournalNew=47 — so claimall was a no-op; the loop waits for Ready > 0.",
     })
 
     Progression:Section({ Title = "AFK helpers", Opened = true })
@@ -8743,6 +8800,89 @@ function FN.investLoop()
     end
 end
 
+-- ── v1.1.17: Auto Codex claim ─────────────────────────────────────────────
+-- The game's JournalPage (decompiled) only calls Journal:FireServer("claimall")
+-- while the server-pushed journal data has Codex.Ready > 0 (single claim:
+-- ("claim", id)). The Journal RemoteEvent pushes ("list", json). We listen for
+-- that payload, refresh with "open" when stale and claim as soon as Ready > 0.
+function FN.setupCodexHooks()
+    local C = State.codex
+    if C.hooked then return true end
+    ensureApi()
+    local rem = API.JournalRemote
+    if not (rem and rem:IsA("RemoteEvent")) then return false end
+    local ok = pcall(function()
+        State.conns[#State.conns + 1] = rem.OnClientEvent:Connect(function(...)
+            for _, a in ipairs({ ... }) do
+                if type(a) == "string" and #a > 2 and string.sub(a, 1, 1) == "{" then
+                    local okj, d = pcall(function() return HttpService:JSONDecode(a) end)
+                    if okj and type(d) == "table" and type(d.Codex) == "table" then
+                        local cx = d.Codex
+                        C.ready = tonumber(cx.Ready) or 0
+                        C.exp = tonumber(cx.ReadyExp) or 0
+                        C.found = tonumber(cx.Found) or 0
+                        C.total = 0
+                        for _, cat in ipairs(cx.Cats or {}) do
+                            for _ in ipairs(cat.Entries or {}) do C.total = C.total + 1 end
+                        end
+                        C.dataAt = os.clock()
+                    end
+                end
+            end
+        end)
+    end)
+    C.hooked = ok
+    if ok then log("Codex hook attached: Journal list payload") end
+    return ok
+end
+
+function FN.codexLoop()
+    while State.running do
+        task.wait(CONFIG.AutoCodexClaim and 1.5 or 2.5)
+        local C = State.codex
+        if not CONFIG.AutoCodexClaim then
+            C.status = "Off"
+        else
+            ensureApi()
+            if not C.hooked then FN.setupCodexHooks() end
+            local rem = API.JournalRemote
+            if not (rem and rem:IsA("RemoteEvent")) then
+                C.status = "Journal remote not found"
+            elseif not C.hooked then
+                C.status = "Journal hook unavailable"
+            else
+                local now = os.clock()
+                if (now - (C.dataAt or 0)) > 4 and now - (C.lastOpenAt or 0) > 2 then
+                    C.lastOpenAt = now
+                    pcall(function() rem:FireServer("open") end)
+                end
+                if (C.ready or 0) > 0 and now - (C.lastClaimAt or 0) > 2.5 then
+                    C.lastClaimAt = now
+                    local lv0, ex0 = LocalPlayer:GetAttribute("Level"), LocalPlayer:GetAttribute("Exp")
+                    local readyN = C.ready
+                    local expReady = C.exp or 0
+                    pcall(function() rem:FireServer("claimall") end)
+                    C.claims = (C.claims or 0) + 1
+                    log("Auto-codex: claimall fired for %d ready entry(ies) (%d EXP ready)", readyN, expReady)
+                    task.wait(1.0)
+                    local lv1, ex1 = LocalPlayer:GetAttribute("Level"), LocalPlayer:GetAttribute("Exp")
+                    if lv1 ~= lv0 or ex1 ~= ex0 then
+                        C.lastResult = string.format("claimed — Lv %s exp %s → Lv %s exp %s", tostring(lv0), tostring(ex0), tostring(lv1), tostring(ex1))
+                        log("Auto-codex: %s", C.lastResult)
+                    else
+                        C.lastResult = "claimall sent (no EXP change yet)"
+                    end
+                    C.lastOpenAt = 0
+                end
+                C.status = string.format("Watching — %d entries, %d ready%s%s",
+                    C.total or 0, C.ready or 0,
+                    (C.claims or 0) > 0 and string.format(" · claims: %d", C.claims) or "",
+                    C.lastResult ~= "" and (" · " .. C.lastResult) or "")
+            end
+        end
+    end
+end
+
 function FN.stillThereEvent(choices, correct)
     local A = State.afk
     local auto = CONFIG.AutoStillThere == true or CONFIG.AntiAFK == true
@@ -10411,6 +10551,145 @@ State.actions.gotoKagemura = function()
     return FN.travelToWaypointPos("Kagemura's stall", kagemuraStandPoint())
 end
 
+-- v1.1.17: shrine travel-point unlock. Kneeling at a shrine (the Kneel prompt)
+-- adds its id to the ShrinesKnown attribute (JSON list of {id,title,place}) and
+-- makes it a fast-travel destination for Shrine:FireServer("travel", id).
+-- Shrine.IdOf(model) returns the id, Shrine.KneelOf(model) returns the kneel
+-- CFrame; there are 16 shrines on the map. Uses the hub's own unanchored CFrame
+-- step travel to reach each unknown shrine, fires the Kneel prompt through
+-- InputHoldBegin/End (E fallback), verifies ShrinesKnown, then fires "leave".
+local function shrineKneelPoints()
+    ensureApi()
+    local S = API.ShrineModule
+    local out, seen = {}, {}
+    if not S then return out end
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Name == "Kneel" then
+            local node, model, id = d, nil, nil
+            for _ = 1, 6 do
+                node = node.Parent
+                if not node then break end
+                if node:IsA("Model") then
+                    local ok, r = pcall(S.IdOf, node)
+                    if ok and type(r) == "string" and r ~= "" then model, id = node, r break end
+                end
+            end
+            if id and not seen[id] then
+                seen[id] = true
+                local at = nil
+                local okK, cf = pcall(S.KneelOf, model)
+                if okK and typeof(cf) == "CFrame" then at = cf.Position end
+                if not at then
+                    local par = d.Parent
+                    at = par:IsA("BasePart") and par.Position or (par:IsA("Attachment") and par.WorldPosition)
+                end
+                if at then out[#out + 1] = { id = id, prompt = d, at = at } end
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.id < b.id end)
+    return out
+end
+
+local function shrinesKnownIds()
+    local raw = LocalPlayer:GetAttribute("ShrinesKnown")
+    local ids = {}
+    if type(raw) == "string" and #raw > 2 then
+        local ok, arr = pcall(function() return HttpService:JSONDecode(raw) end)
+        if ok and type(arr) == "table" then
+            for _, e in ipairs(arr) do
+                if type(e) == "table" and type(e.id) == "string" then ids[e.id] = true end
+            end
+        end
+    end
+    return ids
+end
+
+local function shrineKnownCount()
+    local n = 0
+    for _ in pairs(shrinesKnownIds()) do n = n + 1 end
+    return n
+end
+
+local function setShrineStatus(msg)
+    State.shrines.status = msg
+    if State.ui and State.ui.shrineInfo then setDesc(State.ui.shrineInfo, msg) end
+    if State.lastStatusRefresh then State.lastStatusRefresh = 0 end
+end
+
+State.actions.unlockShrines = function()
+    if State.shrines.busy then
+        log("Shrine unlock already running")
+        return false
+    end
+    task.spawn(function()
+        State.shrines.busy = true
+        ensureApi()
+        local list = shrineKneelPoints()
+        local total = #list
+        local known = shrineKnownCount()
+        State.shrines.total = total
+        State.shrines.known = known
+        if total == 0 then
+            setShrineStatus("Shrine unlock: no shrine kneel prompts found in workspace")
+            State.shrines.busy = false
+            return
+        end
+        setShrineStatus(string.format("Shrine unlock: %d shrines found, %d known — starting", total, known))
+        log("Shrine unlock: %d shrines found, %d known — starting", total, known)
+        for _, s in ipairs(list) do
+            if not State.running then break end
+            if not shrinesKnownIds()[s.id] then
+                setShrineStatus(string.format("Shrine unlock: travelling to %s (%d/%d known)…", s.id, shrineKnownCount(), total))
+                local goal = s.at + Vector3.new(0, 2.5, 0)
+                local ok = runTo(goal, 4.5, 30, "shrine")
+                if not ok then ok = runTo(goal, 6, 16, "shrine") end
+                local _, root = getChar()
+                local d = root and (s.at - root.Position).Magnitude or 999
+                local prompt = s.prompt
+                local maxDist = (prompt and tonumber(prompt.MaxActivationDistance)) or 9
+                if root and d > (maxDist - 1) and State.running then
+                    -- final short CFrame step to get inside the prompt's reach
+                    local np = Vector3.new(s.at.X, root.Position.Y, s.at.Z)
+                    root.Anchored = false
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.CFrame = CFrame.new(np)
+                    task.wait(0.25)
+                end
+                _, root = getChar()
+                d = root and (s.at - root.Position).Magnitude or 999
+                if prompt and prompt.Enabled and d <= (maxDist + 2) then
+                    pcall(function() prompt:InputHoldBegin() end)
+                    task.wait(0.12)
+                    pcall(function() prompt:InputHoldEnd() end)
+                    for i = 1, 8 do
+                        task.wait(0.25)
+                        if shrinesKnownIds()[s.id] then break end
+                        if i == 3 and FN.tapKeyCode then pcall(function() FN.tapKeyCode(Enum.KeyCode.E, 0.07) end) end
+                    end
+                end
+                if shrinesKnownIds()[s.id] then
+                    State.shrines.unlocked = (State.shrines.unlocked or 0) + 1
+                    log("Shrine unlocked: %s — %d/%d shrine travel points known", s.id, shrineKnownCount(), total)
+                    if State.shrines.unlocked == 1 or State.shrines.unlocked % 3 == 0 then
+                        setShrineStatus(string.format("Shrine unlocked: %s — %d/%d known", s.id, shrineKnownCount(), total))
+                    end
+                else
+                    log("Shrine unlock: %s not learned (d=%.1f, prompt=%s, enabled=%s)", s.id, d, tostring(prompt ~= nil), tostring(prompt and prompt.Enabled))
+                end
+                pcall(function() if API.ShrineRemote then API.ShrineRemote:FireServer("leave") end end)
+                task.wait(0.35)
+            end
+        end
+        State.shrines.known = shrineKnownCount()
+        State.shrines.busy = false
+        local msg = string.format("Shrine unlock finished — %d/%d shrine travel points known", State.shrines.known, total)
+        setShrineStatus(msg)
+        log("%s", msg)
+    end)
+    return true
+end
+
 State.actions.gotoNearestSafe = function()
     local _, root, hum = getChar()
     if not (root and hum) then
@@ -10895,8 +11174,9 @@ local okInit, initErr = pcall(function()
     launch("dodge", FN.ritualDodgeLoop)
     launch("market", FN.marketLoop)
     launch("guide", FN.guideLoop)
-    launch("invest", FN.investLoop)
-    launch("afk", FN.afkLoop)
+    launch("invest", FN.investLoop)    
+    launch("codex", FN.codexLoop)      
+    launch("afk", FN.afkLoop)          
     launch("charge", FN.chargeLoop)
     launch("danger", FN.dangerLoop)
     launch("abilities", FN.abilityLoop)
