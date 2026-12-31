@@ -289,6 +289,23 @@
 -- slow Spider Mother trek the nearest ready place is Ice Serpent ~510 studs,
 -- not a 2700-stud trip). Everything from v1.1.23 (picker callback guard,
 -- selected entry kept in the list) is included.
+--
+-- v1.1.25 (2026-12-31 ~17:38 ET, after the Lives 2 -> 1 death at 17:21:44 in
+-- The Frozen Lake — Ice Serpent / Mahoraga encounter, and the user's
+-- "nvm its alr dead"):
+--   * LastLifeGuard (default ON). While Lives <= 1 the hub refuses offensive
+--     automation — Auto-Farm, Auto-Mission, Auto-Abilities, the Zen'in ritual
+--     and the boss hunter (which needs Auto-Farm) — from the UI toggle
+--     callbacks, hotkeys (applyToggle), profiles and saved options restored at
+--     boot, logging "LAST LIFE — <key> blocked by LastLifeGuard". Defence
+--     (Auto-Block, Auto-Dodge, Auto-Heal) stays available. Turn LastLifeGuard
+--     OFF explicitly to risk the last life.
+--   * Belt-and-braces loop guards: farmLoop / bossHuntLoop / missionLoop /
+--     ritualLoop treat offensive automation as OFF while the guard is active
+--     even if CONFIG was forced true; the farm status shows
+--     "LAST LIFE — Auto-Farm blocked (LastLifeGuard; defence only)" and the
+--     boss hunt status "LAST LIFE — boss hunt blocked".
+--   * Includes v1.1.24's target picker / boss hunter / readiness rotation.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -301,7 +318,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.24"
+local APP_VERSION = "1.1.25"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -565,6 +582,7 @@ local DEFAULT_CONFIG = {
     FarmLowHPStop = true,
     FarmLowHP = 40,
     FarmPriority = "nearest", -- nearest | lowest_hp | boss | threat | mission
+    LastLifeGuard = true, -- v1.1.25: refuse offensive automation while only 1 life remains
     FarmPick = "", -- v1.1.21: chosen auto-kill target ("" = Auto, nearest); see the Combat picker
     BossHuntRadius = 18, -- studs: circle radius around a natural boss spawn while waiting
     BossHuntWaitSec = 180, -- keep circling/waiting for the natural spawn (re-checks forever while picked)
@@ -1185,6 +1203,19 @@ local function log(fmt, ...)
     end
 end
 
+-- v1.1.25 (live 17:21:44 death, Lives 2 -> 1): LastLifeGuard. While the
+-- character has only 1 life left, offensive automation (Auto-Farm, Auto-Mission,
+-- Auto-Abilities, Zen'in ritual) is refused — including saved options restored
+-- at boot and hotkey toggles — so the last life is not thrown away by accident.
+-- Defence (Auto-Block, Auto-Dodge, Auto-Heal) stays available; the player can
+-- turn LastLifeGuard OFF explicitly to override.
+local LAST_LIFE_OFFENSIVE = { AutoFarm = true, AutoMission = true, AutoAbilities = true, AutoZeninRitual = true }
+local lastLifeBlockNotify = nil
+local function lastLifeActive()
+    if CONFIG.LastLifeGuard == false then return false end
+    return (tonumber(LocalPlayer:GetAttribute("Lives")) or 3) <= 1
+end
+
 local function setOption(key, value)
     if DEFAULT_CONFIG[key] == nil then return end
     if type(DEFAULT_CONFIG[key]) == "number" then
@@ -1193,6 +1224,13 @@ local function setOption(key, value)
         value = value == true
     elseif type(DEFAULT_CONFIG[key]) == "string" then
         value = tostring(value)
+    end
+    if value == true and LAST_LIFE_OFFENSIVE[key] and lastLifeActive() then
+        CONFIG[key] = false
+        saveConfig()
+        log("LAST LIFE — %s blocked by LastLifeGuard (defence stays available; turn LastLifeGuard OFF to override)", tostring(key))
+        if lastLifeBlockNotify then pcall(lastLifeBlockNotify, key) end
+        return
     end
     CONFIG[key] = value
     saveConfig()
@@ -2112,8 +2150,21 @@ local function syncToggle(key, value)
     saveConfig()
 end
 
+-- v1.1.25: setOption is defined before syncToggle; this hook flips the UI
+-- switch back OFF when LastLifeGuard refuses an enable from a toggle callback.
+lastLifeBlockNotify = function(key)
+    pcall(syncToggle, key, false)
+end
+
 local function applyToggle(key, target)
     target = target == true
+    if target and LAST_LIFE_OFFENSIVE[key] and lastLifeActive() then
+        log("LAST LIFE — %s blocked by LastLifeGuard (defence stays available; turn LastLifeGuard OFF to override)", tostring(key))
+        target = false
+        if CONFIG[key] ~= false then setOption(key, false) end
+        pcall(syncToggle, key, false)
+        return false
+    end
     local obj = State.ui.toggles and State.ui.toggles[key]
     if obj and type(obj.Set) == "function" and not State.uiRebuilding then
         pcall(obj.Set, obj, target)
@@ -2945,11 +2996,12 @@ local function buildUI()
     Combat:Section({ Title = "Auto-kill curses", Opened = true })
     registerToggle("AutoFarm", Combat, {
         Title = "Auto-Farm curses",
-        Desc = "Finds living curses in range, steps to them, faces them and taps M1. When Auto-Block is ON, M1 pauses during each parry burst. Stops and switches itself OFF at the low-HP threshold.",
+        Desc = "Finds living curses in range, steps to them, faces them and taps M1. Auto-Block holds Block (re-asserted every 0.12 s) the whole time; M1 is not paused. Stops and switches itself OFF at the low-HP threshold. LastLifeGuard refuses it while only 1 life remains.",
         Value = CONFIG.AutoFarm == true,
         Callback = function(v)
             if State.uiSyncing then return end
             setOption("AutoFarm", v == true)
+            if v == true and CONFIG.AutoFarm ~= true then return end
             if v ~= true then
                 releaseAllVirtual()
                 releaseMove("farm")
@@ -3080,6 +3132,12 @@ local function buildUI()
         Value = CONFIG.LowHPRetreat == true,
         Callback = function(v) if not State.uiSyncing then setOption("LowHPRetreat", v == true) end end,
     })
+    registerToggle("LastLifeGuard", Combat, {
+        Title = "Last-life guard — block offensive automation at Lives ≤ 1",
+        Desc = "ON by default. While the character has only 1 life left, the hub refuses to enable Auto-Farm, Auto-Mission, Auto-Abilities and the Zen'in ritual (and the boss hunter, which needs Auto-Farm) — on the UI, via hotkeys and even for saved options restored at boot — and logs why. Defence (Auto-Block, Auto-Dodge, Auto-Heal) stays available. Turn this OFF explicitly if you want to risk the last life.",
+        Value = CONFIG.LastLifeGuard ~= false,
+        Callback = function(v) if not State.uiSyncing then setOption("LastLifeGuard", v == true) end end,
+    })
     Combat:Button({
         Title = "Release held inputs now",
         Justify = "Center",
@@ -3178,7 +3236,7 @@ local function buildUI()
         Title = "Auto-use hotbar abilities in combat",
         Desc = "OFF by default. While Auto-Farm or Auto-Mission auto-fight has a living target, taps the configured hotbar slot keys in rotation at a fixed interval (real key presses through VirtualInputManager; the camera is not touched). Pauses while a dialogue/menu is open or during a Zen'in taming ritual.",
         Value = CONFIG.AutoAbilities == true,
-        Callback = function(v) if not State.uiSyncing then setOption("AutoAbilities", v == true); if v ~= true then State.abilities.nextAt = 0 end end end,
+        Callback = function(v) if not State.uiSyncing then setOption("AutoAbilities", v == true); if v == true and CONFIG.AutoAbilities ~= true then return end; if v ~= true then State.abilities.nextAt = 0 end end end,
     })
     State.ui.abilitySlotsDropdown = Combat:Dropdown({
         Title = "Hotbar slots to rotate",
@@ -3300,6 +3358,7 @@ local function buildUI()
         Callback = function(v)
             if State.uiSyncing then return end
             setOption("AutoMission", v == true)
+            if v == true and CONFIG.AutoMission ~= true then return end
             if v ~= true then
                 releaseMove("mission")
                 State.mission.status = "Off"
@@ -3495,6 +3554,7 @@ local function buildUI()
         Callback = function(v)
             if State.uiSyncing then return end
             setOption("AutoZeninRitual", v == true)
+            if v == true and CONFIG.AutoZeninRitual ~= true then return end
             if v == true then
                 State.ritual.stopUntilReset = false
                 State.ritual.nextStartAt = 0
@@ -5427,13 +5487,19 @@ local function farmLoop()
     while State.running do
         task.wait((CONFIG.AutoFarm or CONFIG.AutoMission) and 0.08 or 0.25)
         local now = os.clock()
+        local lastLife = lastLifeActive()
         local missionAuto = CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true
-        local active = CONFIG.AutoFarm == true or missionAuto
+        local offensiveOn = CONFIG.AutoFarm == true or missionAuto
+        local active = offensiveOn and not lastLife
         local ritualPause = State.ritual.active and CONFIG.AutoZeninRitual == true
         if not active or ritualPause then
             State.farm.target = nil
             State.farm.missionFighting = false
-            State.farm.reason = ritualPause and "Paused: Ten Shadows ritual" or "Off"
+            if lastLife and offensiveOn then
+                State.farm.reason = "LAST LIFE — Auto-Farm blocked (LastLifeGuard; defence only)"
+            else
+                State.farm.reason = ritualPause and "Paused: Ten Shadows ritual" or "Off"
+            end
             stopFarmMovement()
             -- nothing to release here; toggle-off already released inputs
         elseif CONFIG.UnderMapHover then
@@ -6984,8 +7050,9 @@ end
 local function missionLoop()
     while State.running do
         task.wait(CONFIG.AutoMission and 0.14 or 0.4)
-        if not CONFIG.AutoMission then
-            State.mission.status = "Off"
+        local lastLifeBlocked = lastLifeActive() and CONFIG.AutoMission == true
+        if not CONFIG.AutoMission or lastLifeBlocked then
+            State.mission.status = lastLifeBlocked and "LAST LIFE — Auto-Mission blocked (LastLifeGuard)" or "Off"
             State.mission.phase = "idle"
             State.mission.fieldHold = false
             releaseMove("mission")
@@ -8329,7 +8396,7 @@ function FN.ritualLoop()
         -- reposition steps are not delayed by the old 0.22s idle wait.
         task.wait(CONFIG.AutoZeninRitual and (R.active and 0.06 or 0.22) or 0.5)
         local now = os.clock()
-        local enabled = CONFIG.AutoZeninRitual == true
+        local enabled = CONFIG.AutoZeninRitual == true and not lastLifeActive()
         if enabled and not R.lastToggle then
             R.stopUntilReset = false
             R.nextStartAt = 0
@@ -11152,13 +11219,16 @@ local function bossHuntLoop()
         task.wait(0.35)
         FN.refreshFarmPickList(false)
         local B = State.boss
-        local pick = (CONFIG.AutoFarm == true) and FN.activeFarmPick() or nil
+        local pick = (CONFIG.AutoFarm == true and not lastLifeActive()) and FN.activeFarmPick() or nil
         if not pick then
             B.hunting = false
             if B.wasHunting then
                 B.wasHunting = false
                 B.status = "Idle (Auto)"
                 B.targetModel = nil
+            end
+            if CONFIG.AutoFarm == true and lastLifeActive() and trim(tostring(CONFIG.FarmPick or "")) ~= "" then
+                B.status = "LAST LIFE — boss hunt blocked (LastLifeGuard; defence only)"
             end
             continue
         end
@@ -11786,6 +11856,16 @@ end
 
 local okInit, initErr = pcall(function()
     loadConfig()
+    -- v1.1.25: LastLifeGuard also applies to saved options restored at boot.
+    if CONFIG.LastLifeGuard ~= false and lastLifeActive() then
+        local blockedBoot = {}
+        for _, k in ipairs({"AutoFarm", "AutoMission", "AutoAbilities", "AutoZeninRitual"}) do
+            if CONFIG[k] == true then CONFIG[k] = false; blockedBoot[#blockedBoot + 1] = k end
+        end
+        if #blockedBoot > 0 then
+            log("LastLifeGuard: saved %s restored OFF (Lives %s — last life)", table.concat(blockedBoot, ", "), tostring(LocalPlayer:GetAttribute("Lives")))
+        end
+    end
     -- v1.1.5: F8 never reached the WindUI keybind on live (06:09: keypress(119) did
     -- nothing, while F7/F10 worked and hotkey("pickup") worked when called directly;
     -- F6/F7/F8 are also CALAMITY's Still-There answer keys). Migrate the old default.
