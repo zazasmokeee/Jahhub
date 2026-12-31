@@ -622,6 +622,7 @@ local API = {
 }
 
 local function ensureApi()
+    local titan = ReplicatedStorage:FindFirstChild("Titan")
     if not API.VirtualKeys then
         local ok, mod = pcall(function()
             return require(ReplicatedStorage.Utilities.Enums:WaitForChild("VirtualKeys", 10))
@@ -634,58 +635,58 @@ local function ensureApi()
         end)
         if ok and type(mod) == "table" then API.VisualPacket = mod end
     end
-    if not API.Standing then
+    if titan and not API.Standing then
         local ok, mod = pcall(function()
-            return require(ReplicatedStorage.Titan:WaitForChild("Standing", 10))
+            return require(titan:WaitForChild("Standing", 10))
         end)
         if ok and type(mod) == "table" then API.Standing = mod end
     end
-    if not API.SafeZone then
+    if titan and not API.SafeZone then
         local ok, mod = pcall(function()
-            return require(ReplicatedStorage.Titan:WaitForChild("SafeZone", 10))
+            return require(titan:WaitForChild("SafeZone", 10))
         end)
         if ok and type(mod) == "table" then API.SafeZone = mod end
     end
     if not API.StandingRemote then
-        local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+        local rem = titan and titan:FindFirstChild("Remotes")
         API.StandingRemote = rem and rem:FindFirstChild("Standing")
         API.KaisenTalk = rem and rem:FindFirstChild("KaisenTalk")
         API.MissionAction = rem and rem:FindFirstChild("MissionAction")
     end
-    if not API.Items then
+    if titan and not API.Items then
         local ok, mod = pcall(function()
-            return require(ReplicatedStorage.Titan:WaitForChild("Items", 5))
+            return require(titan:WaitForChild("Items", 5))
         end)
         if ok and type(mod) == "table" then API.Items = mod end
     end
-    if not API.ShopSell then
+    if titan and not API.ShopSell then
         local ok, mod = pcall(function()
-            return require(ReplicatedStorage.Titan:WaitForChild("ShopSell", 5))
+            return require(titan:WaitForChild("ShopSell", 5))
         end)
         if ok and type(mod) == "table" then API.ShopSell = mod end
     end
     if not API.BlackMarketRemote then
-        local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+        local rem = titan and titan:FindFirstChild("Remotes")
         API.BlackMarketRemote = rem and rem:FindFirstChild("BlackMarket")
     end
     if not API.StillThereRemote then
-        local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+        local rem = titan and titan:FindFirstChild("Remotes")
         API.StillThereRemote = rem and rem:FindFirstChild("StillThere")
         API.InvestStatRemote = rem and rem:FindFirstChild("InvestStat")
     end
-    if not API.Specials then
+    if titan and not API.Specials then
         local ok, mod = pcall(function()
-            return require(ReplicatedStorage.Titan:WaitForChild("Specials", 5))
+            return require(titan:WaitForChild("Specials", 5))
         end)
         if ok and type(mod) == "table" then API.Specials = mod end
     end
     if not API.VeilChantRemote then
-        local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+        local rem = titan and titan:FindFirstChild("Remotes")
         API.VeilChantRemote = rem and rem:FindFirstChild("VeilChant")
         API.ClashChantRemote = rem and rem:FindFirstChild("ClashChant")
     end
     if not API.UseItemRemote then
-        local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+        local rem = titan and titan:FindFirstChild("Remotes")
         API.UseItemRemote = rem and rem:FindFirstChild("UseItem")
     end
 end
@@ -4547,7 +4548,8 @@ function FN.getContractsModule()
                 if st == "result" and CONFIG.PhoneQuestsEnabled == true and State.phone.lastAckState ~= newState then
                     State.phone.lastAckState = newState
                     task.delay(1.2, function()
-                        local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+                        local titan = ReplicatedStorage:FindFirstChild("Titan")
+                        local rem = titan and titan:FindFirstChild("Remotes")
                         rem = rem and rem:FindFirstChild("Contracts")
                         if rem then
                             pcall(function() rem:FireServer("Ack") end)
@@ -4639,7 +4641,8 @@ function FN.firePhoneJob(job)
             ok = pcall(function() API.StandingRemote:FireServer(action) end)
         end
     elseif job.remote == "Contracts" then
-        local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+        local titan = ReplicatedStorage:FindFirstChild("Titan")
+        local rem = titan and titan:FindFirstChild("Remotes")
         rem = rem and rem:FindFirstChild("Contracts")
         if rem then ok = pcall(function() rem:FireServer(action) end) end
     end
@@ -6212,7 +6215,8 @@ end
 function FN.getStillThereRemote()
     ensureApi()
     if API.StillThereRemote and API.StillThereRemote.Parent then return API.StillThereRemote end
-    local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+    local titan = ReplicatedStorage:FindFirstChild("Titan")
+    local rem = titan and titan:FindFirstChild("Remotes")
     API.StillThereRemote = rem and rem:FindFirstChild("StillThere")
     return API.StillThereRemote
 end
@@ -6706,7 +6710,8 @@ end
 function FN.getMarketRemote()
     ensureApi()
     if API.BlackMarketRemote and API.BlackMarketRemote.Parent then return API.BlackMarketRemote end
-    local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+    local titan = ReplicatedStorage:FindFirstChild("Titan")
+    local rem = titan and titan:FindFirstChild("Remotes")
     API.BlackMarketRemote = rem and rem:FindFirstChild("BlackMarket")
     return API.BlackMarketRemote
 end
@@ -7904,7 +7909,8 @@ State.actions.bountyBoard = function()
 end
 
 State.actions.bountyStatus = function()
-    local rem = ReplicatedStorage.Titan:FindFirstChild("Remotes")
+    local titan = ReplicatedStorage:FindFirstChild("Titan")
+    local rem = titan and titan:FindFirstChild("Remotes")
     local bt = rem and rem:FindFirstChild("BountyTake")
     if not (bt and bt:IsA("RemoteFunction")) then
         State.bounty.status = "BountyTake remote not found."
