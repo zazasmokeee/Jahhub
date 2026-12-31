@@ -105,18 +105,30 @@
 -- combat, the Zen'in ritual fight and the 30 ms attach hold whenever
 -- AttackPosition == "above". "Behind" and "Default" keep the flat facePosition.
 --
--- v1.1.14 (2026-12-31 ~13:55 ET) — AutoGuide description corrected (no
--- behavior change). The toggle description claimed AutoGuide "only navigates:
--- it does not answer dialogue, accept quests or fire prompts", but the worker
--- intentionally drives the pin's dialogue (Story/TutorialCaveTalk/Standing),
--- fires talk prompts, advances lines and picks matching replies. At Kagemura's
--- "Get work" step it can select "GOT ANY WORK?" (or fall back to
--- Standing("Work")) and thereby start an underworld job. On a perma/last-life
--- character that surprise is dangerous, so the description now states exactly
--- what AutoGuide does and warns not to enable it near jobs/quests. No runtime
--- behavior changed. Also corrects the stale Kagemura menu comment at the
--- Standing("Work") fallback (live Round 22: TABLE / GOT ANY WORK? / OLD INN /
--- HIT JUJUTSU HIGH / I'M OUT / LEAVE).
+-- v1.1.14 (2026-12-31 ~13:55 ET) — Two fixes for a last-life session:
+--  * AutoGuide description corrected (no behavior change). The toggle
+--    description claimed AutoGuide "only navigates: it does not answer
+--    dialogue, accept quests or fire prompts", but the worker intentionally
+--    drives the pin's dialogue (Story/TutorialCaveTalk/Standing), fires talk
+--    prompts, advances lines and picks matching replies. At Kagemura's "Get
+--    work" step it can select "GOT ANY WORK?" (or fall back to
+--    Standing("Work")) and thereby start an underworld job. On a perma/last-life
+--    character that surprise is dangerous, so the description now states
+--    exactly what AutoGuide does and warns not to enable it near jobs/quests.
+--    Also corrects the stale Kagemura menu comment at the Standing("Work")
+--    fallback (live Round 22: TABLE / GOT ANY WORK? / OLD INN / HIT JUJUTSU
+--    HIGH / I'M OUT / LEAVE).
+--  * "Above" attach facing-down JITTER fixed (user report 13:52: "with the top
+--    attach facing down its jittery"). v1.1.13's facePositionPitched derived
+--    its 0.8-stud horizontal bias from the character's CURRENT LookVector on
+--    every call; directly above the target that LookVector's horizontal part
+--    is only ~0.1 (sitting on the old fallback cutoff), so the bias fed back
+--    into the next call and yaw/roll could flip between 30 ms ticks. The
+--    function now builds the CFrame deterministically: a cached yaw toward
+--    the target (updated only when the target is >1.25 studs off-axis), a
+--    bounded downward pitch from the actual delta, and no LookVector feedback
+--    or near-vertical lookAt. Used by Auto-Farm/Auto-Mission, the Zen'in
+--    ritual fight and the 30 ms attach hold.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -924,7 +936,7 @@ local State = {
         assassinBusy = false,
     },
     -- v1.1.11: sticky "Above"/"Behind" attack-position hold state.
-    attach = { active = false, mode = "", target = nil, targetName = "", count = 0, paused = "" },
+    attach = { active = false, mode = "", target = nil, targetName = "", count = 0, paused = "", faceYaw = nil },
     heal = { status = "Off", uses = 0, lastItem = "", lastAt = 0, lastResult = "" },
     pickup = {
         count = 0,
@@ -1519,22 +1531,61 @@ end
 -- facing the thing and attacks from overhead can land. A straight-down lookAt is
 -- degenerate (direction parallel to the default up vector), so bias the aim
 -- point slightly along the character's current horizontal facing.
+--
+-- v1.1.14 (jitter fix): that v1.1.13 bias was derived from the character's
+-- CURRENT LookVector on every call. Directly above the target the LookVector is
+-- ~84 deg down, so its horizontal part is only ~0.10 — exactly at the old
+-- fallback cutoff — and the bias direction fed back into the next call. Tiny
+-- target/root motion could therefore flip yaw/roll between the 30 ms hold ticks
+-- (visible overhead jitter). Build the orientation deterministically instead:
+--   * yaw: aim horizontally at the target once it is clearly off-axis
+--     (> PITCHED_YAW_RETARGET); otherwise reuse the cached yaw. Never derive
+--     the bias from the already-pitched LookVector;
+--   * pitch: a bounded downward angle from the actual delta (dy is negative
+--     while overhead), always keeping a minimum horizontal aim so it cannot
+--     hit a straight-down singularity;
+--   * construct CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0) so the
+--     up axis is stable and no near-vertical lookAt is used.
+local PITCHED_YAW_RETARGET = 1.25
+local PITCHED_MIN_AIM_DIST = 0.8
+local PITCHED_MAX_DOWN = math.rad(84)
 local function facePositionPitched(targetPos)
     if typeof(targetPos) ~= "Vector3" then return end
     local _, root = getChar()
     if not root then return end
     local pos = root.Position
-    local delta = targetPos - pos
-    if delta.Magnitude < 0.5 then return end
-    local lv = root.CFrame.LookVector
-    local flat = Vector3.new(lv.X, 0, lv.Z)
-    if flat.Magnitude < 0.1 then flat = Vector3.new(0, 0, -1) end
-    flat = flat.Unit
-    local aim = targetPos + flat * 0.8
-    local dir = aim - pos
-    if dir.Magnitude < 0.1 then return end
-    root.CFrame = CFrame.lookAt(pos, pos + dir.Unit)
+    local dx, dz = targetPos.X - pos.X, targetPos.Z - pos.Z
+    local dy = targetPos.Y - pos.Y
+    local horiz = math.sqrt(dx * dx + dz * dz)
+    if horiz < 0.01 and math.abs(dy) < 0.5 then return end
+    local A = State.attach
+    local yaw = A and A.faceYaw or nil
+    if horiz >= PITCHED_YAW_RETARGET then
+        -- Roblox yaw for LookVector (-sin(yaw), 0, -cos(yaw)) toward (dx, dz).
+        yaw = math.atan2(-dx, -dz)
+        if A then A.faceYaw = yaw end
+    elseif yaw == nil then
+        -- First call while already directly overhead: choose one stable yaw
+        -- from the camera forward (read only) or a genuinely horizontal
+        -- current facing, then cache it until the target is clearly off-axis.
+        local camFwd = FN.cameraFlatForward and FN.cameraFlatForward()
+        if camFwd then
+            yaw = math.atan2(-camFwd.X, -camFwd.Z)
+        else
+            local lv = root.CFrame.LookVector
+            local hm = math.sqrt(lv.X * lv.X + lv.Z * lv.Z)
+            yaw = hm > 0.15 and math.atan2(-lv.X, -lv.Z) or 0
+        end
+        if A then A.faceYaw = yaw end
+    end
+    -- dy is negative while overhead. Keeping >= 0.8 studs of horizontal aim
+    -- bounds the pitch away from a 90-degree straight-down lookAt, while still
+    -- facing ~84 degrees down at a target directly below.
+    local pitch = math.atan2(dy, math.max(horiz, PITCHED_MIN_AIM_DIST))
+    pitch = clampf(pitch, -PITCHED_MAX_DOWN, math.rad(10))
+    root.CFrame = CFrame.new(pos) * CFrame.Angles(0, yaw, 0) * CFrame.Angles(pitch, 0, 0)
 end
+FN.facePositionPitched = facePositionPitched
 
 -- Camera-aware attack positioning. The camera is READ ONLY here: the hub never
 -- writes Workspace.CurrentCamera. The game aims M1 along the current camera's
