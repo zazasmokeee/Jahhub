@@ -28,7 +28,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.3"
+local APP_VERSION = "1.1.4"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -4576,9 +4576,18 @@ local function farmTargetAllowed(model, job)
     if not hum or hum.Health <= 0 then return false, false end
     if model == LocalPlayer.Character or Players:GetPlayerFromCharacter(model) then return false, false end
     local curse = isCurse(model)
-    local npc = isKaisen(model) and not curse
+    -- Jujutsu Tech mission enemies (live 06:10 "The Takeover"): the curse users
+    -- are Faction="CurseUser" with MissionTarget=<MissionWith> and MissionStage=<n>.
+    -- isKaisen() only accepts Faction="Kaisen"/Kaisen, so Auto-Farm used to ignore
+    -- the very enemies the mission asks us to beat (and Auto-Abilities never armed).
+    -- Treat the active mission's own tagged enemies as valid targets.
+    local missionWith = LocalPlayer:GetAttribute("MissionWith")
+    local missionEnemy = (not curse) and missionWith ~= nil
+        and model:GetAttribute("MissionTarget") == missionWith
+        and (model:GetAttribute("Faction") == "CurseUser" or model:GetAttribute("CurseUser") == true)
+    local npc = (isKaisen(model) or missionEnemy) and not curse
     local allow = false
-    if curse then
+    if curse or missionEnemy then
         allow = true
     elseif npc then
         allow = CONFIG.FarmTargets == "both"
@@ -4636,7 +4645,7 @@ local function selectFarmTarget(rootPos, job)
                         end
                         if score < bestScore then
                             best, bestScore, bestPos, bestHum, bestDist = model, score, pos, hum, d
-                            bestName = tostring(model:GetAttribute("CurseName") or model:GetAttribute("KaisenName") or model.Name)
+                            bestName = tostring(model:GetAttribute("CurseName") or model:GetAttribute("KaisenName") or model:GetAttribute("CurseUserName") or model.Name)
                         end
                     end
                 end
