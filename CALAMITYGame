@@ -354,6 +354,21 @@
 --     passes quiet=true; the webhook and the "Panic: already inside a safe
 --     zone; all automation stopped" line are unchanged.
 --   * Both live-verified on v1.1.29 at the safe teahouse (Round 35).
+--
+-- v1.1.30 (2026-12-31 ~18:45 ET):
+--   * Manual travel (travelToWaypointPos): after runTo reports "arrived", wait
+--     1.1 s and confirm the character is still near the goal (within
+--     stopDist+8). Live 18:39:38-18:40:21 ET (Round 38): the helper logged
+--     "arrived" at the teahouse, then the server pulled the character back —
+--     seen at (114.24,78.09,1323.21), then (96.93,3.20,1254.77), 65 studs off
+--     and safe=false; only a manual retry travel got back. v1.1.30 detects
+--     that displacement, logs "Waypoint travel <label>: server rewind detected
+--     (N studs off) — retrying (i/2)", retries the leg up to 2 times, and
+--     reports "arrived after rewind retry". The settle/retry is skipped when
+--     another feature owns movement or Auto-Farm/Auto-Mission/Auto-Guide is on
+--     (so it never fights automation). Other runTo callers keep old behavior.
+--   * Live-verified on v1.1.30 at the teahouse with a short round trip: normal
+--     arrival still reports "arrived" after the 1.1 s settle (Round 39).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -366,7 +381,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.29"
+local APP_VERSION = "1.1.30"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -11048,11 +11063,39 @@ function FN.travelToWaypointPos(label, pos, opts)
         goal = pos + Vector3.new(0, 2.5, 0)
     end
     task.spawn(function()
-        local ok, reason = runTo(goal, tonumber(opts.stopDist) or 4, tonumber(opts.timeout) or 30, travelOwner)
+        local stopDist = tonumber(opts.stopDist) or 4
+        local timeout = tonumber(opts.timeout) or 30
+        local ok, reason = runTo(goal, stopDist, timeout, travelOwner)
         if not ok and reason == "superseded by newer travel" then
             log("Waypoint travel %s superseded by a newer travel", tostring(label))
             return
         end
+        -- v1.1.30: post-arrival rewind check. Live Round 38 (18:39:38-18:40:21):
+        -- the helper logged "arrived" at the teahouse, then the server pulled the
+        -- character back — seen at (114.24,78.09,1323.21), then
+        -- (96.93,3.20,1254.77), 65 studs off, safe=false. A retry travel arrived
+        -- and held. So wait 1.1 s after arrival, confirm the character is still
+        -- near the goal, and if not, log and retry the leg (up to 2 times).
+        -- Skipped when another feature owns movement or Auto-Farm / Auto-Mission /
+        -- Auto-Guide is on, so the retry can never fight other automation.
+        local rewinds = 0
+        while ok and rewinds < 2 and State.running do
+            task.wait(1.1)
+            local _, root = getChar()
+            local gpos = type(goal) == "function" and goal() or goal
+            local dnow = (root and gpos) and (root.Position - gpos).Magnitude or math.huge
+            if root and gpos and dnow <= stopDist + 8 then break end
+            local lock = State.moveLock
+            local otherOwner = lock ~= nil and tostring(lock.owner or "") ~= travelOwner
+            if otherOwner or CONFIG.AutoFarm == true or CONFIG.AutoMission == true or CONFIG.AutoGuide == true then break end
+            rewinds = rewinds + 1
+            log("Waypoint travel %s: server rewind detected (%.0f studs off) — retrying (%d/2)", tostring(label), dnow, rewinds)
+            State.waypointNotice = string.format("%s: rewind detected (%.0f studs off) — retrying (%d/2)", tostring(label), dnow, rewinds)
+            if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
+            ok, reason = runTo(goal, stopDist, timeout, travelOwner)
+            if not ok and reason == "superseded by newer travel" then break end
+        end
+        if ok and rewinds > 0 then reason = "arrived after rewind retry" end
         State.waypointNotice = string.format("%s: %s (%s)", tostring(label), ok and "arrived" or "stopped", tostring(reason))
         if State.ui.waypointInfo then setDesc(State.ui.waypointInfo, FN.waypointListText()) end
         log("Waypoint travel %s: %s (%s)", tostring(label), tostring(ok), tostring(reason))
