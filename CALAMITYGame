@@ -457,6 +457,16 @@
 --   * Live 21:44:24-39 ET: the old code stayed glued behind the burrowed
 --     Great Serpent at y=-29.8 and HP collapsed 133 -> 58 in ~15s (low-HP stop
 --     fired; no food; HP later regened to 133). The fix targets this behavior.
+--
+-- v1.1.36 (2026-12-31 ~21:56 ET) — user feedback after the v1.1.35 run:
+--   "when it burrows it keeps just waiting for it to come up ... moves around
+--    away from the snake". v1.1.35 stopped stepping once it was ~30 studs
+--   from the burrowed serpent and waited for it to resurface. v1.1.36 keeps
+--   moving for the entire burrow: if within 6 studs of the burrow it pushes
+--   directly away; otherwise it continuously orbits the snake at ~20 studs
+--   along the tracked surface Y (a ~0.55 rad angle advance each step). It
+--   returns to attack only when the serpent resurfaces. No waiting, no
+--   stop-hp override; the low-HP stop is left as the user set it (OFF here).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -469,7 +479,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.35"
+local APP_VERSION = "1.1.36"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -3722,7 +3732,7 @@ local function buildUI()
     State.ui.ritualStatus = Zenin:Paragraph({ Title = "Ritual monitor", Desc = "Off." })
     registerToggle("AutoZeninRitual", Zenin, {
         Title = "Auto Zen'in Ten Shadows ritual",
-        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles. v1.1.34: allowed at Lives <= 1 even with LastLifeGuard ON — low-HP ritual stop and AutoHeal still apply. v1.1.35: against Great Serpent, when it burrows the character keeps moving away along the surface until it resurfaces/misses, then returns to attack.",
+        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles. v1.1.34: allowed at Lives <= 1 even with LastLifeGuard ON — low-HP ritual stop and AutoHeal still apply. v1.1.35+: against Great Serpent, when it burrows the character keeps circling away at ~20 studs until it resurfaces/misses, then returns to attack.",
         Value = CONFIG.AutoZeninRitual == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -8788,24 +8798,34 @@ function FN.ritualLoop()
                         if not R.burrowSince then
                             R.burrowSince = now
                             R.burrowCount = (R.burrowCount or 0) + 1
-                            log("Great Serpent burrowed — moving away until it resurfaces")
+                            log("Great Serpent burrowed — circling away until it resurfaces")
                         end
                         local sy = tonumber(R.surfaceY) or root.Position.Y
                         local rx, rz = root.Position.X - tpos.X, root.Position.Z - tpos.Z
                         local rd = math.sqrt(rx * rx + rz * rz)
-                        if rd >= 2.0 then
-                            R.evadeDirX, R.evadeDirZ = rx / rd, rz / rd
-                        elseif R.evadeDirX == nil or R.evadeDirZ == nil then
-                            R.evadeDirX, R.evadeDirZ = 1, 0
+                        -- v1.1.36: keep moving for the whole burrow — never stop
+                        -- and wait at a fixed radius. If very close to the burrow,
+                        -- push directly away; otherwise orbit the snake at ~20
+                        -- studs, continuously advancing around it at surface Y.
+                        local evadeGoal
+                        if rd < 6 then
+                            local ax, az = rx, rz
+                            if rd < 0.5 then
+                                ax, az = R.evadeDirX or 1, R.evadeDirZ or 0
+                            else
+                                ax, az = ax / rd, az / rd
+                            end
+                            R.evadeDirX, R.evadeDirZ = ax, az
+                            evadeGoal = Vector3.new(root.Position.X + ax * 12, sy, root.Position.Z + az * 12)
+                        else
+                            local theta = math.atan2(rz, rx) + 0.55
+                            R.evadeDirX, R.evadeDirZ = math.cos(theta), math.sin(theta)
+                            evadeGoal = Vector3.new(tpos.X + math.cos(theta) * 20, sy, tpos.Z + math.sin(theta) * 20)
                         end
-                        local ex, ez = R.evadeDirX, R.evadeDirZ
-                        local evadeGoal = Vector3.new(root.Position.X + ex * 10, sy, root.Position.Z + ez * 10)
-                        R.status = string.format("Ritual Great Serpent — it burrowed; moving away (%.0f studs from snake, %.0f HP)", rd, thum.Health)
-                        if rd < 30 and not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
+                        R.status = string.format("Ritual Great Serpent — it burrowed; circling away (%.0f studs from snake, %.0f HP)", rd, thum.Health)
+                        if not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
                             stepToward(evadeGoal, 1.0, "ritual", { face = false, step = 14, delay = 0.08 })
-                            R.nextMoveAt = now + 0.06
-                        elseif rd >= 30 then
-                            releaseMove("ritual")
+                            R.nextMoveAt = now + 0.05
                         end
                         task.wait(0.06)
                         continue
