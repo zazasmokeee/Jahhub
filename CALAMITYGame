@@ -959,6 +959,13 @@
 --   In leaves town promptly. Auto-Farm also holds M1/Critical when an assessor
 --   or escort ally is within 7 studs of the farm target (friendly-fire guard
 --   beyond Auto-Abilities).
+--
+-- v1.1.75 (2027-01-01 ~13:38 ET) — live 13:34, new character's forest escort:
+--   a Curse 8 studs away kept downing the ally while the follower held the
+--   jtphone move lock and kept walking; Auto-Farm could not position/attack.
+--   JTRoute.walk now hands control back to Auto-Farm whenever a live, non-downed
+--   curse is within 24 studs of the character, then resumes travel once clear.
+--   This also protects escort allies during every map's walking phase.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -971,7 +978,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.74"
+local APP_VERSION = "1.1.75"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8458,6 +8465,43 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
     if not (root and hum) then return false end
     M.jtWalkMode = id
     local phase = tostring(mm.phase or "job")
+    -- v1.1.75: don't run past a fight. While jtphone holds the move lock,
+    -- Auto-Farm cannot position/attack, so a curse 8 studs from an escort ally
+    -- kept downing him while the follower walked on. If a live, non-downed
+    -- curse is within 24 studs, hand control back to Auto-Farm (return false);
+    -- jtPhoneThink's fighting branch then holds travel until the target is gone.
+    if fighting then
+        local nearHostile = false
+        local tgt = State.farm and State.farm.target
+        local tposNow = tgt and entityPos(tgt) or nil
+        if tposNow and root and (tposNow - root.Position).Magnitude <= 24 then
+            nearHostile = true
+        end
+        if not nearHostile and root then
+            local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+            if ents then
+                for _, m in ipairs(ents:GetChildren()) do
+                    if m:IsA("Model") and m ~= LocalPlayer.Character and isCurse(m) then
+                        local mh = m:FindFirstChildOfClass("Humanoid")
+                        local mp = entityPos(m)
+                        local md = m:GetAttribute("KnockedDown") == true
+                            or m:GetAttribute("Limp") == true
+                            or m:GetAttribute("FistDown") == true
+                            or m:GetAttribute("Ragdolled") == true
+                            or m:GetAttribute("Gripped") == true
+                        if mh and mh.Health > 0 and mp and not md and (mp - root.Position).Magnitude <= 24 then
+                            nearHostile = true
+                            break
+                        end
+                    end
+                end
+            end
+        end
+        if nearHostile then
+            M.status = string.format("Jujutsu Tech job %s — %s: hostile within 24 studs — Auto-Farm fighting before travelling", id, phase)
+            return false
+        end
+    end
     -- Out-of-map guard: sewer rooms are the MissionKit.Areas boxes.
     if sewerJob then
         local inside = FN.JTRoute.inSewerAreas(root.Position)
