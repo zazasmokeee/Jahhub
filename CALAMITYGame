@@ -440,6 +440,23 @@
 --     the ritual is allowed at the last life; low-HP ritual stop and AutoHeal
 --     still apply. Its toggle can be enabled at Lives 1 while LastLifeGuard
 --     stays ON.
+--
+-- v1.1.35 (2026-12-31 ~21:50 ET) — user request for the Great Serpent ritual:
+--   "when the snake goes in the ground make it so that the character keeps
+--    going ... so it doesnt get hit ... moves around away from the snake ...
+--    the player goes away and it comes back after it misses".
+--   * Burrow-evade mode in ritualLoop: track the ritual's surface Y
+--     (R.surfaceY). While the prime is Great Serpent and its Y drops more than
+--     6 studs below that surface, the character stops gluing/attacking and
+--     repeatedly steps away along the surface (up to ~30 studs from the
+--     snake), so it is not standing on the burrow when the underground attack
+--     lands. When the serpent resurfaces (Y returns near the tracked surface),
+--     the evade clears and the normal behind/above positioning resumes — the
+--     character runs back in and attacks. attachLoop also pauses its position
+--     hold while the serpent is underground so it never follows it under.
+--   * Live 21:44:24-39 ET: the old code stayed glued behind the burrowed
+--     Great Serpent at y=-29.8 and HP collapsed 133 -> 58 in ~15s (low-HP stop
+--     fired; no food; HP later regened to 133). The fix targets this behavior.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -452,7 +469,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.34"
+local APP_VERSION = "1.1.35"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -3705,7 +3722,7 @@ local function buildUI()
     State.ui.ritualStatus = Zenin:Paragraph({ Title = "Ritual monitor", Desc = "Off." })
     registerToggle("AutoZeninRitual", Zenin, {
         Title = "Auto Zen'in Ten Shadows ritual",
-        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles. v1.1.34: allowed at Lives <= 1 even with LastLifeGuard ON — low-HP ritual stop and AutoHeal still apply.",
+        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles. v1.1.34: allowed at Lives <= 1 even with LastLifeGuard ON — low-HP ritual stop and AutoHeal still apply. v1.1.35: against Great Serpent, when it burrows the character keeps moving away along the surface until it resurfaces/misses, then returns to attack.",
         Value = CONFIG.AutoZeninRitual == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -5651,6 +5668,18 @@ local function attachLoop()
                 local th = t:FindFirstChildOfClass("Humanoid")
                 local p = entityPos(t)
                 if th and th.Health > 0 and p then target, tpos = t, p end
+            end
+        end
+        -- v1.1.35: never glue the character to a burrowed Great Serpent. The
+        -- ritual loop moves the character away along the surface until the
+        -- snake resurfaces; the position hold must not drag it underground.
+        if target and tpos and R and R.active and R.name == "Great Serpent" then
+            local sy = tonumber(R.surfaceY) or root.Position.Y
+            if tpos.Y < sy - 6 or R.burrowEvade == true then
+                A.active = false
+                A.paused = "burrow"
+                A.target = nil
+                continue
             end
         end
         local dodgeBusy = (State.danger and State.danger.activeNow == true)
@@ -8711,6 +8740,12 @@ function FN.ritualLoop()
                 R.m1Taps = 0
                 R.nextCritAt = 0
                 R.nextMoveAt = 0
+                R.surfaceY = root.Position.Y
+                R.burrowEvade = false
+                R.burrowSince = nil
+                R.burrowCount = 0
+                R.evadeDirX = nil
+                R.evadeDirZ = nil
                 R.phase = "active"
                 FN.ritualStopConflicts()
                 log("Ten Shadows ritual active: %s", ritualName)
@@ -8734,6 +8769,52 @@ function FN.ritualLoop()
                 R.enemyHP = thum.Health
                 R.enemyDist = tdist
                 if CONFIG.RitualAutoFight then
+                    -- v1.1.35: Great Serpent burrow-evade. The snake dives under
+                    -- the ground and hits whatever is standing on the burrow;
+                    -- following it under (old behavior) got the character hit.
+                    -- While it is deeper than 6 studs below the tracked surface,
+                    -- stop gluing/attacking and keep moving away along the
+                    -- surface; once it resurfaces (Y back near the surface),
+                    -- clear the evade and let the normal return/attack logic run.
+                    local serpent = ritualName == "Great Serpent"
+                    if type(R.surfaceY) ~= "number" then R.surfaceY = root.Position.Y end
+                    if serpent and not R.burrowEvade and math.abs(tpos.Y - root.Position.Y) <= 5 then
+                        R.surfaceY = root.Position.Y
+                    end
+                    local burrowed = serpent and tpos.Y < (tonumber(R.surfaceY) or root.Position.Y) - 6
+                    if burrowed then
+                        R.phase = "burrow_evade"
+                        R.burrowEvade = true
+                        if not R.burrowSince then
+                            R.burrowSince = now
+                            R.burrowCount = (R.burrowCount or 0) + 1
+                            log("Great Serpent burrowed — moving away until it resurfaces")
+                        end
+                        local sy = tonumber(R.surfaceY) or root.Position.Y
+                        local rx, rz = root.Position.X - tpos.X, root.Position.Z - tpos.Z
+                        local rd = math.sqrt(rx * rx + rz * rz)
+                        if rd >= 2.0 then
+                            R.evadeDirX, R.evadeDirZ = rx / rd, rz / rd
+                        elseif R.evadeDirX == nil or R.evadeDirZ == nil then
+                            R.evadeDirX, R.evadeDirZ = 1, 0
+                        end
+                        local ex, ez = R.evadeDirX, R.evadeDirZ
+                        local evadeGoal = Vector3.new(root.Position.X + ex * 10, sy, root.Position.Z + ez * 10)
+                        R.status = string.format("Ritual Great Serpent — it burrowed; moving away (%.0f studs from snake, %.0f HP)", rd, thum.Health)
+                        if rd < 30 and not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
+                            stepToward(evadeGoal, 1.0, "ritual", { face = false, step = 14, delay = 0.08 })
+                            R.nextMoveAt = now + 0.06
+                        elseif rd >= 30 then
+                            releaseMove("ritual")
+                        end
+                        task.wait(0.06)
+                        continue
+                    elseif R.burrowEvade then
+                        R.burrowEvade = false
+                        R.burrowSince = nil
+                        R.evadeDirX, R.evadeDirZ = nil, nil
+                        log("Great Serpent resurfaced — returning to attack")
+                    end
                     R.phase = "combat"
                     local engage = clampf(CONFIG.FarmEngage, 4, 14)
                     local posMode = tostring(CONFIG.AttackPosition or "default")
@@ -8866,6 +8947,10 @@ function FN.ritualLoop()
             R.enemyDist = 0
             R.phase = "idle"
             R.finishedAt = now
+            R.burrowEvade = false
+            R.burrowSince = nil
+            R.evadeDirX = nil
+            R.evadeDirZ = nil
             local tamedNow = FN.ritualShadowTamed(endedName, tamed)
             if not tamedNow then
                 for _ = 1, 8 do
