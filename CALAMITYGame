@@ -629,6 +629,28 @@
 --     already above it, caps estimates at 120 CE, and spaces casts 0.65 s
 --     apart (0.22 s could burn several taps into one animation).
 --   * Also fixed: the "hit" job pin path and KaisenFolk exclusion above.
+--
+-- v1.1.47 (2027-01-01 ~03:45 ET) — live fixes from the Kagemura cleanup job:
+--   * SKILL KEYS vs AUTO-FARM M1: Auto-Farm taps M1 every 0.2 s, and the
+--     game eats a hotbar skill key that lands mid-swing. Live 03:35:24-03:37:14:
+--     DD/Toad/Rabbit were tapped every ~2 s during the fight but no Call or
+--     Cooldown behavior ever appeared (CE barely moved); in town with
+--     Auto-Farm idle the very same taps cast cleanly (DD 18 CE / 11.2 s,
+--     Toad 16 / 9.7 s, Rabbit 24 / 23.4 s). abilityLoop now sets
+--     A.pauseAttackUntil, waits 0.32 s for the in-flight swing to finish,
+--     taps the skill, then keeps M1/Critical/Execute paused for ~0.8 s so the
+--     cast can start. Auto-Farm (M1 + Critical) and downedExecuteLoop skip
+--     their inputs while pauseAttackUntil is in the future. Casts also wait
+--     while Auto-Block is holding Block (P.autoDown).
+--   * ONE CAST AT A TIME: v1.1.46's 0.65 s cadence overwrote the single
+--     A.pending verification slot before it ran (DD's success/failure was
+--     never checked; Toad/Rabbit got the false raises). A new cast now
+--     requires A.pending == nil, so every cast is verified and the measured
+--     base costs (18/16/24) stay stable.
+--   * CLEANUP CHASE: the cleanup curse fled to 332 studs while the mission
+--     worker only searched 140 studs around the pin and Auto-Farm's 150 range
+--     found nothing — a stall until FarmRange was raised to 400. The cleanup
+--     search radius is now max(140, CONFIG.FarmRange).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -641,7 +663,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.46"
+local APP_VERSION = "1.1.47"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1431,6 +1453,9 @@ local State = {
         -- v1.1.43: cooldown-driven rotation + CE charging
         chargeNeed = nil, cost = {}, lastTap = {}, nextAtBySlot = {}, pending = nil,
         failCount = {},
+        -- v1.1.47: Auto-Farm M1/Critical/Execute inputs are paused while a
+        -- skill cast is being started so the hotbar key is not eaten by a swing.
+        pauseAttackUntil = 0,
         lastName = "", skippedUntamed = 0, tamedList = "",
     },
     chants = { pending = {}, status = "Idle", count = 0, last = "" },
@@ -6120,7 +6145,10 @@ local function farmLoop()
                         if not weaponReady then
                             -- Wait until the weapon is actually equipped and drawn.
                         else
-                            if now >= State.farm.nextAttackAt then
+                            -- v1.1.47: stay off M1/Critical/Execute while
+                            -- abilityLoop is starting a Ten Shadows cast.
+                            local castPause = State.abilities and State.abilities.pauseAttackUntil and now < State.abilities.pauseAttackUntil
+                            if now >= State.farm.nextAttackAt and not castPause then
                                 local tgt = State.farm.target
                                 local civAssassinate = false
                                 if CONFIG.MissionAssassinateCivilians == true and CONFIG.AutoMission and tgt then
@@ -6149,7 +6177,7 @@ local function farmLoop()
                                 end
                                 State.farm.lastAttackAt = now
                             end
-                            if CONFIG.FarmUseCritical and now >= State.farm.nextCritAt then
+                            if CONFIG.FarmUseCritical and now >= State.farm.nextCritAt and not castPause then
                                 tapVirtual("Critical", 0.07)
                                 State.farm.nextCritAt = now + clampf(CONFIG.FarmCritInterval, 1.5, 15)
                             end
@@ -7488,7 +7516,10 @@ local function missionThink()
         local fightReady = CONFIG.AutoFarm == true or missionAutoFight
         if not row2 then
             State.mission.phase = "cleanup_kill"
-            local curse, cpos, chum, cname, cdist = findCurseNear(pin or root.Position, 140)
+            -- v1.1.47: the cleanup curse can flee well past 140 studs (live
+            -- 03:38: "Wet Hands" at 332 studs while the worker waited at the
+            -- pin); search as far as Auto-Farm can see.
+            local curse, cpos, chum, cname, cdist = findCurseNear(pin or root.Position, math.max(140, tonumber(CONFIG.FarmRange) or 150))
             local goal = cpos or pin
             if not fightReady then
                 -- Do not walk into a hostile curse when combat automation is off.
@@ -10709,26 +10740,40 @@ function FN.abilityLoop()
                         A.status = string.format("Waiting for CE charge: %s needs %.0f CE (have %.0f)", tostring(A.chargeNeed and A.chargeNeed.name or "skill"), tonumber(A.chargeNeed and A.chargeNeed.cost) or 0, ce)
                     elseif #ready > 0 then
                         local pick = ready[1]
-                        if now >= (A.nextAt or 0) then
+                        local blockHeld = State.parry and State.parry.autoDown == true
+                        if now >= (A.nextAt or 0) and not A.pending and not blockHeld then
+                            -- v1.1.47: Auto-Farm taps M1 every 0.2 s and the game
+                            -- eats a hotbar skill key that lands mid-swing (town
+                            -- test 03:37:41: the same taps cast cleanly when
+                            -- Auto-Farm was idle). Pause Auto-Farm's
+                            -- M1/Critical/Execute inputs, let the in-flight swing
+                            -- finish, then tap the skill.
+                            A.pauseAttackUntil = os.clock() + 1.35
+                            A.status = string.format("Cast %s — Auto-Farm inputs paused", pick.tool.Name)
+                            task.wait(0.32)
                             pcall(FN.ensureWeaponEquipped)
-                            local before = ce
+                            local nowT = os.clock()
+                            local before = tonumber(LocalPlayer:GetAttribute("CursedEnergy")) or ce
                             local ok = FN.tapRitualHotkey(pick.slot)
                             if ok then
                                 A.count = (A.count or 0) + 1
                                 A.lastSlot = pick.slot
                                 A.lastName = pick.tool.Name
-                                A.lastAt = now
-                                -- v1.1.46: one key every 0.65 s. 0.22 s could
-                                -- fire several taps into one cast animation and
-                                -- the dropped ones looked like "did not cast".
-                                A.nextAt = now + 0.65
-                                if A.nextAtBySlot then A.nextAtBySlot[pick.tool.Name] = now + 2.0 end
-                                A.pending = { name = pick.tool.Name, before = before, at = now + 1.6, slot = pick.slot }
-                                A.status = string.format("Cast %s (slot %d) — cooldown-driven", pick.tool.Name, pick.slot)
-                                log("Auto-ability: %s (slot %d, CD ready, CE %.0f)", pick.tool.Name, pick.slot, ce)
+                                A.lastAt = nowT
+                                A.nextAt = nowT + 0.65
+                                if A.nextAtBySlot then A.nextAtBySlot[pick.tool.Name] = nowT + 2.0 end
+                                A.pending = { name = pick.tool.Name, before = before, at = nowT + 1.6, slot = pick.slot }
+                                -- keep M1 paused ~0.8 s after the tap so the cast
+                                -- can start (Call/Cooldown appear ~0.3-1.0 s).
+                                A.pauseAttackUntil = math.max(A.pauseAttackUntil, nowT + 0.8)
+                                A.status = string.format("Cast %s (slot %d) — Auto-Farm inputs paused", pick.tool.Name, pick.slot)
+                                log("Auto-ability: %s (slot %d, CD ready, CE %.0f)", pick.tool.Name, pick.slot, before)
                             else
+                                A.pauseAttackUntil = 0
                                 A.status = "Hotbar key send failed (VirtualInputManager unavailable)"
                             end
+                        elseif blockHeld then
+                            A.status = "Waiting for Auto-Block to release before casting"
                         end
                     else
                         local bits = {}
@@ -10766,7 +10811,8 @@ function FN.downedExecuteLoop()
                 local downed = t:GetAttribute("KnockedDown") == true or t:GetAttribute("Limp") == true or t:GetAttribute("FistDown") == true
                 if th and th.Health > 0 and downed and th.Health <= 3 and d <= 12 then
                     local now = os.clock()
-                    if now >= (State.farm.nextExecuteAt or 0) then
+                    local castPause = State.abilities and State.abilities.pauseAttackUntil and now < State.abilities.pauseAttackUntil
+                    if now >= (State.farm.nextExecuteAt or 0) and not castPause then
                         State.farm.nextExecuteAt = now + 0.55
                         State.farm.executeAttempts = (State.farm.executeAttempts or 0) + 1
                         local nm = tostring(t:GetAttribute("CurseUserName") or t.Name)
