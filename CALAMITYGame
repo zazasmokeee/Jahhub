@@ -1008,6 +1008,15 @@
 --   Shrine:FireServer("leave") stood the character up. guideLoop now fires
 --   "leave" automatically once the guide advances past the shrine step after a
 --   hub-initiated kneel (also clears the menu for the next mission).
+--
+-- v1.1.80 (2027-01-01 ~14:16 ET) — live 14:12-14:14, after the Grade 3
+--   assessment attempt failed (7 min retry cooldown; vouch/grade EXP intact):
+--   the character was Kneeling at Jujutsu High with MenuPage=tree and the
+--   phone on a job. The hub sat on "boarding the limo" for ~2 min until
+--   Shrine:FireServer("leave") stood the character up and the real tundra job
+--   started immediately. guideLoop now stands up whenever a shrine/tree screen
+--   is open while a job/call is in progress and the guide is not asking for a
+--   shrine; auto-kneel also stops re-firing Kneel while already kneeling.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1020,7 +1029,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.79"
+local APP_VERSION = "1.1.80"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -12400,6 +12409,28 @@ function FN.guideLoop()
                 end
             end
         end
+        -- v1.1.80: a shrine screen can also be open while a job/call is active
+        -- (live 14:12-14:14: character sat Kneeling at Jujutsu High with
+        -- MenuPage=tree and the phone on a job; the hub waited 2 min on
+        -- "boarding the limo", and Shrine:FireServer("leave") started the real
+        -- tundra job immediately). If the guide is not asking for a shrine and
+        -- a mission/call is in progress, stand up automatically.
+        if not shrineMode and now - (G.lastShrineLeaveAt or 0) >= 1.5 then
+            local kneelingNow = LocalPlayer:GetAttribute("Kneeling") ~= nil
+                or LocalPlayer:GetAttribute("ShrineOpen") == true
+                or (LocalPlayer:GetAttribute("MenuOpen") == true and LocalPlayer:GetAttribute("MenuPage") == "tree")
+            local psNow = tostring(LocalPlayer:GetAttribute("PhoneState") or "off")
+            local jobInProgress = psNow == "job" or psNow == "waiting" or psNow == "call"
+                or (State.mission.jt and State.mission.jt.id) or LocalPlayer:GetAttribute("MissionWith") ~= nil
+            if kneelingNow and jobInProgress then
+                G.lastShrineLeaveAt = now
+                ensureApi()
+                if API.ShrineRemote then
+                    local okL = pcall(function() API.ShrineRemote:FireServer("leave") end)
+                    log("Guide shrine: stood up to unblock the active mission (Shrine leave ok=%s)", tostring(okL))
+                end
+            end
+        end
         if not CONFIG.AutoGuide and not vouchMode and not shrineMode then
             if T.active then pcall(FN.tapKeyCode, Enum.KeyCode.Q, 0.07) end
             T.active = false
@@ -12486,6 +12517,14 @@ function FN.guideLoop()
                                     local okA = runTo(ppos + Vector3.new(0, 2.5, 0), math.max(2.5, maxD - 2.5), 4, "guide")
                                     G.status = string.format("At shrine: stepping into reach (%.1f studs, max %s, ok=%s)", pd, tostring(maxD), tostring(okA))
                                 elseif now - (G.shrineFireAt or 0) >= 2.0 then
+                                    -- v1.1.80: a successful kneel sets Kneeling at
+                                    -- once; the guide may take a moment to advance.
+                                    -- Don't re-fire the prompt while already kneeling
+                                    -- (live 14:11 fired 3 times in 4 s).
+                                    if LocalPlayer:GetAttribute("Kneeling") ~= nil
+                                        and now - (G.shrineFireAt or 0) < 8 then
+                                        G.status = "At shrine: kneeling — waiting for the guide to advance"
+                                    else
                                     G.shrineFireAt = now
                                     G.shrineKneelAt = now
                                     G.shrineAttempts = (G.shrineAttempts or 0) + 1
@@ -12500,6 +12539,7 @@ function FN.guideLoop()
                                     end
                                     log("Guide shrine: fired 'Kneel' at the guide shrine (attempt %d, %.1f studs, max %s)", G.shrineAttempts, pd, tostring(maxD))
                                     G.status = string.format("At shrine: knelt (attempt %d) — waiting for the guide to advance", G.shrineAttempts)
+                                    end
                                 else
                                     G.status = "At shrine: waiting for the Kneel to register"
                                 end
