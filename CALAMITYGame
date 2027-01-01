@@ -505,6 +505,18 @@
 --   multiples). The loop now polls every 25 ms while a ritual is active and
 --   the ritual interval clamp allows 0.12 s, so the configured rate can
 --   actually be delivered (~0.177-0.21 s/tap) to beat the 150 s timer.
+--
+-- v1.1.40 (2026-12-31 ~22:25 ET) — Ritual Critical (R) heavy attacks:
+--   The game's VirtualKeys map R to "Critical" = KatanaHeavy: 22 damage,
+--   5 s cooldown, Guardbreak, hit lands ~0.417 s after the key (beats: Coil
+--   0.10, Glint 0.20, Step 0.317, Hit 0.417, Through 0.46). The ritual loop
+--   was tapping M1 every 0.16-0.20 s straight through that windup, so the
+--   heavy attack never landed (v1.1.39: 5.2 taps/s but only ~3.2 dps; prime
+--   Max Elephant 520 HP still had ~40-80 HP at the 150 s end). Now each
+--   Critical cast pauses the M1 stream and the behind/above glue hold for
+--   0.68 s so the heavy windup completes, then logs the prime's HP before/
+--   after the window. With the real 5 s cooldown that is +22 dmg/5 s
+--   (~+4.4 dps) on top of the M1 stream — enough to finish inside 150 s.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -517,7 +529,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.39"
+local APP_VERSION = "1.1.40"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -5734,9 +5746,12 @@ local function attachLoop()
             or (D and D.at ~= nil)
             or (D and D.lastEscapeAt and (now - D.lastEscapeAt) < 0.3)
             or (R and R.active and R.dodgeAt ~= nil)
-        if dodgeBusy then
+        -- v1.1.40: release the behind/above glue while a ritual Critical (R
+        -- heavy attack) is winding up, so the hold cannot cancel its Step/hit.
+        local critBusy = R and R.active and R.critUntil and now < R.critUntil
+        if dodgeBusy or critBusy then
             A.active = false
-            A.paused = "dodge"
+            A.paused = critBusy and "critical" or "dodge"
             -- v1.1.32: do not stop pitching down while dodging red zones. The
             -- position hold must pause (the dodge owns movement), but the
             -- character's facing was reverting to flat/forward during these
@@ -8808,6 +8823,9 @@ function FN.ritualLoop()
                 R.nextAttackAt = 0
                 R.m1Taps = 0
                 R.nextCritAt = 0
+                R.critUntil = 0
+                R.critPending = false
+                R.critHpBefore = nil
                 R.nextMoveAt = 0
                 R.surfaceY = root.Position.Y
                 R.burrowEvade = false
@@ -8838,6 +8856,12 @@ function FN.ritualLoop()
                 R.enemyName = tname
                 R.enemyHP = thum.Health
                 R.enemyDist = tdist
+                -- v1.1.40: report what the Critical window did once it ends.
+                if R.critPending and now >= (R.critUntil or 0) then
+                    local before = tonumber(R.critHpBefore) or thum.Health
+                    R.critPending = false
+                    log("Ritual Critical window done: %s HP %.0f -> %.0f (-%.0f)", tname, before, thum.Health, math.max(0, before - thum.Health))
+                end
                 if CONFIG.RitualAutoFight then
                     -- v1.1.35: Great Serpent burrow-evade. The snake dives under
                     -- the ground and hits whatever is standing on the burrow;
@@ -8999,9 +9023,11 @@ function FN.ritualLoop()
                     local weaponReady = FN.ensureWeaponEquipped()
                     local chNow = LocalPlayer.Character
                     if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
+                    -- v1.1.40: M1 is paused for the Critical heavy-attack windup.
+                    local critCasting = R.critUntil and now < R.critUntil
                     if weaponReady then
                         if posMode == "above" then facePositionPitched(aimPos) else facePosition(aimPos) end
-                        if now >= (R.nextAttackAt or 0) then
+                        if now >= (R.nextAttackAt or 0) and not critCasting then
                             tapVirtual("M1", 0.075)
                             R.m1Taps = (R.m1Taps or 0) + 1
                             R.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.12, 1.2)
@@ -9012,9 +9038,15 @@ function FN.ritualLoop()
                             R.status = string.format("Ritual %s — equipping/drawing weapon before attacking %s", ritualName, tname)
                         else
                             R.status = string.format("Ritual %s — fighting %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
-                            if CONFIG.FarmUseCritical and now >= R.nextCritAt then
-                                tapVirtual("Critical", 0.07)
+                            if CONFIG.FarmUseCritical and now >= R.nextCritAt and now >= (R.critUntil or 0) then
+                                facePosition(aimPos)
+                                R.critUntil = now + 0.68
+                                R.critPending = true
+                                R.critHpBefore = thum.Health
+                                R.critAt = now
                                 R.nextCritAt = now + clampf(CONFIG.FarmCritInterval, 1.5, 15)
+                                tapVirtual("Critical", 0.09)
+                                log("Ritual Critical: R heavy attack on %s (M1 + glue paused %.2fs for the windup)", tname, 0.68)
                             end
                         end
                     end
@@ -9052,6 +9084,9 @@ function FN.ritualLoop()
             R.evadeDirX = nil
             R.evadeDirZ = nil
             R.burrowIgnoreUntil = 0
+            R.critUntil = 0
+            R.critPending = false
+            R.critHpBefore = nil
             local tamedNow = FN.ritualShadowTamed(endedName, tamed)
             if not tamedNow then
                 for _ = 1, 8 do
