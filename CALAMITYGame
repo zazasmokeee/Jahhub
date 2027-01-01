@@ -847,6 +847,14 @@
 --   (undercity: FreightLift "Go down" → "The freight lift" at (4656,25,4260)
 --   in District 1, whose twin VaultDoor "Go up" → "The freight lift" stands
 --   145 studs from the curse). PlazaGuild is rejected (no exit "The guild room").
+--
+-- v1.1.62 (2027-01-01 ~12:15 ET) — live 12:06: the Area attribute flickered near
+--   the Zone 2/3 border and findDoorForCurse flipped back to LiftPlaza (zone 2,
+--   zone-locked → rewind loop); the character stood at (4389,32,4092). The door
+--   chooser now prefers entries inside the mission stage's allowed zones from
+--   the job definition (undercity stage 3 Zones={3,4}): FreightLift (zone 3) is
+--   chosen deterministically; the Area text is only a fallback when the job
+--   definition has no Zones.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -859,7 +867,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.61"
+local APP_VERSION = "1.1.62"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7876,16 +7884,46 @@ function FN.JTRoute.findDoorForCurse(cursePos)
         end
         return false
     end
+    -- v1.1.62: prefer entries in the CURRENT STAGE's allowed zones (from the job
+    -- definition: undercity stage 3 Zones={3,4} — east districts + the vault).
+    -- The player's Area attribute is unreliable here: it flickers while
+    -- travelling and flipped the choice from FreightLift (zone 3, correct) to
+    -- LiftPlaza (zone 2, zone-locked → rewind ping-pong at the Zone 2/3 border).
+    local allowed = {}
+    do
+        local jt = State.mission and State.mission.jtMM
+        if jt and jt.job and (tonumber(jt.stage) or 0) > 0 then
+            local okM, Missions = pcall(function()
+                local titan = ReplicatedStorage:FindFirstChild("Titan")
+                local m = titan and titan:FindFirstChild("Missions")
+                return m and require(m) or nil
+            end)
+            local job = okM and type(Missions) == "table" and Missions.Jobs and Missions.Jobs[tostring(jt.job)]
+            local st = job and job.Stages and job.Stages[tonumber(jt.stage)]
+            if type(st) == "table" and type(st.Zones) == "table" then
+                for _, zv in pairs(st.Zones) do
+                    local zn = tonumber(zv)
+                    if zn then allowed[zn] = true end
+                end
+            end
+        end
+    end
+    local haveAllowed = next(allowed) ~= nil
     local best, bestScore = nil, math.huge
     for _, e in ipairs(entries) do
         if exitNearCurse(e.Object) then
-            local sameZone = (charZone ~= nil and e.zone == charZone)
+            local zoneOK
+            if haveAllowed then
+                zoneOK = e.zone ~= nil and allowed[e.zone] == true
+            else
+                zoneOK = (charZone ~= nil and e.zone == charZone)
+            end
             local d = 1e6
             if charPos then
                 local dx, dz = e.At.X - charPos.X, e.At.Z - charPos.Z
                 d = math.sqrt(dx * dx + dz * dz)
             end
-            local score = d + (sameZone and 0 or 1e5)
+            local score = d + (zoneOK and 0 or 1e5)
             if score < bestScore then best, bestScore = e, score end
         end
     end
