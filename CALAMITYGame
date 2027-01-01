@@ -835,6 +835,18 @@
 --   mission door ("Go in"/"Enter"/"Go down"/"Descend") within 160 studs of the
 --   curse (FN.JTRoute.findDoorForCurse; undercity → PlazaGuild → The guild
 --   room), fires its prompt, and then walks to the curse inside that layer.
+--
+-- v1.1.61 (2027-01-01 ~12:10 ET) — live 12:02: undercity stage 3 "boss" curse
+--   "What They Sealed" is in THE VAULT (MissionKit.Areas Zone 4; stage 3
+--   Zones={3,4} — "The freight elevator down to the vault is in District 1").
+--   v1.1.60 chose PlazaGuild (nearest "Go in" to the curse) but PlazaGuild is
+--   in Main City (Zone 2), so the game zone-rewound the character at the
+--   Zone 2/3 boundary forever. findDoorForCurse is now zone/pair aware: a valid
+--   entry door's ObjectText must name a place whose EXIT door is within 240
+--   studs of the curse; prefer the entry inside the character's current zone
+--   (undercity: FreightLift "Go down" → "The freight lift" at (4656,25,4260)
+--   in District 1, whose twin VaultDoor "Go up" → "The freight lift" stands
+--   145 studs from the curse). PlazaGuild is rejected (no exit "The guild room").
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -847,7 +859,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.60"
+local APP_VERSION = "1.1.61"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7785,28 +7797,109 @@ function FN.JTRoute.findDoorForCurse(cursePos)
     end
     local doors = folder and folder:FindFirstChild("Doors")
     if not doors then return nil end
-    local best, bestD = nil, math.huge
+    -- v1.1.61: zone-aware door pairing. Live 12:02 undercity stage 3: the boss
+    -- curse "What They Sealed" is in THE VAULT (Zone 4; stage 3 allows Zones
+    -- {3,4}) and the game hint says "The freight elevator down to the vault is
+    -- in District 1". v1.1.60 picked PlazaGuild because it was the nearest "Go
+    -- in" door to the curse, but PlazaGuild sits in Main City (Zone 2) and the
+    -- game zone-rewound the character at the Zone 2/3 boundary. The right entry
+    -- is FreightLift "Go down" → "The freight lift" at (4656,25,4260) in Zone 3:
+    -- it is the "Go down" twin of the VaultDoor "Go up" → "The freight lift"
+    -- that stands 145 studs from the curse inside the vault.
+    -- Algorithm: area boxes give each door's zone; a valid entry door's
+    -- ObjectText must name a place whose exit door is within 240 studs of the
+    -- curse; prefer the entry in the character's current zone, then nearest.
+    local areas = {}
+    local locs = workspace:FindFirstChild("Locations")
+    if locs then
+        for _, loc in ipairs(locs:GetChildren()) do
+            local mk = loc:FindFirstChild("MissionKit")
+            local ar = mk and mk:FindFirstChild("Areas")
+            if ar and #ar:GetChildren() > 0 then
+                for _, a in ipairs(ar:GetChildren()) do
+                    if a:IsA("BasePart") then
+                        areas[#areas + 1] = { p = a.Position, s = a.Size, zone = tonumber(a:GetAttribute("Zone")) or 0 }
+                    end
+                end
+                if #areas > 0 then break end
+            end
+        end
+    end
+    local function zoneAt(pos)
+        for _, a in ipairs(areas) do
+            if math.abs(pos.X - a.p.X) <= a.s.X * 0.5 + 2 and math.abs(pos.Z - a.p.Z) <= a.s.Z * 0.5 + 2
+                and math.abs(pos.Y - a.p.Y) <= a.s.Y * 0.5 + 6 then
+                if a.zone > 0 then return a.zone end
+            end
+        end
+        return nil
+    end
+    local charPos = nil
+    do
+        local _, r = getChar()
+        charPos = r and r.Position or nil
+    end
+    local areaName = string.lower(tostring(LocalPlayer:GetAttribute("Area") or ""))
+    local charZone = nil
+    if areaName:find("main city", 1, true) then charZone = 2
+    elseif areaName:find("vault", 1, true) then charZone = 4
+    elseif areaName:find("districts 3", 1, true) or areaName:find("districts 4", 1, true)
+        or areaName:find("district 3", 1, true) or areaName:find("district 4", 1, true) then charZone = 1
+    elseif areaName:find("districts 1", 1, true) or areaName:find("districts 2", 1, true)
+        or areaName:find("district 1", 1, true) or areaName:find("district 2", 1, true) then charZone = 3
+    end
+    if not charZone and charPos then charZone = zoneAt(charPos) end
+    local entries, exits = {}, {}
     for _, door in ipairs(doors:GetChildren()) do
         for _, d in ipairs(door:GetDescendants()) do
             if d:IsA("ProximityPrompt") and d.Enabled then
-                local act = string.lower(tostring(d.ActionText or ""))
-                local enter = act:find("go in", 1, true) or act:find("enter", 1, true)
-                    or act:find("go down", 1, true) or act:find("descend", 1, true)
-                if enter then
-                    local pos = promptPos(d)
-                    if pos and pos.Y > cursePos.Y + 10 then
-                        local dx, dz = pos.X - cursePos.X, pos.Z - cursePos.Z
-                        local dh = math.sqrt(dx * dx + dz * dz)
-                        if dh <= 160 and dh < bestD then
-                            bestD = dh
-                            best = { At = pos, Name = tostring(door.Name), Object = tostring(d.ObjectText or ""), prompt = d }
-                        end
+                local pos = promptPos(d)
+                if pos then
+                    local act = string.lower(tostring(d.ActionText or ""))
+                    local rec = { At = pos, Name = tostring(door.Name), Object = tostring(d.ObjectText or ""), prompt = d, zone = zoneAt(pos), act = act }
+                    if act:find("go in", 1, true) or act:find("enter", 1, true)
+                        or act:find("go down", 1, true) or act:find("descend", 1, true) then
+                        entries[#entries + 1] = rec
+                    else
+                        exits[#exits + 1] = rec
                     end
                 end
             end
         end
     end
-    return best
+    local function exitNearCurse(obj)
+        for _, e in ipairs(exits) do
+            if e.Object == obj then
+                local dx, dz = e.At.X - cursePos.X, e.At.Z - cursePos.Z
+                if math.sqrt(dx * dx + dz * dz) <= 240 then return true end
+            end
+        end
+        return false
+    end
+    local best, bestScore = nil, math.huge
+    for _, e in ipairs(entries) do
+        if exitNearCurse(e.Object) then
+            local sameZone = (charZone ~= nil and e.zone == charZone)
+            local d = 1e6
+            if charPos then
+                local dx, dz = e.At.X - charPos.X, e.At.Z - charPos.Z
+                d = math.sqrt(dx * dx + dz * dz)
+            end
+            local score = d + (sameZone and 0 or 1e5)
+            if score < bestScore then best, bestScore = e, score end
+        end
+    end
+    if best then return best end
+    -- fallback: nearest entering door above the curse within 160 studs
+    local bestOld, bestOldD = nil, math.huge
+    for _, e in ipairs(entries) do
+        if e.At.Y > cursePos.Y + 10 then
+            local dx, dz = e.At.X - cursePos.X, e.At.Z - cursePos.Z
+            local dh = math.sqrt(dx * dx + dz * dz)
+            if dh <= 160 and dh < bestOldD then bestOldD = dh; bestOld = e end
+        end
+    end
+    return bestOld
 end
 
 function FN.JTRoute.computePath(fromPos, goalPos)
