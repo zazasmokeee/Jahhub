@@ -867,7 +867,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.62"
+local APP_VERSION = "1.1.63"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7909,9 +7909,14 @@ function FN.JTRoute.findDoorForCurse(cursePos)
         end
     end
     local haveAllowed = next(allowed) ~= nil
+    local alist = {}
+    for z in pairs(allowed) do alist[#alist + 1] = tostring(z) end
+    table.sort(alist)
+    local dbg = { "area=" .. areaName, "charZone=" .. tostring(charZone), "allowed=" .. table.concat(alist, ",") }
     local best, bestScore = nil, math.huge
     for _, e in ipairs(entries) do
-        if exitNearCurse(e.Object) then
+        local near = exitNearCurse(e.Object)
+        if near then
             local zoneOK
             if haveAllowed then
                 zoneOK = e.zone ~= nil and allowed[e.zone] == true
@@ -7924,9 +7929,14 @@ function FN.JTRoute.findDoorForCurse(cursePos)
                 d = math.sqrt(dx * dx + dz * dz)
             end
             local score = d + (zoneOK and 0 or 1e5)
+            dbg[#dbg + 1] = string.format("%s(z=%s,ok=%s,d=%.0f)", tostring(e.Name), tostring(e.zone), tostring(zoneOK), d)
             if score < bestScore then best, bestScore = e, score end
+        else
+            dbg[#dbg + 1] = string.format("%s(skip:noExitNear)", tostring(e.Name))
         end
     end
+    dbg[#dbg + 1] = "chosen=" .. (best and tostring(best.Name) or "nil")
+    FN.JTRoute._doorDebug = table.concat(dbg, " ")
     if best then return best end
     -- fallback: nearest entering door above the curse within 160 studs
     local bestOld, bestOldD = nil, math.huge
@@ -8400,6 +8410,10 @@ local function jtPhoneThink(now, callState)
                     if rV and (rV.Position.Y - fbPos.Y) > 18 then
                         local doorVia = FN.JTRoute.findDoorForCurse(fbPos)
                         if doorVia then via = doorVia end
+                    end
+                    if (via and via.Name or "") ~= tostring(State.mission.jtViaName or "") then
+                        State.mission.jtViaName = via and via.Name or ""
+                        log("Jujutsu Tech door pick: %s | %s", via and tostring(via.Name) or "none", tostring(FN.JTRoute._doorDebug or ""))
                     end
                     local fbKey = id .. "|" .. tostring(fbName) .. "|" .. tostring(mm.stage)
                     if State.mission.jtFbKey ~= fbKey then
