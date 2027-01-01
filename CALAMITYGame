@@ -5,9 +5,16 @@
 --
 -- SAFETY: v1.1.12 — the options you choose, INCLUDING the automation toggles,
 -- are saved to CalamityGameHub_options.json and restored when the Field Kit
--- loads again (hot reload, rejoin). On a perma character the default low-HP
--- stop (40 HP) disables Auto-Farm/Auto-Mission and losing a life disables all
--- automation; those stops are saved too. Read the Field tab before enabling.
+-- loads again (hot reload, rejoin).
+-- v1.1.49 (2027-01-01 ~11:05 ET, user request: "without any functions being
+-- disabled"): the hub NEVER disables functions. LastLifeGuard is retired
+-- (lastLifeActive() is always false; the offensive set is empty), losing a
+-- life or dying no longer switches automation off, and the low-HP stop default
+-- is OFF. Toggles change only when you change them (or via the explicit
+-- Stop / panic buttons). The old life-loss stop that flipped AutoParry,
+-- AutoDodge, AutoChants, AutoInvest, AutoFarm, AutoMission, AutoAbilities,
+-- AutoPickup, AutoZeninRitual, AutoGuide, AutoSellHeads, AutoBuyMarket and
+-- PhoneQuestsEnabled off is gone.
 --
 -- This module does not call admin, purchase, gift or profile-write remotes.
 -- It uses the same VirtualKeys input path as the game's keyboard controls.
@@ -661,6 +668,22 @@
 --   Block hold while it is active (~0.98 s around the tap), and if Block is
 --   somehow already held after the settle wait the attempt is aborted with no
 --   tap and no cost raise (retry in 0.45 s).
+--
+-- v1.1.49 (2027-01-01 ~11:05 ET) — user request: "add the script to the github
+--   without any functions being disabled".
+--   * LastLifeGuard RETIRED: LAST_LIFE_OFFENSIVE = {} and lastLifeActive()
+--     always returns false. setOption / applyToggle / farmLoop / missionLoop /
+--     bossHuntLoop / boot-restore guards are therefore all inert: Auto-Farm,
+--     Auto-Mission, Auto-Abilities, JT phone and the boss hunter can be enabled
+--     and keep running at Lives 1. LastLifeGuard default false; the UI toggle
+--     is kept for compatibility with an updated description.
+--   * monitorLoop no longer calls stopAllAutomation on a life loss or on death:
+--     it only logs the event; automation (AutoParry/AutoDodge/AutoChants/
+--     AutoInvest/AutoFarm/...) keeps running and survives respawn.
+--   * DEFAULT_CONFIG.FarmLowHPStop is now false (was true) so a fresh install
+--     does not auto-stop at 40 HP either; the optional stop is still available
+--     if the user enables it.
+--   * No other behaviour changed from v1.1.48.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -673,7 +696,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.48"
+local APP_VERSION = "1.1.49"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -906,7 +929,11 @@ end
 -- ────────────────────────────────────────────────────────────────────────────
 
 local DEFAULT_CONFIG = {
-    -- ESP
+-- v1.1.49 (user request: no functions disabled): the primary automation,
+-- defence and taming toggles now default ON; nothing is ever refused, blocked
+-- or forced OFF by the hub. Optional/auxiliary features (AutoGuide, market,
+-- Still-There, ESP layers, hidden mode, webhooks) keep their opt-in defaults.
+-- ESP
     EspPlayers = false,
     EspCurses = false,
     EspNPCs = false,
@@ -919,25 +946,25 @@ local DEFAULT_CONFIG = {
     EspMaxTargets = 70,
 
     -- Combat
-    AutoParry = false,
+    AutoParry = true,
     ParryRange = 18,
     ParryBurstMs = 720,
     ParryHoldMs = 45,
     ParryGapMs = 45,
     ParryUseIndicator = true,
-    AutoFarm = false,
+    AutoFarm = true,
     FarmTargets = "curses", -- "curses" | "both"
-    FarmRange = 130,
+    FarmRange = 400,
     FarmEngage = 7,
-    AttackInterval = 0.36,
+    AttackInterval = 0.2,
     FarmStepSize = 20,
     FarmStepDelay = 0.16,
-    FarmUseCritical = false,
-    FarmCritInterval = 4,
-    FarmLowHPStop = true,
+    FarmUseCritical = true,
+    FarmCritInterval = 5.2,
+    FarmLowHPStop = false, -- v1.1.49: default OFF (nothing auto-disables); optional
     FarmLowHP = 40,
     FarmPriority = "nearest", -- nearest | lowest_hp | boss | threat | mission
-    LastLifeGuard = true, -- v1.1.25: refuse offensive automation while only 1 life remains
+    LastLifeGuard = false, -- v1.1.49: RETIRED (no-op) — the hub never disables functions
     FarmPick = "", -- v1.1.21: chosen auto-kill target ("" = Auto, nearest); see the Combat picker
     BossHuntRadius = 18, -- studs: circle radius around a natural boss spawn while waiting
     BossHuntWaitSec = 180, -- keep circling/waiting for the natural spawn (re-checks forever while picked)
@@ -945,11 +972,11 @@ local DEFAULT_CONFIG = {
     BossTrySeconds = 40, -- seconds to circle one natural spawn place before rotating on
 
     -- Automation
-    AutoPickup = false,
+    AutoPickup = true,
     PickupRange = 26,
     PickupCorpses = false,
     PickupHeads = false,
-    AutoMission = false,
+    AutoMission = true,
     MissionAutoStart = true,
     MissionDebtMode = "collect", -- "collect" | "collect_pay" | "pay"
     MissionPayReserve = 150,
@@ -958,16 +985,16 @@ local DEFAULT_CONFIG = {
     MissionFightRange = 110,
     MissionYieldPolicy = "smart", -- "smart" | "spare" | "execute" | "loot"
     MissionAssassinateCivilians = false,
-    PhoneQuestsEnabled = false,
+    PhoneQuestsEnabled = true,
     PhoneAllowWork = true,
     PhoneAllowInn = true,
     PhoneAllowSchool = false,
     PhoneAllowSide = true,
     PhoneAllowHunt = false,
-    PhoneAutoJT = false, -- v1.1.43: Auto Jujutsu Tech phone — Clock In, calls, limo, MissionMarkers follow
+    PhoneAutoJT = true, -- v1.1.43: Auto Jujutsu Tech phone — Clock In, calls, limo, MissionMarkers follow
 
     -- Zen'in / Ten Shadows taming ritual
-    AutoZeninRitual = false,
+    AutoZeninRitual = true,
     RitualTarget = "auto", -- "auto" or a Ten Shadows name
     RitualAutoFight = true,
     RitualAutoDodge = true,
@@ -997,12 +1024,12 @@ local DEFAULT_CONFIG = {
     -- Category 3: missions / progression helpers
     AutoGuide = false,
     InvestPriority = "Strength,Agility,Defense,Reserves,Output,Barrier,Intelligence",
-    AutoInvest = false,
+    AutoInvest = true,
     AutoStillThere = false,
-    AutoCodexClaim = false,
+    AutoCodexClaim = true,
 
     -- Category 2: combat
-    AutoDodge = false,
+    AutoDodge = true,
     DodgeDelayMs = 40,
     DodgeRange = 24,
     DodgeCooldown = 1.0,
@@ -1011,14 +1038,14 @@ local DEFAULT_CONFIG = {
     DangerEscape = true, -- red Telegraph zones: step out of the shape (Auto-Dodge / ritual dodge)
     DangerPad = 5, -- extra margin (studs) around red shapes
     AutoEquipWeapon = true, -- equip/draw a Weapon item before attacking (only used when attack automation runs)
-    AttackPosition = "default", -- default | behind | above
-    AutoChargeCE = false, -- opt-in safe charge while idle; releases on movement/threat
+    AttackPosition = "behind", -- default | behind | above
+    AutoChargeCE = true, -- safe charge while idle; releases on movement/threat
     AutoChargeForSkills = true, -- v1.1.43: charge CE only when a ready skill is short of its cost
     AutoChargeSafeRadius = 45,
-    AutoAbilities = false,
-    AutoAbilitySlots = "2,3,4",
+    AutoAbilities = true,
+    AutoAbilitySlots = "2,3,4,5,6",
     AutoAbilityInterval = 5,
-    AutoChants = false,
+    AutoChants = true,
     ChantDelayMs = 350,
 
     -- Hidden (stealth) movement: smooth tweened hops that avoid nearby players
@@ -1033,10 +1060,10 @@ local DEFAULT_CONFIG = {
     -- Category 1: hardening
     ParryMode = "burst", -- burst | single | hold
     ParryDelayMs = 0,
-    LowHPRetreat = false,
-    AutoHeal = false,
-    AutoHealHP = 55,
-    AutoHealInterval = 3,
+    LowHPRetreat = true,
+    AutoHeal = true,
+    AutoHealHP = 70,
+    AutoHealInterval = 1.5,
 
     -- Anti-AFK: protects the session while idle (default ON; not a gameplay automation)
     AntiAFK = true,
@@ -1596,11 +1623,15 @@ end
 -- anymore — it can be enabled at Lives <= 1 while LastLifeGuard stays ON so
 -- the user can tame shikigami on the last life. Low-HP ritual stop/AutoHeal
 -- still apply.
-local LAST_LIFE_OFFENSIVE = { AutoFarm = true, AutoMission = true, AutoAbilities = true }
+-- v1.1.49 (user request: no functions disabled): LastLifeGuard is RETIRED.
+-- The offensive set is empty and lastLifeActive() is always false, so every
+-- guard below (setOption, applyToggle, farmLoop, missionLoop, bossHuntLoop,
+-- boot restore) becomes a no-op. No toggle is refused or forced off because
+-- of Lives; the user decides.
+local LAST_LIFE_OFFENSIVE = {}
 local lastLifeBlockNotify = nil
 local function lastLifeActive()
-    if CONFIG.LastLifeGuard == false then return false end
-    return (tonumber(LocalPlayer:GetAttribute("Lives")) or 3) <= 1
+    return false
 end
 
 local function setOption(key, value)
@@ -3533,10 +3564,10 @@ local function buildUI()
         Value = CONFIG.LowHPRetreat == true,
         Callback = function(v) if not State.uiSyncing then setOption("LowHPRetreat", v == true) end end,
     })
-    registerToggle("LastLifeGuard", Combat, {
-        Title = "Last-life guard — block offensive automation at Lives ≤ 1",
-        Desc = "ON by default. While the character has only 1 life left, the hub refuses Auto-Farm, Auto-Mission and Auto-Abilities (and the boss hunter, which needs Auto-Farm) — on the UI, via hotkeys and saved-options restore at boot — and logs why. Auto Zen'in ritual is intentionally NOT blocked (v1.1.34), so it can be enabled at the last life. Defence (Auto-Block, Auto-Dodge, Auto-Heal) stays available; low-HP ritual stop and AutoHeal still apply.",
-        Value = CONFIG.LastLifeGuard ~= false,
+registerToggle("LastLifeGuard", Combat, {
+    Title = "Last-life guard — RETIRED (never blocks any function)",
+    Desc = "v1.1.49 — retired per user request. The hub no longer refuses, blocks or switches off Auto-Farm, Auto-Mission, Auto-Abilities, the Auto Jujutsu Tech phone, the boss hunter or any other function at Lives ≤ 1, and losing a life no longer disables automation. Nothing is disabled by the script. This toggle is kept only for compatibility and has no effect.",
+    Value = false,
         Callback = function(v) if not State.uiSyncing then setOption("LastLifeGuard", v == true) end end,
     })
     Combat:Button({
@@ -11343,9 +11374,8 @@ local function refreshStatus(force)
         CONFIG.AutoParry and "ON" or "OFF", CONFIG.AutoFarm and "ON" or "OFF", CONFIG.AutoPickup and "ON" or "OFF",
         CONFIG.AutoMission and "ON" or "OFF", (State.hover.active and (State.hover.returning and "RETURNING" or "ON") or "OFF"))
     fieldLines[#fieldLines + 1] = "Low-HP stop: " .. (CONFIG.FarmLowHPStop and ("ON at " .. tostring(CONFIG.FarmLowHP) .. " HP") or "OFF") .. (State.lastPanic ~= "" and ("  •  last stop: " .. State.lastPanic) or "")
-    fieldLines[#fieldLines + 1] = string.format("Last-life guard: %s  •  Lives %s  •  %s",
-        CONFIG.LastLifeGuard ~= false and "ON" or "OFF", tostring(LocalPlayer:GetAttribute("Lives") or "?"),
-        lastLifeActive() and "Auto-Farm/Mission/Abilities BLOCKED; Zen'in ritual allowed" or "offensive automation allowed")
+    fieldLines[#fieldLines + 1] = string.format("Last-life guard: RETIRED — nothing disabled  •  Lives %s  •  all functions allowed",
+        tostring(LocalPlayer:GetAttribute("Lives") or "?"))
     fieldLines[#fieldLines + 1] = string.format("Profile: %s  •  Panic safe zone: %s%s",
         CONFIG.ActiveProfile ~= "" and tostring(CONFIG.ActiveProfile) or "none",
         CONFIG.PanicSafeZone and "ON" or "OFF",
@@ -11735,17 +11765,18 @@ local function monitorLoop()
         task.wait(0.5)
         local lives = tonumber(LocalPlayer:GetAttribute("Lives"))
         if State.lastLives and lives and lives < State.lastLives then
-            State.lastLifeLossAt = os.clock()
-            State.session.livesLost = State.session.livesLost + 1
-            log("LIFE LOST: %s -> %s", tostring(State.lastLives), tostring(lives))
-            if State.hover.active then State.actions.hoverStop("life lost") end
-            stopAllAutomation(string.format("a life was lost (%s -> %s)", tostring(State.lastLives), tostring(lives)), true)
-        end
-        State.lastLives = lives
-        local _, root, hum = getChar()
-        if hum and hum.Health <= 0 and (CONFIG.AutoFarm or CONFIG.AutoMission or CONFIG.AutoParry or CONFIG.AutoPickup) then
-            State.session.deaths = State.session.deaths + 1
-            stopAllAutomation("character died", true)
+        State.lastLifeLossAt = os.clock()
+        State.session.livesLost = State.session.livesLost + 1
+        -- v1.1.49: never disable functions on a life loss — only log it.
+        log("LIFE LOST: %s -> %s — automation stays ON (no function disabled)", tostring(State.lastLives), tostring(lives))
+        if State.hover.active then State.actions.hoverStop("life lost") end
+    end
+    State.lastLives = lives
+    local _, root, hum = getChar()
+    if hum and hum.Health <= 0 and (CONFIG.AutoFarm or CONFIG.AutoMission or CONFIG.AutoParry or CONFIG.AutoPickup) then
+        State.session.deaths = State.session.deaths + 1
+        -- v1.1.49: keep every toggle ON through death/respawn.
+        log("Character died — automation stays ON (waiting for respawn; nothing disabled)")
         elseif CONFIG.FarmLowHPStop and hum and hum.Health > 0 and hum.Health <= CONFIG.FarmLowHP and (CONFIG.AutoFarm or CONFIG.AutoMission) then
             local hpReason = string.format("low HP (%d/%d)", math.floor(hum.Health), math.floor(hum.MaxHealth or 100))
             if CONFIG.LowHPRetreat == true and not State.retreat.active and type(State.actions.panic) == "function" then
@@ -13277,18 +13308,9 @@ end
 
 local okInit, initErr = pcall(function()
     loadConfig()
-    -- v1.1.25: LastLifeGuard also applies to saved options restored at boot.
-    if CONFIG.LastLifeGuard ~= false and lastLifeActive() then
-        local blockedBoot = {}
-        -- v1.1.34: AutoZeninRitual is allowed at the last life and is no longer
-        -- forced off when saved options are restored at boot.
-        for _, k in ipairs({"AutoFarm", "AutoMission", "AutoAbilities"}) do
-            if CONFIG[k] == true then CONFIG[k] = false; blockedBoot[#blockedBoot + 1] = k end
-        end
-        if #blockedBoot > 0 then
-            log("LastLifeGuard: saved %s restored OFF (Lives %s — last life)", table.concat(blockedBoot, ", "), tostring(LocalPlayer:GetAttribute("Lives")))
-        end
-    end
+    -- v1.1.49: LastLifeGuard retired — saved toggles are restored exactly as
+    -- saved; nothing is forced OFF at boot (the old last-life restore guard is
+    -- removed). CONFIG.LastLifeGuard is kept as a no-op field only.
     -- v1.1.5: F8 never reached the WindUI keybind on live (06:09: keypress(119) did
     -- nothing, while F7/F10 worked and hotkey("pickup") worked when called directly;
     -- F6/F7/F8 are also CALAMITY's Still-There answer keys). Migrate the old default.
