@@ -528,6 +528,15 @@
 --   and stays paused 0.92 s after it, the behind/above glue keeps tracking
 --   (so the heavy hitbox stays on the prime), and the cast is skipped while a
 --   red-zone attack is on you / a dodge is active (retried next tick).
+--
+-- v1.1.42 (2026-12-31 ~22:36 ET) — Critical window vs red zones:
+--   v1.1.41 live 22:26-22:27: Critical landed only when no red zone hit the
+--   0.92 s window (-18 / -13 / -13); every window containing a red-zone escape
+--   logged -0 (log shows Red-zone escape + Auto-block inside 22:26:38-39,
+--   22:26:43-44, 22:26:53-54, 22:27:04-05). dangerTick now keeps Auto-Block
+--   armed but holds position (no escape step) while R.critUntil is in the
+--   future, so the KatanaHeavy hit at ~0.417 s lands; normal escapes resume
+--   as soon as the 0.92 s window ends.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -540,7 +549,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.41"
+local APP_VERSION = "1.1.42"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8666,6 +8675,17 @@ function FN.dangerTick()
     end
     if not active then
         D.status = string.format("Watching — %d red zone(s) seen, none on you", D.seen or 0)
+        return
+    end
+    -- v1.1.42: while a ritual Critical (R) heavy attack is winding up, do NOT
+    -- move out of the red zone — the escape step is what was cancelling the
+    -- heavy (live 22:26:38/43/53: every red-zone escape inside the 0.92 s
+    -- window = -0 damage; clear windows = -13/-18). Block stays armed above so
+    -- the hit is still guarded; the heavy lands, then the next dangerTick
+    -- resumes normal red-zone escapes once critUntil passes.
+    local Rcrit = State.ritual
+    if Rcrit and Rcrit.active and Rcrit.critUntil and now < Rcrit.critUntil then
+        D.status = "Critical window — holding position so the R heavy can land (Block armed)"
         return
     end
     if now - (D.lastEscapeAt or 0) < 0.05 then return end
