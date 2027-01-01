@@ -802,6 +802,14 @@
 --     follower hunts the job's own current-stage curse (Mission=<job> +
 --     MissionStage); non-sewer route doors are approached with CFrame steps
 --     instead of PathfindingService (undercity PlazaGuild no-path).
+--
+-- v1.1.57 (2027-01-01 ~11:55 ET) — live 11:53: undercity stage 1 → 2 → 3 ran
+--   automatically: non-sewer door CFrame fallback fired PlazaGuild/CanteenDoor,
+--   no-pin fallback hunted the stage-2 curses, the loot detour looted the
+--   "Leather pouch" (Stage 2 LootBag). v1.1.57 restricts the no-pin fallback
+--   to real curses / mission CurseUsers (mission-tagged Civilians such as
+--   567a8974 have MissionStage=nil and were briefly chosen) and widens the
+--   mission-loot detour from 110 to 150 studs.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -814,7 +822,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.56"
+local APP_VERSION = "1.1.57"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7697,7 +7705,14 @@ function FN.JTRoute.stageCurse(job, stage)
                 local ms = tonumber(m:GetAttribute("MissionStage"))
                 local match = false
                 if mmJob ~= nil and tostring(mmJob) == tostring(job) then
-                    if stage <= 0 or ms == nil or ms == stage then match = true end
+                    -- v1.1.56: mission-tagged CIVILIANS (Bystanders, MissionStage
+                    -- nil, Faction=Civilian) are not targets; only curses /
+                    -- mission CurseUsers count. (Live 11:53: the fallback had
+                    -- picked a mission civilian 567a8974 next to the curses.)
+                    local isFolk = m:GetAttribute("CivilianName") ~= nil or tostring(m:GetAttribute("Faction") or "") == "Civilian"
+                    if not isFolk and (isCurse(m) or isMissionEnemy(m, LocalPlayer:GetAttribute("MissionWith"))) then
+                        if stage <= 0 or ms == nil or ms == stage then match = true end
+                    end
                 elseif isMissionEnemy(m) and (stage <= 0 or ms == nil or ms == stage) then
                     match = true
                 end
@@ -8142,10 +8157,10 @@ local function jtPhoneThink(now, callState)
             State.mission.phase = "jt_" .. tostring(mm.phase or "job")
             -- v1.1.56: mission lootboxes — while not fighting, detour to any
             -- unlooted mission LootBag (Backpack/pouch, prompt "Loot" 0.9 s hold)
-            -- within 110 studs, then fire the Loot prompt. Unreachable bags are
+            -- within 150 studs, then fire the Loot prompt. Unreachable bags are
             -- skipped for 60 s so the follower never stalls on them.
             if CONFIG.AutoPickup == true and not fighting then
-                local lpPrompt, lpPos, lpDist = FN.JTRoute.missionLoot(root, 110)
+                local lpPrompt, lpPos, lpDist = FN.JTRoute.missionLoot(root, 150)
                 if lpPrompt and lpPos then
                     local M = State.mission
                     if M.jtLootPrompt ~= lpPrompt then
@@ -8154,7 +8169,7 @@ local function jtPhoneThink(now, callState)
                         M.jtLootFireAt = 0
                     end
                     local label = tostring(lpPrompt.ObjectText ~= "" and lpPrompt.ObjectText or lpPrompt.ActionText or lpPrompt.Name)
-                    if (now - (M.jtLootSince or now)) > 14 and (lpDist or 99) > 8 then
+                    if (now - (M.jtLootSince or now)) > 16 and (lpDist or 99) > 8 then
                         if not M.jtLootSkip then M.jtLootSkip = {} end
                         M.jtLootSkip[lpPrompt] = now + 60
                         M.jtLootPrompt = nil
