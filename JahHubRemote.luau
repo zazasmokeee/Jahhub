@@ -400,7 +400,7 @@ pcall(function() if setthreadcaps then setthreadcaps(8) end end)
 -- (limbo) automation: talk to Tengen, pick The Crucible + Face it, Auto-Farm fights the 5
 -- strongest things you put down (faction Ritual) with the attach glue; ritual/boss-hunt paused
 -- in Tengen's Domain.
--- 2.6.102: pins Field Kit v1.2.22 (commit 2a51c511b9eb0ead2e29154b804af816d9269c7c): Auto Zenin whole-tree taming —
+-- 2.6.102: pins Field Kit v1.2.22 (commit 6c684775ef45f289b12269144e11daa3df4f5986): Auto Zenin whole-tree taming —
 -- auto-retry + cycle every untamed shikigami, auto-learn the 9 Ten Shadows skill-tree taming
 -- nodes (TreeBuy), auto-hotbar loadout (SetHotbar) with restore, rotating summons of ALL tamed
 -- shikigami using their real Behavior cooldowns + cast windows + CE-cost learning, low-HP ritual
@@ -421,7 +421,7 @@ local PIXEL_LEGENDS_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/
 -- menu planner (CALAMITY file) is retired as of 2.6.9 — it kept showing up in
 -- the main menu (stale 2.6.7 autoexec, 12:30 ET) and crashed building its
 -- window before LocalPlayer existed. The pin is Field Kit v1.2.22 (commit
--- 2a51c511b9eb0ead2e29154b804af816d9269c7c): v1.1.10's panic-retreat fixes,
+-- 6c684775ef45f289b12269144e11daa3df4f5986): v1.1.10's panic-retreat fixes,
 -- v1.1.11's sticky Above/Behind attack hold + get-work walk-close fix,
 -- v1.1.12's option persistence (chosen toggles saved & restored; safety stops
 -- saved as OFF), v1.1.13's face-down Above attach and v1.1.14's stable
@@ -450,7 +450,7 @@ local PIXEL_LEGENDS_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/
 -- heavy-attack window, v1.1.41's Critical landing reliability, v1.1.42's
 -- hold-position Critical window against red zones, and v1.1.43's cooldown
 -- skills / CE charging / Auto Jujutsu Tech phone, plus v1.1.44's fixes.
-local CALAMITY_GAME_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/2a51c511b9eb0ead2e29154b804af816d9269c7c/"
+local CALAMITY_GAME_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/6c684775ef45f289b12269144e11daa3df4f5986/"
 local REGISTRY = {}
 
 REGISTRY[10773648168] = {
