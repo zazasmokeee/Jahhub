@@ -990,6 +990,16 @@
 --   Kneel prompt's reach and fires it (alternating fireproximityprompt and
 --   InputHoldBegin/End). Then Auto-Vouch takes over if the game offers the
 --   vouch step next.
+--
+-- v1.1.78 (2027-01-01 ~14:10 ET) — live 13:48, new character's school job:
+--   Kaede Nagumo kept FistDown=true while actually back on her feet (humanoid
+--   Running, 5.8 HP) and ran 60 studs away. Auto-Farm treated any FistDown as
+--   downed and held still "Finishing downed ... holding still" forever while
+--   Execute/E only runs at <=3 HP within 12 studs. entityDowned() now treats
+--   Running/Jumping/Climbing humanoids as NOT downed regardless of stale
+--   flags, PlatformStanding as downed, and otherwise trusts the downed
+--   attributes. Used by farm hold/attach, execute loop, Auto-Heal threat scan
+--   and mission travel yield.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1002,7 +1012,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.77"
+local APP_VERSION = "1.1.78"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2207,6 +2217,28 @@ local function isCurse(model)
     return model:GetAttribute("Curse") == true
         or model:GetAttribute("Faction") == "Curse"
         or model:GetAttribute("CurseName") ~= nil
+end
+
+-- v1.1.78: a genuinely downed target. Live 13:48 (new character, school job)
+-- Kaede Nagumo kept FistDown=true while actually back on its feet: humanoid
+-- state Running, 5.8 HP, and it moved 60 studs away. Treating any FistDown as
+-- downed made Auto-Farm hold still forever ("Finishing downed ... holding
+-- still") while Execute/E only ever runs at <=3 HP within 12 studs. A target
+-- that is Running/Jumping/Climbing is NOT downed no matter what stale flag it
+-- carries; PlatformStanding always is; otherwise trust the downed markers.
+local function entityDowned(model)
+    if typeof(model) ~= "Instance" or not model:IsA("Model") then return false end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    local st = hum and hum:GetState() or nil
+    if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Climbing then
+        return false
+    end
+    if st == Enum.HumanoidStateType.PlatformStanding then return true end
+    return model:GetAttribute("KnockedDown") == true
+        or model:GetAttribute("Limp") == true
+        or model:GetAttribute("FistDown") == true
+        or model:GetAttribute("Ragdolled") == true
+        or model:GetAttribute("Gripped") == true
 end
 
 local function isKaisen(model)
@@ -6476,11 +6508,7 @@ local function attachLoop()
     -- around while gripping") and interrupting the grip. Also stop whenever the
     -- game itself has the player in its Gripped state.
     if target and tpos then
-        local downed = target:GetAttribute("KnockedDown") == true
-            or target:GetAttribute("Limp") == true
-            or target:GetAttribute("FistDown") == true
-            or target:GetAttribute("Ragdolled") == true
-            or target:GetAttribute("Gripped") == true
+        local downed = entityDowned(target)
         local playerGripped = LocalPlayer:GetAttribute("Gripped") == true
         if downed or playerGripped or (State.farm and (State.farm.executeAttempts or 0) > 0) then
             A.active = false
@@ -6652,11 +6680,7 @@ local function farmLoop()
                     -- attach was moving the character every tick ("flying around
                     -- while gripping") and interrupting the grip. Stand still so
                     -- the Grip/Execute can finish the target.
-                    local downedTgt = target:GetAttribute("KnockedDown") == true
-                        or target:GetAttribute("Limp") == true
-                        or target:GetAttribute("FistDown") == true
-                        or target:GetAttribute("Ragdolled") == true
-                        or target:GetAttribute("Gripped") == true
+                    local downedTgt = entityDowned(target)
                     if downedTgt then
                         State.farm.reason = string.format("Finishing downed %s (%.0f HP) — holding still for Grip/Execute", tostring(name), (thum and thum.Health) or 0)
                         if State.moveLock and State.moveLock.owner == "farm" then State.moveLock = nil end
@@ -8520,11 +8544,7 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
                     if m:IsA("Model") and m ~= LocalPlayer.Character and isCurse(m) then
                         local mh = m:FindFirstChildOfClass("Humanoid")
                         local mp = entityPos(m)
-                        local md = m:GetAttribute("KnockedDown") == true
-                            or m:GetAttribute("Limp") == true
-                            or m:GetAttribute("FistDown") == true
-                            or m:GetAttribute("Ragdolled") == true
-                            or m:GetAttribute("Gripped") == true
+                        local md = entityDowned(m)
                         if mh and mh.Health > 0 and mp and not md and (mp - root.Position).Magnitude <= 24 then
                             nearHostile = true
                             break
@@ -13240,7 +13260,7 @@ function FN.downedExecuteLoop()
                 local p = entityPos(t)
                 local _, root = getChar()
                 local d = (p and root) and (p - root.Position).Magnitude or 99
-                local downed = t:GetAttribute("KnockedDown") == true or t:GetAttribute("Limp") == true or t:GetAttribute("FistDown") == true
+                local downed = entityDowned(t)
                 local _, _, phum = getChar()
                 local playerDowned = phum ~= nil and (phum:GetState() == Enum.HumanoidStateType.PlatformStanding or phum.Health <= 0)
                 if playerDowned then
@@ -13508,11 +13528,7 @@ function FN.healLoop()
                     local tgt = State.farm and State.farm.target
                     if tgt and tgt.Parent then
                         local th = tgt:FindFirstChildOfClass("Humanoid")
-                        local downedT = tgt:GetAttribute("KnockedDown") == true
-                            or tgt:GetAttribute("Limp") == true
-                            or tgt:GetAttribute("FistDown") == true
-                            or tgt:GetAttribute("Ragdolled") == true
-                            or tgt:GetAttribute("Gripped") == true
+                        local downedT = entityDowned(tgt)
                         if th and th.Health > 0 and not downedT then
                             fightThreat = true
                             threatName = tostring(State.farm.targetName or tgt.Name)
@@ -13525,11 +13541,7 @@ function FN.healLoop()
                                 if m:IsA("Model") and m ~= LocalPlayer.Character and isCurse(m) then
                                     local mh = m:FindFirstChildOfClass("Humanoid")
                                     local mp = entityPos(m)
-                                    local md = m:GetAttribute("KnockedDown") == true
-                                        or m:GetAttribute("Limp") == true
-                                        or m:GetAttribute("FistDown") == true
-                                        or m:GetAttribute("Ragdolled") == true
-                                        or m:GetAttribute("Gripped") == true
+                                    local md = entityDowned(m)
                                     if mh and mh.Health > 0 and mp and not md and (mp - root.Position).Magnitude <= 45 then
                                         fightThreat = true
                                         threatName = tostring(m:GetAttribute("CurseName") or m.Name)
