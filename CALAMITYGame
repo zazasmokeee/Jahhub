@@ -651,6 +651,16 @@
 --     worker only searched 140 studs around the pin and Auto-Farm's 150 range
 --     found nothing — a stall until FarmRange was raised to 400. The cleanup
 --     search radius is now max(140, CONFIG.FarmRange).
+--
+-- v1.1.48 (2027-01-01 ~03:56 ET) — Auto-Block was the last thing eating the
+--   skill key. Live 03:52:03-03:52:13 (cleanup fight w146, "The Hanging One"):
+--   every failed DD/Toad cast (CE 84/82/79/75) coincided exactly with
+--   "Auto-block: holding Block (attack nearby on you)" at 03:52:04/05/08/10
+--   inside the 0.32 s swing-settle + 0.8 s post-tap pause. v1.1.48 adds
+--   A.blockSuppressUntil: the visual-event block trigger does not start a
+--   Block hold while it is active (~0.98 s around the tap), and if Block is
+--   somehow already held after the settle wait the attempt is aborted with no
+--   tap and no cost raise (retry in 0.45 s).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -663,7 +673,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.47"
+local APP_VERSION = "1.1.48"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1456,6 +1466,8 @@ local State = {
         -- v1.1.47: Auto-Farm M1/Critical/Execute inputs are paused while a
         -- skill cast is being started so the hotbar key is not eaten by a swing.
         pauseAttackUntil = 0,
+        -- v1.1.48: Auto-Block must not start a Block hold around the skill tap.
+        blockSuppressUntil = 0,
         lastName = "", skippedUntamed = 0, tamedList = "",
     },
     chants = { pending = {}, status = "Idle", count = 0, last = "" },
@@ -5323,7 +5335,13 @@ local function onCombatVisual(pkt)
             if not targeted and attacker == State.farm.target then targeted = true end
             if not targeted and R and R.active and R.enemy == attacker then targeted = true end
             if not targeted and isKaisenHostile(attacker) then targeted = true end
-            if targeted then
+            -- v1.1.48: do not start a Block hold in the ~0.98 s window around a
+            -- skill tap. Auto-Block engaging inside that window was the remaining
+            -- cause of eaten skill keys (live 03:52:04-03:52:12: DD/Toad at CE
+            -- 84/82/79 failed exactly when Block was held).
+            local blockSuppressed = State.abilities and State.abilities.blockSuppressUntil
+                and os.clock() < State.abilities.blockSuppressUntil
+            if targeted and not blockSuppressed then
                 local P = State.parry
                 local holdMs = clampf(CONFIG.ParryBurstMs, 150, 1500)
                 local wasOpen = (P.blockUntil or 0) <= os.clock()
@@ -10749,10 +10767,22 @@ function FN.abilityLoop()
                             -- M1/Critical/Execute inputs, let the in-flight swing
                             -- finish, then tap the skill.
                             A.pauseAttackUntil = os.clock() + 1.35
+                            A.blockSuppressUntil = os.clock() + 0.98
                             A.status = string.format("Cast %s — Auto-Farm inputs paused", pick.tool.Name)
                             task.wait(0.32)
                             pcall(FN.ensureWeaponEquipped)
                             local nowT = os.clock()
+                            local blockedNow = State.parry and State.parry.autoDown == true
+                            if blockedNow then
+                                -- v1.1.48: Auto-Block started holding during the
+                                -- swing-settle wait — abort (no tap, no cost raise)
+                                -- and retry once it releases.
+                                A.pauseAttackUntil = 0
+                                A.blockSuppressUntil = 0
+                                A.nextAt = nowT + 0.45
+                                A.status = "Cast postponed — Auto-Block is holding"
+                                log("Auto-ability: %s cast postponed — Auto-Block is holding", pick.tool.Name)
+                            else
                             local before = tonumber(LocalPlayer:GetAttribute("CursedEnergy")) or ce
                             local ok = FN.tapRitualHotkey(pick.slot)
                             if ok then
@@ -10770,7 +10800,9 @@ function FN.abilityLoop()
                                 log("Auto-ability: %s (slot %d, CD ready, CE %.0f)", pick.tool.Name, pick.slot, before)
                             else
                                 A.pauseAttackUntil = 0
+                                A.blockSuppressUntil = 0
                                 A.status = "Hotbar key send failed (VirtualInputManager unavailable)"
+                            end
                             end
                         elseif blockHeld then
                             A.status = "Waiting for Auto-Block to release before casting"
