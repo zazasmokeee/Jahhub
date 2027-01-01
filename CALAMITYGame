@@ -1017,6 +1017,14 @@
 --   started immediately. guideLoop now stands up whenever a shrine/tree screen
 --   is open while a job/call is in progress and the guide is not asking for a
 --   shrine; auto-kneel also stops re-firing Kneel while already kneeling.
+--
+-- v1.1.81 (2027-01-01 ~14:20 ET) — Grade 3 assessment attempt 1 failed when
+--   the character was downed (HP fell 121→1 in the sewer fight): channeled
+--   heals (bandage roll / first-aid kit) were interrupted and the safe-gap
+--   logic blocked healing while enemies were near. Auto-Heal now eats the
+--   largest ready INSTANT heal (Use.Verb Eat/Drink + Heal, e.g. onigiri, no
+--   channel) when HP <= 35% and a fight is in progress; the normal safe-gap
+--   channeled healing is unchanged.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1029,7 +1037,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.80"
+local APP_VERSION = "1.1.81"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -13505,6 +13513,41 @@ function FN.chantLoop()
     end
 end
 
+-- v1.1.81: emergency instant heal while fighting. Channeled items (bandage roll,
+-- first-aid kit) are interrupted by any hit, so the safe-gap logic cannot heal
+-- during a boss or swarm fight (live 14:09 Grade 3 assessment: HP fell
+-- 121 → 1 and the character went down, failing the run). Instant food
+-- (Use.Verb "Eat"/"Drink" with a Heal value, e.g. onigiri) starts no channel
+-- and can be used in combat. When HP is <= 35% and no safe gap exists, eat the
+-- largest ready instant heal; the normal safe-gap logic still handles channels.
+local EMERGENCY_HEAL_FRAC = 0.35
+local function bestInstantHeal()
+    if not (API.Items and type(API.Items.Get) == "function") then return nil end
+    local inv = LocalPlayer:FindFirstChild("Inventory")
+    if not (inv and inv:IsA("Configuration")) then return nil end
+    local H = State.heal
+    local best, bestHeal = nil, -1
+    for id, count in inv:GetAttributes() do
+        if type(count) == "number" and count > 0
+            and os.clock() >= ((H.itemReadyAt and H.itemReadyAt[id]) or 0) then
+            local ok, def = pcall(API.Items.Get, id)
+            if ok and type(def) == "table" and type(def.Use) == "table"
+                and type(def.Use.Heal) == "number" and def.Use.Heal > 0 then
+                local verb = string.lower(tostring(def.Use.Verb or ""))
+                if verb == "eat" or verb == "drink" then
+                    local heal = def.Use.Heal
+                    if heal > bestHeal then
+                        bestHeal = heal
+                        best = { id = id, name = tostring(def.Name or id), heal = heal,
+                            cooldown = tonumber(def.Use.Cooldown) or 2, count = count }
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
 -- Category 1: auto-heal with the bag's own healing consumables.
 function FN.healLoop()
     while State.running do
@@ -13619,9 +13662,31 @@ function FN.healLoop()
                     end
                 end
                 if fightThreat then
-                    H.status = string.format("HP %d/%d — fighting %s first; healing waits for a safe gap",
-                        math.floor(hp), math.floor(maxHP), tostring(threatName or "enemies"))
-                    H.lastAt = os.clock() - 10
+                    local instant = (maxHP > 0 and (hp / maxHP) <= EMERGENCY_HEAL_FRAC) and bestInstantHeal() or nil
+                    if instant and API.UseItemRemote then
+                        H.lastItem = instant.name
+                        State.farm.healPauseUntil = os.clock() + 0.4
+                        local okI, used, why = pcall(function() return API.UseItemRemote:InvokeServer(instant.id, nil) end)
+                        if okI and used == true then
+                            H.pending = { id = instant.id, name = instant.name, count = instant.count,
+                                hp = hp, cooldown = instant.cooldown, heal = instant.heal, startedAt = os.clock() }
+                            H.lastResult = "channeling"
+                            H.lastAt = os.clock()
+                            H.status = string.format("Emergency %s at %d/%d HP while fighting %s", instant.name,
+                                math.floor(hp), math.floor(maxHP), tostring(threatName or "enemies"))
+                            log("Auto-heal: emergency %s while fighting %s at %d/%d HP (instant, no channel)", instant.name,
+                                tostring(threatName or "enemies"), math.floor(hp), math.floor(maxHP))
+                        else
+                            H.lastResult = tostring(why or "refused")
+                            H.lastAt = os.clock() - 10
+                            H.status = string.format("Emergency %s not applied (%s) while fighting %s",
+                                instant.name, tostring(why or "refused"), tostring(threatName or "enemies"))
+                        end
+                    else
+                        H.status = string.format("HP %d/%d — fighting %s first; healing waits for a safe gap",
+                            math.floor(hp), math.floor(maxHP), tostring(threatName or "enemies"))
+                        H.lastAt = os.clock() - 10
+                    end
                 else
                 local rem = API.UseItemRemote
                 if not rem then
