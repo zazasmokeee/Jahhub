@@ -1476,6 +1476,19 @@
 --   first climb too). levelViaFor now falls back to the current mission's
 --   matching level door (nearest) when no matching door is on the char's own
 --   level.
+--
+-- v1.2.17 (2027-01-01 ~17:02 ET) — stale escort NPC hijacked the school hunt.
+--   Live 17:00:39 during the school mission (stage 2 hunt Saki Sakaki, char at
+--   (5344,18,6031)): "Jujutsu Tech escort: regrouping with 5266e504-… (2937
+--   studs)" → tracked target became that "ally" at (3139,6,3992) in the Main
+--   City and the hub started walking out of the school toward it. escortContext
+--   matched ANY World.Entities model with EscortKind ~= nil (or MissionEscort ==
+--   MissionWith) — leftover escort NPCs from earlier missions stay in World.Entities.
+--   It now accepts an escort entity only when it is near the player (≤ 260
+--   studs) or near one of the current MissionMarkers targets (≤ 160 studs; the
+--   wounded ally waits at the search pin — 444 studs from the player, 20 from
+--   "The east terrace" in esc_forest). Non-escort missions (school, sewer, …)
+--   therefore never pick up a stale ally.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1488,7 +1501,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.16"
+local APP_VERSION = "1.2.17"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -9130,11 +9143,31 @@ function FN.JTRoute.escortContext(mm)
     local ents = world and world:FindFirstChild("Entities")
     local mw = LocalPlayer:GetAttribute("MissionWith")
     if ents then
+        -- v1.2.17: only an ally that belongs to THIS mission. Live 17:00 school:
+        -- a leftover escort NPC at (3139,6,3992) in the Main City (2937 studs
+        -- away) matched "EscortKind ~= nil" and hijacked the school hunt
+        -- ("regrouping with 5266e504… (2937 studs)", tracked target became that
+        -- ally) — the hub started walking out of the school toward the Main City.
+        -- Accept an escort entity only when it is near the player (≤ 260 studs) or
+        -- near one of the current mission targets (≤ 160 studs; e.g. the search
+        -- pin where the wounded ally waits — 444 studs from the player in the
+        -- forest, 20 studs from "The east terrace" pin).
+        local _, rootNow = getChar()
+        local function nearMission(m)
+            local pos = entityPos(m)
+            if not pos then return false end
+            if rootNow and (pos - rootNow.Position).Magnitude <= 260 then return true end
+            for _, t in ipairs(mm.targets or {}) do
+                if typeof(t.at) == "Vector3" and (pos - t.at).Magnitude <= 160 then return true end
+            end
+            return false
+        end
         for _, m in ipairs(ents:GetChildren()) do
             if m:IsA("Model") and m ~= LocalPlayer.Character then
                 local esc = m:GetAttribute("MissionEscort")
-                if m:GetAttribute("EscortKind") ~= nil
-                    or (mw ~= nil and esc ~= nil and tostring(esc) == tostring(mw)) then
+                if (m:GetAttribute("EscortKind") ~= nil
+                    or (mw ~= nil and esc ~= nil and tostring(esc) == tostring(mw)))
+                    and nearMission(m) then
                     ally = m
                     break
                 end
