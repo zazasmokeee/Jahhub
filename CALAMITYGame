@@ -1000,6 +1000,14 @@
 --   flags, PlatformStanding as downed, and otherwise trusts the downed
 --   attributes. Used by farm hold/attach, execute loop, Auto-Heal threat scan
 --   and mission travel yield.
+--
+-- v1.1.79 (2027-01-01 ~14:07 ET) — live 14:04, after the school job ended the
+--   new guide shrine automation knelt at Jujutsu High, which opened the shrine
+--   screen and left the character Kneeling. The hub then clocked in and
+--   answered the next job, but it stuck on "boarding the limo" for 55 s until
+--   Shrine:FireServer("leave") stood the character up. guideLoop now fires
+--   "leave" automatically once the guide advances past the shrine step after a
+--   hub-initiated kneel (also clears the menu for the next mission).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1012,7 +1020,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.78"
+local APP_VERSION = "1.1.79"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -12375,6 +12383,23 @@ function FN.guideLoop()
         -- v1.1.77: fresh-character shrine gate errand (kneel at the pinned shrine).
         local shrineMode = FN.shrineStepActive()
         G.shrineActive = shrineMode == true
+        -- v1.1.79: an auto-kneel opens the shrine screen and leaves the
+        -- character Kneeling; live 14:04 that blocked the next job's limo
+        -- boarding until Shrine:FireServer("leave") stood them up. Once the
+        -- guide advances past the shrine step, stand up automatically.
+        if G.shrineKneelAt ~= nil then
+            if LocalPlayer:GetAttribute("Kneeling") == nil then
+                G.shrineKneelAt = nil
+            elseif not shrineMode and now - G.shrineKneelAt >= 0.8
+                and now - (G.lastShrineLeaveAt or 0) >= 1.5 then
+                G.lastShrineLeaveAt = now
+                ensureApi()
+                if API.ShrineRemote then
+                    local okL = pcall(function() API.ShrineRemote:FireServer("leave") end)
+                    log("Guide shrine: stood up after auto-kneel (Shrine leave ok=%s)", tostring(okL))
+                end
+            end
+        end
         if not CONFIG.AutoGuide and not vouchMode and not shrineMode then
             if T.active then pcall(FN.tapKeyCode, Enum.KeyCode.Q, 0.07) end
             T.active = false
@@ -12462,6 +12487,7 @@ function FN.guideLoop()
                                     G.status = string.format("At shrine: stepping into reach (%.1f studs, max %s, ok=%s)", pd, tostring(maxD), tostring(okA))
                                 elseif now - (G.shrineFireAt or 0) >= 2.0 then
                                     G.shrineFireAt = now
+                                    G.shrineKneelAt = now
                                     G.shrineAttempts = (G.shrineAttempts or 0) + 1
                                     releaseMove("guide")
                                     facePosition(ppos)
