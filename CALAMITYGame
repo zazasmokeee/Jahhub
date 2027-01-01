@@ -891,6 +891,16 @@
 --   is downed, Auto-Heal pauses attacks for the item use and marks a failed
 --   item on a short cooldown so a different consumable is tried; a failed log
 --   is rate-limited instead of spamming.
+--
+-- v1.1.68 (2027-01-01 ~12:42 ET) — live 12:33: esc_forest is an ESCORT job.
+--   MissionMarkers gave targets kind="ally" (Masato Tanaka, EscortKind=Rookie)
+--   and kind="exit" ("The entrance"); the ally followed the player, but the
+--   follower orbited the ally and hunted respawning curses forever. Escort
+--   stages now lead the ally to the exit (regroup if it lags >55 studs, fire
+--   the ally's "Get up" prompt if downed). PathfindingService only computes the
+--   way DOWN into the hollow, not back up; walkLeg now retries a failed forward
+--   path as the reversed path (exit → current), which yields the walkable route
+--   back to the entrance.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -903,7 +913,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.67"
+local APP_VERSION = "1.1.68"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1827,6 +1837,11 @@ local State = {
         jtLastCursePos = nil,
         jtLastCurseName = nil,
         jtLastCurseStage = nil,
+        -- v1.1.68: escort mission state (esc_forest etc.)
+        jtEscortMode = nil,
+        jtEscortLogMode = nil,
+        jtAllyPromptAt = 0,
+        jtRevLogAt = 0,
     },
     hover = {
         active = false,
@@ -7954,6 +7969,75 @@ function FN.JTRoute.allowedAreaTarget(job, stage)
     return best.part.Position, best.name, best.zone
 end
 
+-- v1.1.68: escort missions (esc_forest etc.) publish MissionMarkers targets
+-- kind="ally" (a Rookie with EscortKind/MissionEscort who follows the player)
+-- and kind="exit" ("The entrance"). Returns nil outside escort stages.
+function FN.JTRoute.escortContext(mm)
+    if type(mm) ~= "table" then return nil end
+    local allyT, exitT = nil, nil
+    for _, t in ipairs(mm.targets or {}) do
+        local k = string.lower(tostring(t.kind or ""))
+        if k == "ally" then allyT = t
+        elseif k == "exit" then exitT = t end
+    end
+    if not (allyT and exitT) then return nil end
+    local ally = nil
+    local world = workspace:FindFirstChild("World")
+    local ents = world and world:FindFirstChild("Entities")
+    local mw = LocalPlayer:GetAttribute("MissionWith")
+    if ents then
+        for _, m in ipairs(ents:GetChildren()) do
+            if m:IsA("Model") and m ~= LocalPlayer.Character then
+                local esc = m:GetAttribute("MissionEscort")
+                if m:GetAttribute("EscortKind") ~= nil
+                    or (mw ~= nil and esc ~= nil and tostring(esc) == tostring(mw)) then
+                    ally = m
+                    break
+                end
+            end
+        end
+    end
+    if not ally then return nil end
+    local allyPos = entityPos(ally)
+    local allyHum = ally:FindFirstChildOfClass("Humanoid")
+    local _, root = getChar()
+    local dist = (allyPos and root) and (allyPos - root.Position).Magnitude or nil
+    return {
+        ally = ally,
+        allyPos = allyPos,
+        allyName = tostring(allyT.name or ally:GetAttribute("CivilianName") or ally.Name),
+        allyDowned = allyHum ~= nil and (allyHum:GetState() == Enum.HumanoidStateType.PlatformStanding or allyHum.Health <= 0),
+        allyDist = dist,
+        exitPos = typeof(exitT.at) == "Vector3" and exitT.at or nil,
+        exitName = tostring(exitT.name or "the exit"),
+        allyTarget = allyT,
+        exitTarget = exitT,
+    }
+end
+
+function FN.JTRoute.tryAllyRevive(ctx, now)
+    if not (ctx and ctx.ally and ctx.allyDowned) then return false end
+    if not (ctx.allyDist and ctx.allyDist <= 12) then return false end
+    if now < (State.mission.jtAllyPromptAt or 0) then return false end
+    local prompt = nil
+    for _, d in ipairs(ctx.ally:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled then
+            local act = string.lower(tostring(d.ActionText or ""))
+            if act:find("get up", 1, true) or act:find("revive", 1, true)
+                or act:find("help", 1, true) or act:find("stand", 1, true) then
+                prompt = d
+                break
+            end
+        end
+    end
+    if not prompt then return false end
+    State.mission.jtAllyPromptAt = now + 2.2
+    local ok = firePromptHelper(prompt)
+    log("Jujutsu Tech escort: %s is downed — fired '%s' (%.1f studs, ok=%s)",
+        tostring(ctx.allyName), tostring(prompt.ActionText), ctx.allyDist, tostring(ok))
+    return ok
+end
+
 -- v1.1.60: pick the mission door that leads into the layer where a job curse
 -- waits. Live 12:00 undercity stage 3 "boss": "What They Sealed" is at
 -- (3990,-48,3792) in the guild room (Y≈-48), while the character on the
@@ -8210,6 +8294,21 @@ function FN.JTRoute.walkLeg(goal, stopDist)
             return "no-path"
         end
         local wps = FN.JTRoute.computePath(cur, goal)
+        if not wps then
+            -- v1.1.68: some maps only compute one direction (forest: ruins →
+            -- hollow succeeds, hollow → ruins fails). Compute the reverse route
+            -- and walk its waypoints backwards.
+            local rev = FN.JTRoute.computePath(goal, cur)
+            if rev and #rev >= 2 then
+                wps = {}
+                for i = #rev, 1, -1 do wps[#wps + 1] = rev[i] end
+                if now - (M.jtRevLogAt or 0) > 8 then
+                    M.jtRevLogAt = now
+                    log("Jujutsu Tech route: no forward navmesh path to (%.0f,%.0f,%.0f) — using the reversed %d-waypoint route",
+                        goal.X, goal.Y, goal.Z, #wps)
+                end
+            end
+        end
         if not wps then
             M.jtPath = nil
             return "no-path"
@@ -8510,6 +8609,9 @@ local function jtPhoneThink(now, callState)
             State.mission.jtLastCursePos = nil
             State.mission.jtLastCurseName = nil
             State.mission.jtLastCurseStage = nil
+            State.mission.jtEscortMode = nil
+            State.mission.jtEscortLogMode = nil
+            State.mission.jtAllyPromptAt = 0
             State.farm.target = nil
             State.farm.missionFighting = false
             log("Jujutsu Tech job active: %s (PhoneState=%s MissionWith=%s)", id, phoneState, tostring(missionWith))
@@ -8530,6 +8632,37 @@ local function jtPhoneThink(now, callState)
         end
         if mm and mm.on then
             local tracked = jtTracked(mm)
+            -- v1.1.68: escort jobs — once the ally is found, lead it to the exit
+            -- instead of orbiting the ally; regroup if it lags and fire its
+            -- "Get up" prompt if it is downed.
+            local escortCtx = FN.JTRoute.escortContext(mm)
+            if escortCtx and escortCtx.exitPos then
+                local mode = State.mission.jtEscortMode
+                if escortCtx.allyDowned then
+                    mode = "ally"
+                elseif mode == "ally" then
+                    if escortCtx.allyDist and escortCtx.allyDist <= 24 then mode = "exit" end
+                else
+                    mode = (escortCtx.allyDist and escortCtx.allyDist > 55) and "ally" or "exit"
+                end
+                State.mission.jtEscortMode = mode
+                if mode == "ally" and escortCtx.allyPos then
+                    tracked = { kind = "ally", name = escortCtx.allyName, at = escortCtx.allyPos }
+                else
+                    tracked = { kind = "exit", name = escortCtx.exitName, at = escortCtx.exitPos }
+                end
+                FN.JTRoute.tryAllyRevive(escortCtx, now)
+                if State.mission.jtEscortLogMode ~= mode then
+                    State.mission.jtEscortLogMode = mode
+                    if mode == "ally" then
+                        log("Jujutsu Tech escort: regrouping with %s (%.0f studs%s)", escortCtx.allyName,
+                            escortCtx.allyDist or -1, escortCtx.allyDowned and ", downed" or "")
+                    else
+                        log("Jujutsu Tech escort: leading %s to %s (ally %.0f studs away)", escortCtx.allyName,
+                            escortCtx.exitName, escortCtx.allyDist or -1)
+                    end
+                end
+            end
             local via, route = FN.JTRoute.via(mm)
             local key = string.format("%s|%s|%s|%s|%s", id, tostring(mm.stage), tostring(mm.phase),
                 tostring(tracked and (tracked.name or tracked.kind) or "none"), tostring(via and via.Name or ""))
@@ -8787,6 +8920,9 @@ local function jtPhoneThink(now, callState)
         State.mission.jtLastCursePos = nil
         State.mission.jtLastCurseName = nil
         State.mission.jtLastCurseStage = nil
+        State.mission.jtEscortMode = nil
+        State.mission.jtEscortLogMode = nil
+        State.mission.jtAllyPromptAt = 0
         State.farm.target = nil
         State.farm.missionFighting = false
         releaseMove("jtphone")
