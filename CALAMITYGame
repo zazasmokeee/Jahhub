@@ -952,6 +952,13 @@
 --   paused Auto-Farm at 68 HP and the resulting channel was interrupted, HP
 --   fell to 1 and a life was lost. The safe-gap radius is now 45 studs so the
 --   character keeps fighting while any live curse is anywhere near.
+--
+-- v1.1.74 (2027-01-01 ~13:28 ET) — live 13:13 (Lives 1/3): the Watch attacked
+--   in town while a grade assessment was pending; the hub waited its 55 s
+--   grace and got downed. Wanted states now skip the assessment grace so Clock
+--   In leaves town promptly. Auto-Farm also holds M1/Critical when an assessor
+--   or escort ally is within 7 studs of the farm target (friendly-fire guard
+--   beyond Auto-Abilities).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -964,7 +971,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.73"
+local APP_VERSION = "1.1.74"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -6701,6 +6708,13 @@ local function farmLoop()
                             -- v1.1.47: stay off M1/Critical/Execute while
                             -- abilityLoop is starting a Ten Shadows cast.
                             local castPause = State.abilities and State.abilities.pauseAttackUntil and now < State.abilities.pauseAttackUntil
+                            -- v1.1.74: never swing into an assessor or escort ally who
+                            -- is standing within 7 studs of the target.
+                            local holdFriendly, holdWho = FN.criticalFriendlyNearby(pos, 7)
+                            if holdFriendly then
+                                State.farm.reason = string.format("Holding attack on %s — %s is within 7 studs (assessor/ally)",
+                                    name, tostring(holdWho and (holdWho:GetAttribute("KaisenName") or holdWho:GetAttribute("CivilianName") or holdWho.Name) or "protected NPC"))
+                            else
                             if now >= State.farm.nextAttackAt and not castPause then
                                 local tgt = State.farm.target
                                 local civAssassinate = false
@@ -6733,6 +6747,7 @@ local function farmLoop()
                             if CONFIG.FarmUseCritical and now >= State.farm.nextCritAt and not castPause then
                                 tapVirtual("Critical", 0.07)
                                 State.farm.nextCritAt = now + clampf(CONFIG.FarmCritInterval, 1.5, 15)
+                            end
                             end
                         end
                     end
@@ -9073,7 +9088,12 @@ local function jtPhoneThink(now, callState)
             State.mission.status = "Jujutsu Tech phone: holding Clock In — Auto-Vouch is getting a grade vouch first"
             return true
         end
-        if not assessReady and guideId ~= "vouch" and guideId ~= "vouchwho" and FN.gradeTrialPending() then
+        -- v1.1.74: while the Watch wants us, waiting 55 s in town gets us
+        -- attacked; skip the grade wait and let Clock In take us out of town.
+        local wantedNow = LocalPlayer:GetAttribute("WatchWanted") == true
+            or tostring(LocalPlayer:GetAttribute("BountyRung") or "") == "watch"
+            or tostring(LocalPlayer:GetAttribute("BountyRung") or "") == "posted"
+        if not assessReady and not wantedNow and guideId ~= "vouch" and guideId ~= "vouchwho" and FN.gradeTrialPending() then
             local sinceDone = now - (State.mission.jtDoneAt or 0)
             if sinceDone < 55 then
                 State.mission.status = string.format("Jujutsu Tech phone: grade assessment pending — waiting %.0fs for the guide's assessment/vouch step",
@@ -9083,6 +9103,7 @@ local function jtPhoneThink(now, callState)
         end
         if assessReady or now >= (State.mission.nextJtClockAt or 0) then
             if assessReady then log("Jujutsu Tech phone: guide offers the assessment — Clock In now") end
+            if wantedNow and not assessReady then log("Jujutsu Tech phone: wanted state — Clock In to leave town instead of waiting for the assessment") end
             local phone = jtPhoneRemote()
             if phone then
                 local ok = pcall(function() phone:FireServer("In") end)
@@ -11898,6 +11919,34 @@ function FN.friendlyNearby(pos, radius, targetPos)
                     if protected and not isMissionEnemy(m, mw) then
                         return true, m
                     end
+                end
+            end
+        end
+    end
+    return false, nil
+end
+
+-- v1.1.74: only the entities whose death/assault is catastrophic for the
+-- mission (assessor, escort ally). Used to hold direct M1/Critical/Execute when
+-- they are within 7 studs of the farm target. Civilians are intentionally not
+-- included here so crowd/hidden-curse missions can still be attacked.
+function FN.criticalFriendlyNearby(pos, radius)
+    if typeof(pos) ~= "Vector3" then return false, nil end
+    radius = tonumber(radius) or 7
+    local world = workspace:FindFirstChild("World")
+    local ents = world and world:FindFirstChild("Entities")
+    if not ents then return false, nil end
+    local tgt = State.farm and State.farm.target
+    for _, m in ipairs(ents:GetChildren()) do
+        if m:IsA("Model") and m ~= LocalPlayer.Character and m ~= tgt then
+            local h = m:FindFirstChildOfClass("Humanoid")
+            local p = entityPos(m)
+            if h and h.Health > 0 and p and (p - pos).Magnitude <= radius then
+                local fac = tostring(m:GetAttribute("Faction") or "")
+                if m:GetAttribute("Assessor") ~= nil
+                    or m:GetAttribute("EscortKind") ~= nil
+                    or fac == "Ally" or m:GetAttribute("MissionEscort") ~= nil then
+                    return true, m
                 end
             end
         end
