@@ -780,6 +780,28 @@
 --   Auto-Farm therefore walks to / glues behind the tagged curse user and
 --   attacks, which starts the crowd fight; the revealed CurseUser + civilians
 --   keep the existing safe-target rules.
+--
+-- v1.1.56 (2027-01-01 ~11:55 ET) — user requests:
+--   * "it kept flying around while gripping make sure that it flies only away
+--     from other enemys so it doesnt get interrupted": the sticky behind/above
+--     attach (30 ms CFrame hold) and Auto-Farm's M1/positioning kept moving the
+--     character while the target was downed / being gripped, cancelling the
+--     game's Grip (B) + E execution. attachLoop and farmLoop now hold still for
+--     a downed/gripped target; downedExecuteLoop holds Grip 0.30 s instead of
+--     0.10 s and never presses while LocalPlayer "Gripped" is true; red-zone
+--     escape is suppressed during a grip and its escape point now prefers
+--     spots >= 8 studs away from OTHER hostile enemies (else the clearest one).
+--   * "in missions also make it pick up lootboxes automatically": mission
+--     LootBags (World.Missions.<job>.Loot.LootBag — prompt "Loot", 0.9 s hold,
+--     attrs Bag/Looted/For) are whitelisted for AutoPickup, the hold clamp is
+--     now 1.5 s, pickupLoop sweeps 46 studs during missions, and the JT
+--     follower detours to unlooted mission LootBags within 110 studs (with a
+--     60 s skip for unreachable ones).
+--   * Mission follower robustness: jtTracked ranks mission kinds and never
+--     returns the "Shrine" shop entry; when MissionMarkers has no pin the
+--     follower hunts the job's own current-stage curse (Mission=<job> +
+--     MissionStage); non-sewer route doors are approached with CFrame steps
+--     instead of PathfindingService (undercity PlazaGuild no-path).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -792,7 +814,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.55"
+local APP_VERSION = "1.1.56"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1699,6 +1721,11 @@ local State = {
         -- v1.1.54: current Jujutsu Tech MissionMarkers snapshot for Auto-Farm
         -- job-target filtering (job name, stage, tracked pin)
         jtMM = nil,
+        -- v1.1.56: mission lootbox detour state
+        jtLootPrompt = nil,
+        jtLootSince = 0,
+        jtLootFireAt = 0,
+        jtLootSkip = nil,
     },
     hover = {
         active = false,
@@ -2040,8 +2067,15 @@ local function isPromptWhitelisted(prompt)
     if path:find("^Workspace%.Dropped%.") or path:find("^Workspace%.CursedOrbs%.")
         or path:find("^Workspace%.HealthPacks%.") or path:find("^Workspace%.Threads%.")
         or path:find("^Workspace%.MissionDropOffs%.") or path:find("^Workspace%.InventoryCurses%.")
-        or path:find("^Workspace%.ClanWork%.") or path:find("^Workspace%.StandingThings%.")
-        or path:find("^Workspace%.World%.Dropped%.") or path:find("^Workspace%.World%.Debris%.") then
+    or path:find("^Workspace%.ClanWork%.") or path:find("^Workspace%.StandingThings%.")
+    or path:find("^Workspace%.World%.Dropped%.") or path:find("^Workspace%.World%.Debris%.") then
+        return true
+    end
+    -- v1.1.56: mission LootBags (Workspace.World.Missions.<job>.Loot.LootBag):
+    -- the prompt is "Loot" with a 0.90 s hold and attrs LootPrompt=true,
+    -- For=<MissionWith>; the model has Bag=backpack/pouch, Looted=false/true.
+    -- Always a safe pickup during the active mission (never a talk/bank prompt).
+    if path:find("^Workspace%.World%.Missions%.") and (path:find("%.Loot%.") or string.lower(tostring(prompt.Name)):find("loot", 1, true)) then
         return true
     end
     local model = prompt:FindFirstAncestorWhichIsA("Model")
@@ -2054,6 +2088,10 @@ local function isPromptWhitelisted(prompt)
         if model:GetAttribute("LootBag") == true or model:GetAttribute("Lootable") == true or model:GetAttribute("Pickup") == true then return true end
         local forPlayer = model:GetAttribute("For")
         if forPlayer ~= nil and model:GetAttribute("Looted") ~= true then return true end
+        -- v1.1.56: mission LootBag model (For + Bag + Looted attrs)
+        if model:GetAttribute("Bag") ~= nil and model:GetAttribute("Looted") ~= nil and model:GetAttribute("Looted") ~= true then
+            return true
+        end
     end
     local name = string.lower(tostring(prompt.Name))
     if name:find("loot", 1, true) or name:find("itempickup", 1, true) or name:find("droppickup", 1, true)
@@ -5087,7 +5125,9 @@ local function triggerPickupPrompt(prompt)
     local now = os.clock()
     if (State.promptCooldown[prompt] or 0) > now then return false end
     State.promptCooldown[prompt] = now + 2.2
-    local hold = clampf(prompt.HoldDuration or 0, 0, 0.8)
+    -- v1.1.56: mission LootBags use a 0.90 s "Loot" hold; allow up to 1.5 s so
+    -- the hold completes (the old 0.8 s clamp cut it short).
+    local hold = clampf(prompt.HoldDuration or 0, 0, 1.5)
     pulsePrompt(prompt, hold)
     local token = now
     task.delay(math.max(0.4, hold + 0.25), function()
@@ -5113,7 +5153,21 @@ local function missionPromptAllowed(prompt)
     local n = string.lower(tostring(prompt.Name))
     local path = string.lower(prompt:GetFullName())
     if n:find("mission", 1, true) or path:find("missionitem", 1, true) or path:find("missionpickup", 1, true)
-        or path:find("missioncargo", 1, true) or path:find("missiondrop", 1, true) then
+    or path:find("missioncargo", 1, true) or path:find("missiondrop", 1, true) then
+        return true
+    end
+    -- v1.1.56: mission lootboxes / containers during a job (LootBags under the
+    -- active mission folder, or loot/open-ish prompts on a mission-tagged model).
+    local act = string.lower(tostring(prompt.ActionText or ""))
+    local obj = string.lower(tostring(prompt.ObjectText or ""))
+    if path:find("%.missions%.") and (path:find("%.loot%.") or n:find("loot", 1, true) or act:find("loot", 1, true)
+        or obj:find("loot", 1, true) or n:find("box", 1, true) or n:find("crate", 1, true) or n:find("chest", 1, true)
+        or act:find("open", 1, true) or act:find("take", 1, true) or act:find("collect", 1, true)) then
+        return true
+    end
+    local model = prompt:FindFirstAncestorWhichIsA("Model")
+    if model and model:GetAttribute("Looted") ~= nil and model:GetAttribute("Looted") ~= true
+        and (model:GetAttribute("Bag") ~= nil or model:GetAttribute("LootBox") ~= nil or model:GetAttribute("Mission") ~= nil) then
         return true
     end
     return false
@@ -6166,15 +6220,34 @@ local function attachLoop()
                 if th and th.Health > 0 and p then target, tpos = t, p end
             end
         end
-        if not target and CONFIG.AutoZeninRitual == true and R and R.active and CONFIG.RitualAutoFight == true then
-            local t = R.enemy
-            if t and t.Parent then
-                local th = t:FindFirstChildOfClass("Humanoid")
-                local p = entityPos(t)
-                if th and th.Health > 0 and p then target, tpos = t, p end
-            end
+    if not target and CONFIG.AutoZeninRitual == true and R and R.active and CONFIG.RitualAutoFight == true then
+        local t = R.enemy
+        if t and t.Parent then
+            local th = t:FindFirstChildOfClass("Humanoid")
+            local p = entityPos(t)
+            if th and th.Health > 0 and p then target, tpos = t, p end
         end
-        -- v1.1.35: never glue the character to a burrowed Great Serpent. The
+    end
+    -- v1.1.56: never drag the character around while the target is downed or
+    -- being gripped. The downedExecuteLoop owns the Grip (B) + E presses, and
+    -- the 30 ms sticky CFrame hold was moving the character every tick ("flying
+    -- around while gripping") and interrupting the grip. Also stop whenever the
+    -- game itself has the player in its Gripped state.
+    if target and tpos then
+        local downed = target:GetAttribute("KnockedDown") == true
+            or target:GetAttribute("Limp") == true
+            or target:GetAttribute("FistDown") == true
+            or target:GetAttribute("Ragdolled") == true
+            or target:GetAttribute("Gripped") == true
+        local playerGripped = LocalPlayer:GetAttribute("Gripped") == true
+        if downed or playerGripped or (State.farm and (State.farm.executeAttempts or 0) > 0) then
+            A.active = false
+            A.paused = playerGripped and "gripped" or "downed"
+            A.target = nil
+            continue
+        end
+    end
+    -- v1.1.35: never glue the character to a burrowed Great Serpent. The
         -- ritual loop moves the character away along the surface until the
         -- snake resurfaces; the position hold must not drag it underground.
         if target and tpos and R and R.active and R.name == "Great Serpent" then
@@ -6319,11 +6392,26 @@ local function farmLoop()
                     State.farm.targetName = name
                     State.farm.targetHP = thum and thum.Health or 0
                     State.farm.targetDist = dist or 0
+                    -- v1.1.56: a DOWNED target belongs to FN.downedExecuteLoop
+                    -- (Grip B / E). Do not glue, reposition or M1 it: the sticky
+                    -- attach was moving the character every tick ("flying around
+                    -- while gripping") and interrupting the grip. Stand still so
+                    -- the Grip/Execute can finish the target.
+                    local downedTgt = target:GetAttribute("KnockedDown") == true
+                        or target:GetAttribute("Limp") == true
+                        or target:GetAttribute("FistDown") == true
+                        or target:GetAttribute("Ragdolled") == true
+                        or target:GetAttribute("Gripped") == true
+                    if downedTgt then
+                        State.farm.reason = string.format("Finishing downed %s (%.0f HP) — holding still for Grip/Execute", tostring(name), (thum and thum.Health) or 0)
+                        if State.moveLock and State.moveLock.owner == "farm" then State.moveLock = nil end
+                        pressVirtual("M1", false)
+                    end
                     -- v1.1.20 (user request): during Auto-Farm, dodge the curse when
                     -- it is simply too close — even if no attack visual/telegraph was
                     -- seen ("even if it seems it won't hit"). Queues the same Dash
                     -- dodge the Auto-Dodge loop presses; DodgeCooldown paces it.
-                    if CONFIG.AutoFarm == true and CONFIG.AutoDodge == true and CONFIG.FarmCloseDodge ~= false
+                    if not downedTgt and CONFIG.AutoFarm == true and CONFIG.AutoDodge == true and CONFIG.FarmCloseDodge ~= false
                         and dist and dist <= clampf(CONFIG.FarmCloseDodgeRange, 4, 24)
                         and not (State.danger and State.danger.activeNow) then
                         local D = State.dodge
@@ -6371,7 +6459,7 @@ local function farmLoop()
                             attackOK = (dist or 99) <= math.max(engage, 9.0) and FN.cameraAlignedTo(pos, root.Position, 0.4)
                         end
                     end
-                    if not attackOK then
+                    if not downedTgt and not attackOK then
                         if posMode == "behind" then
                             State.farm.reason = string.format("Positioning behind %s — %.0f studs", name, dist or 0)
                         elseif posMode == "above" then
@@ -6392,7 +6480,7 @@ local function farmLoop()
                                 State.farm.reason = "Waiting for movement lock"
                             end
                         end
-                    else
+                    elseif not downedTgt then
                         State.farm.reason = string.format("Attacking %s%s (%.0f%% HP)", name, posMode == "behind" and " from behind" or (posMode == "above" and " from above" or ""), thum and (thum.Health / math.max(thum.MaxHealth, 1) * 100) or 0)
                         local weaponReady = FN.ensureWeaponEquipped()
                         local chNow = LocalPlayer.Character
@@ -6468,7 +6556,14 @@ local function pickupLoop()
                 State.pickup.reason = "Waiting for character"
             else
                 State.pickup.lastSkip = ""
-                local prompt, dist = pickupSweep(clampf(CONFIG.PickupRange, 6, 70), false)
+                -- v1.1.56: in a Jujutsu Tech mission also sweep mission LootBags
+                -- (Backpack / pouch / lootboxes) with a wider radius.
+                local inMission = tostring(LocalPlayer:GetAttribute("PhoneState") or "") == "job"
+                    or LocalPlayer:GetAttribute("MissionWith") ~= nil
+                    or (State.mission and State.mission.jtMM ~= nil)
+                local pRadius = clampf(CONFIG.PickupRange, 6, 70)
+                if inMission then pRadius = math.max(pRadius, 46) end
+                local prompt, dist = pickupSweep(pRadius, inMission)
                 if prompt then
                     State.pickup.count = State.pickup.count + 1
                     State.pickup.reason = string.format("Picked up %s (%.0f studs)", State.pickup.lastPrompt, dist or 0)
@@ -7341,8 +7436,22 @@ end
 local function jtTracked(mm)
     if type(mm) ~= "table" then return nil end
     local targets = mm.targets or {}
-    for _, t in ipairs(targets) do if t.tracked then return t end end
-    return targets[1]
+    -- v1.1.56: prefer the tracked target, then mission-relevant kinds. Never
+    -- fall back to a "shop" entry: the MissionMarkers list includes a
+    -- "Shrine — kneel to spend points" shop target; live 11:42 crowd_hospital
+    -- briefly logged it as the tracked target and the follower started toward
+    -- Kagenuma while the fight was at the hospital.
+    local rank = { search = 1, presence = 1, curse = 1, boss = 1, curseuser = 1, onward = 1, hunt = 2, help = 3 }
+    local best, bestRank = nil, 99
+    for _, t in ipairs(targets) do
+        if t.tracked then return t end
+        local k = string.lower(tostring(t.kind or ""))
+        local r = rank[k] or 4
+        if k == "shop" or k == "shrine" then r = 99 end
+        if r < bestRank then best, bestRank = t, r end
+    end
+    if bestRank >= 90 then return nil end
+    return best
 end
 
 -- ────────────────────────────────────────────────────────────────────────────
@@ -7530,6 +7639,81 @@ function FN.JTRoute.recoverInside(root, hum)
     return ok
 end
 
+-- v1.1.56: nearest unlooted mission LootBag prompt (Backpack / pouch / lootbox)
+-- within maxDist. Mission LootBags live in World.Missions.<job>.Loot and carry
+-- model attributes Bag=<kind>, Looted=true/false, For=<MissionWith>, plus the
+-- prompt "Loot" (hold 0.90 s). Uses the prompt cache (strong keys).
+function FN.JTRoute.missionLoot(root, maxDist)
+    if not root then return nil end
+    maxDist = maxDist or 110
+    local mw = LocalPlayer:GetAttribute("MissionWith")
+    local now = os.clock()
+    local M = State.mission
+    local best, bestPos, bestD = nil, nil, math.huge
+    for prompt in pairs(getPromptCache()) do
+        if prompt.Parent and prompt.Enabled and prompt:IsA("ProximityPrompt") then
+            local model = prompt:FindFirstAncestorWhichIsA("Model")
+            local isMissionLoot = false
+            if model and model:GetAttribute("Looted") ~= nil and model:GetAttribute("Bag") ~= nil then
+                local forId = model:GetAttribute("For")
+                if forId == nil or mw == nil or tostring(forId) == tostring(mw) then isMissionLoot = true end
+            else
+                local path = prompt:GetFullName()
+                if path:find("^Workspace%.World%.Missions%.") and (path:find("%.Loot%.") or string.lower(tostring(prompt.Name)):find("loot", 1, true)) then
+                    isMissionLoot = true
+                end
+            end
+            if isMissionLoot and (model == nil or model:GetAttribute("Looted") ~= true) then
+                local skipAt = (M.jtLootSkip and M.jtLootSkip[prompt]) or 0
+                if skipAt <= now then
+                    local pos = promptPos(prompt)
+                    if pos then
+                        local d = (pos - root.Position).Magnitude
+                        if d <= maxDist and d < bestD then best, bestPos, bestD = prompt, pos, d end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestPos, bestD
+end
+
+-- v1.1.56: fallback navigation target when MissionMarkers has no pin (phase
+-- "hunt"/"waiting"): the job's own current-stage curse — Mission=<job> +
+-- MissionStage=<stage> — or a mission CurseUser (MissionTarget/MissionCrowd).
+-- Live 11:47 undercity: tracked=nil while "the Neighbor" (Stage=1, 61 HP) was
+-- alive 452 studs away; the follower used to wait forever for a marker.
+function FN.JTRoute.stageCurse(job, stage)
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if not ents then return nil end
+    local _, root = getChar()
+    local best, bestPos, bestName, bestD = nil, nil, nil, math.huge
+    for _, m in ipairs(ents:GetChildren()) do
+        if m:IsA("Model") and m ~= LocalPlayer.Character then
+            local hum = m:FindFirstChildOfClass("Humanoid")
+            local pos = entityPos(m)
+            if hum and hum.Health > 0 and pos then
+                local mmJob = m:GetAttribute("Mission")
+                local ms = tonumber(m:GetAttribute("MissionStage"))
+                local match = false
+                if mmJob ~= nil and tostring(mmJob) == tostring(job) then
+                    if stage <= 0 or ms == nil or ms == stage then match = true end
+                elseif isMissionEnemy(m) and (stage <= 0 or ms == nil or ms == stage) then
+                    match = true
+                end
+                if match then
+                    local d = root and (pos - root.Position).Magnitude or 0
+                    if d < bestD then
+                        best, bestPos, bestD = m, pos, d
+                        bestName = tostring(m:GetAttribute("CurseName") or m:GetAttribute("CurseUserName") or m:GetAttribute("KaisenName") or m.Name)
+                    end
+                end
+            end
+        end
+    end
+    return best, bestPos, bestName
+end
+
 function FN.JTRoute.computePath(fromPos, goalPos)
     local ok, wps = pcall(function()
         local path = game:GetService("PathfindingService"):CreatePath({
@@ -7666,9 +7850,24 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
         end
         local prompt, part = FN.JTRoute.viaPrompt(via)
         local pFlat = FN.JTRoute.flatDist(root.Position, via.At)
-        M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (%.0f studs)",
-            id, phase, tostring(via.Name), tostring(via.Object), pFlat)
-        local w = FN.JTRoute.walkLeg(via.At, 3.2)
+        local w
+        if sewerJob then
+            M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (%.0f studs)",
+                id, phase, tostring(via.Name), tostring(via.Object), pFlat)
+            w = FN.JTRoute.walkLeg(via.At, 3.2)
+        elseif pFlat <= 3.2 then
+            w = "arrived"
+        else
+            -- v1.1.56: non-sewer maps have no usable navmesh (live 11:48
+            -- undercity "PlazaGuild" → PathfindingService no-path; the follower
+            -- held the lock logging "trying to recover" for minutes). CFrame-step
+            -- to the door like the legacy follower, then fire its prompt.
+            M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (CFrame, %.0f studs)",
+                id, phase, tostring(via.Name), tostring(via.Object), pFlat)
+            stepToward(via.At, 2.6, "jtphone", { face = false, step = 24, delay = 0.06 })
+            State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+            w = "walking"
+        end
         if w == "arrived" then
             prompt, part = FN.JTRoute.viaPrompt(via)
             local pd = part and FN.JTRoute.flatDist(root.Position, part.Position) or math.huge
@@ -7861,6 +8060,10 @@ local function jtPhoneThink(now, callState)
             State.mission.jt = { id = id, startedAt = now }
             State.mission.jtKey = ""
             State.mission.jtRing = 0
+            State.mission.jtLootPrompt = nil
+            State.mission.jtLootSince = 0
+            State.mission.jtLootFireAt = 0
+            State.mission.jtLootSkip = {}
             State.farm.target = nil
             State.farm.missionFighting = false
             log("Jujutsu Tech job active: %s (PhoneState=%s MissionWith=%s)", id, phoneState, tostring(missionWith))
@@ -7900,6 +8103,22 @@ local function jtPhoneThink(now, callState)
             end
             local tpos = tracked and tracked.at
             if not tpos then
+                -- v1.1.56: no marker pin (phase "hunt"/"waiting") — fall back to
+                -- the job's own current-stage curse (Mission=<job> + MissionStage)
+                -- so the character goes and kills it instead of idling forever.
+                local fb, fbPos, fbName = FN.JTRoute.stageCurse(id, tonumber(mm.stage) or 0)
+                if fb and fbPos then
+                    tracked = { kind = "jobcurse", name = fbName or "job curse", at = fbPos }
+                    tpos = fbPos
+                    local fbKey = id .. "|" .. tostring(fbName) .. "|" .. tostring(mm.stage)
+                    if State.mission.jtFbKey ~= fbKey then
+                        State.mission.jtFbKey = fbKey
+                        log("Jujutsu Tech job %s: no pin — hunting the job's own curse %s at (%.0f,%.0f,%.0f)",
+                            id, tostring(fbName or "?"), fbPos.X, fbPos.Y, fbPos.Z)
+                    end
+                end
+            end
+            if not tpos then
                 State.mission.phase = "jt_" .. tostring(mm.phase or "job")
                 State.mission.status = string.format("Jujutsu Tech job %s — %s: waiting for the next marker", id, tostring(mm.phase or "job"))
                 return true
@@ -7921,6 +8140,48 @@ local function jtPhoneThink(now, callState)
             local dFlat = root and FN.JTRoute.flatDist(root.Position, tpos) or math.huge
             local fighting = State.farm and (State.farm.missionFighting or (CONFIG.AutoFarm == true and State.farm.target ~= nil))
             State.mission.phase = "jt_" .. tostring(mm.phase or "job")
+            -- v1.1.56: mission lootboxes — while not fighting, detour to any
+            -- unlooted mission LootBag (Backpack/pouch, prompt "Loot" 0.9 s hold)
+            -- within 110 studs, then fire the Loot prompt. Unreachable bags are
+            -- skipped for 60 s so the follower never stalls on them.
+            if CONFIG.AutoPickup == true and not fighting then
+                local lpPrompt, lpPos, lpDist = FN.JTRoute.missionLoot(root, 110)
+                if lpPrompt and lpPos then
+                    local M = State.mission
+                    if M.jtLootPrompt ~= lpPrompt then
+                        M.jtLootPrompt = lpPrompt
+                        M.jtLootSince = now
+                        M.jtLootFireAt = 0
+                    end
+                    local label = tostring(lpPrompt.ObjectText ~= "" and lpPrompt.ObjectText or lpPrompt.ActionText or lpPrompt.Name)
+                    if (now - (M.jtLootSince or now)) > 14 and (lpDist or 99) > 8 then
+                        if not M.jtLootSkip then M.jtLootSkip = {} end
+                        M.jtLootSkip[lpPrompt] = now + 60
+                        M.jtLootPrompt = nil
+                        log("Mission loot: %s unreachable (%.0f studs) — skipping for 60s", label, lpDist or 0)
+                    else
+                        State.mission.status = string.format("Jujutsu Tech job %s — %s: %s mission loot %s (%.0f studs)",
+                            id, tostring(mm.phase or "job"), ((lpDist or 99) <= 8) and "looting" or "detouring to", label, lpDist or 0)
+                        if (lpDist or 99) <= 8 then
+                            if now >= (M.jtLootFireAt or 0) then
+                                M.jtLootFireAt = now + 2.4
+                                triggerPickupPrompt(lpPrompt)
+                                log("Mission loot: looting %s (%.0f studs)", label, lpDist or 0)
+                            end
+                        else
+                            if FN.JTRoute.isSewerJob(id) then
+                                FN.JTRoute.walkLeg(lpPos, 3.5)
+                            else
+                                stepToward(lpPos, 3.5, "jtphone", { face = false, step = 24, delay = 0.06 })
+                            end
+                        end
+                        State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+                        return true
+                    end
+                else
+                    State.mission.jtLootPrompt = nil
+                end
+            end
             -- v1.1.50: route/sewer missions walk the route (doors + tracked pin)
             -- with PathfindingService while holding the move lock, so Auto-Farm
             -- cannot CFrame-chase from across the map and get rewound.
@@ -7979,6 +8240,10 @@ local function jtPhoneThink(now, callState)
         State.mission.jtRecoverCount = 0
         State.mission.jtNoPathAt = 0
         State.mission.jtMM = nil
+        State.mission.jtLootPrompt = nil
+        State.mission.jtLootSince = 0
+        State.mission.jtLootFireAt = 0
+        State.mission.jtLootSkip = nil
         State.farm.target = nil
         State.farm.missionFighting = false
         releaseMove("jtphone")
@@ -9782,6 +10047,38 @@ function FN.dangerEscapePoint(rec, root, pad)
         local a = i * math.pi * 2 / 16
         addDir(math.cos(a), math.sin(a))
     end
+    -- v1.1.56: "fly only away from other enemies". When stepping out of a red
+    -- zone, also avoid landing on top of / next to OTHER hostile enemies: a
+    -- dodge into them interrupts Grip/Execute and gets us hit again. Prefer
+    -- candidates with >= 8 studs clearance; otherwise take the clearest one.
+    local others = {}
+    do
+        local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+        if ents then
+            for _, m in ipairs(ents:GetChildren()) do
+                if m:IsA("Model") and m ~= LocalPlayer.Character then
+                    local mh = m:FindFirstChildOfClass("Humanoid")
+                    local mp = m:FindFirstChild("HumanoidRootPart")
+                    if mh and mp and mh.Health > 0 and not isPlayerCharacter(m) then
+                        local f = tostring(m:GetAttribute("Faction") or "")
+                        local hostile = f == "Curse" or f == "CurseUser" or m:GetAttribute("Curse") == true
+                            or m:GetAttribute("CurseName") ~= nil or m:GetAttribute("CurseUserName") ~= nil
+                            or (State.farm and State.farm.target == m)
+                        if hostile then others[#others + 1] = mp.Position end
+                    end
+                end
+            end
+        end
+    end
+    local function enemyClearance(px, pz)
+        local bestC = math.huge
+        for _, ep in ipairs(others) do
+            local dx, dz = px - ep.X, pz - ep.Z
+            local dd = math.sqrt(dx * dx + dz * dz)
+            if dd < bestC then bestC = dd end
+        end
+        return bestC
+    end
     local function anyContains(px, pz, extra)
         for _, z2 in ipairs(D.zones) do
             if z2.expireAt and z2.expireAt >= os.clock() - 0.2 and FN.dangerContains(z2, px, pz, pad + (extra or 1.0)) then return true end
@@ -9791,23 +10088,44 @@ function FN.dangerEscapePoint(rec, root, pad)
     local span = rec.kind == "lane" and (tonumber(rec.length) or 0) or (tonumber(rec.radius) or 0)
     local maxDist = clampf(math.max(44, span + pad + 12), 44, 64)
     -- v1.1.16 pass 1: clear of every zone + floor/wall probe.
+    -- v1.1.56: among those, prefer a point away from other enemies.
+    local fallback1 = nil
     for dist = 3, maxDist, 3 do
         for _, d in ipairs(dirs) do
             local px, pz = x + d[1] * dist, z + d[2] * dist
             if not anyContains(px, pz, 1.0) and FN.dangerPointSafe(px, pz, root, pad) then
-                return Vector3.new(px, root.Position.Y, pz), dist, "safe"
+                local clr = enemyClearance(px, pz)
+                if clr >= 8.0 then
+                    return Vector3.new(px, root.Position.Y, pz), dist, "safe"
+                end
+                if not fallback1 or clr > fallback1[3] then
+                    fallback1 = { px, pz, clr, dist }
+                end
             end
         end
     end
     -- pass 2: outside every zone, ignoring wall/floor probes. The step is an
     -- unanchored CFrame and the attach/ritual logic re-seats the character.
+    local fallback2 = nil
     for dist = 3, maxDist, 3 do
         for _, d in ipairs(dirs) do
             local px, pz = x + d[1] * dist, z + d[2] * dist
             if not anyContains(px, pz, 1.0) then
-                return Vector3.new(px, root.Position.Y, pz), dist, "outside"
+                local clr = enemyClearance(px, pz)
+                if clr >= 8.0 then
+                    return Vector3.new(px, root.Position.Y, pz), dist, "outside"
+                end
+                if not fallback2 or clr > fallback2[3] then
+                    fallback2 = { px, pz, clr, dist }
+                end
             end
         end
+    end
+    if fallback1 then
+        return Vector3.new(fallback1[1], root.Position.Y, fallback1[2]), fallback1[4], "safe-near"
+    end
+    if fallback2 then
+        return Vector3.new(fallback2[1], root.Position.Y, fallback2[2]), fallback2[4], "outside-near"
     end
     -- pass 3: overlapping zones — still move; pick the candidate inside the
     -- fewest zones, tie-break by distance from the active footprint's origin.
@@ -9933,6 +10251,14 @@ function FN.dangerTick()
             addParryRecent(string.format("block window: red %s on you (%.0fms)", tostring(active.kind), holdMs))
         end
         P.blockUntil = math.max(P.blockUntil or 0, blockTo)
+    end
+    -- v1.1.56: while the character is in the game's Grip/Execute state (or the
+    -- downed-execute loop is pressing Grip), DO NOT step/fly out of a red zone:
+    -- moving cancels the grip. Block stays armed above so the hit is guarded.
+    if active and (LocalPlayer:GetAttribute("Gripped") == true
+        or (State.farm and (State.farm.executeAttempts or 0) > 0 and State.farm.target ~= nil)) then
+        D.status = "Gripping a downed target — holding still so the grip is not interrupted (Block armed)"
+        return
     end
     if not active then
         D.status = string.format("Watching — %d red zone(s) seen, none on you", D.seen or 0)
@@ -11722,13 +12048,21 @@ function FN.downedExecuteLoop()
                 local downed = t:GetAttribute("KnockedDown") == true or t:GetAttribute("Limp") == true or t:GetAttribute("FistDown") == true
                 if th and th.Health > 0 and downed and th.Health <= 3 and d <= 12 then
                     local now = os.clock()
+                    local playerGripped = LocalPlayer:GetAttribute("Gripped") == true
                     local castPause = State.abilities and State.abilities.pauseAttackUntil and now < State.abilities.pauseAttackUntil
-                    if now >= (State.farm.nextExecuteAt or 0) and not castPause then
+                    if playerGripped then
+                        -- v1.1.56: the game's own grip animation is running —
+                        -- do not press anything or move; let it finish.
+                        State.farm.reason = "Gripping downed target — holding still"
+                    elseif now >= (State.farm.nextExecuteAt or 0) and not castPause then
                         State.farm.nextExecuteAt = now + 0.55
                         State.farm.executeAttempts = (State.farm.executeAttempts or 0) + 1
                         local nm = tostring(t:GetAttribute("CurseUserName") or t.Name)
                         if State.farm.executeAttempts % 2 == 1 then
-                            tapVirtual("Execute", 0.1)
+                            -- v1.1.56: hold Grip a bit longer (0.30 s) — the game's
+                            -- Grip card shows a hold, and 0.1 s taps were often
+                            -- interrupted/cancelled (live 11:42-11:43: 50 s of retries).
+                            tapVirtual("Execute", 0.3)
                             log("Auto-Farm: Execute on downed %s (attempt %d, %.0f studs)", nm, State.farm.executeAttempts, d)
                         else
                             if FN.tapKeyCode then
