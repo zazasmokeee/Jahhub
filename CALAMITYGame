@@ -706,6 +706,19 @@
 --     to clear floor inside the nearest room (the condition the user saw as
 --     "he's outside the map / in the wall").
 --   * jtTravelSegment now detects CFrame rewinds and switches to walk mode.
+--
+-- v1.1.51 (2027-01-01 ~11:35 ET) — user request: "make it so you can adjust
+--   the back attach distance with a slider" + "not just for back attach i
+--   mean for attach in general".
+--   * The whole sticky-attach system is now adjustable in Combat > Attack
+--     setup: "Back attach distance (studs behind target)" — CONFIG.
+--     BackAttachDistance, 1.0-12.0 in 0.1 steps, default 3.2 — and "Above
+--     attach height (studs above target)" — CONFIG.AboveAttachDistance,
+--     5.0-16.0 in 0.5 steps, default 8.0. Both defaults are the previous
+--     hardcoded offsets. They drive the sticky attach hold (attachGoal), the
+--     Auto-Farm/Auto-Mission positioning and the Zen'in ritual positioning.
+--     The behind attack-range check scales with the chosen distance so a
+--     larger offset still attacks from that spot.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -718,7 +731,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.50"
+local APP_VERSION = "1.1.51"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1061,6 +1074,8 @@ local DEFAULT_CONFIG = {
     DangerPad = 5, -- extra margin (studs) around red shapes
     AutoEquipWeapon = true, -- equip/draw a Weapon item before attacking (only used when attack automation runs)
     AttackPosition = "behind", -- default | behind | above
+    BackAttachDistance = 3.2, -- v1.1.51: studs behind the target for the "behind" attach (adjustable in Combat)
+    AboveAttachDistance = 8.0, -- v1.1.51: studs above the target for the "above" attach (adjustable in Combat)
     AutoChargeCE = true, -- safe charge while idle; releases on movement/threat
     AutoChargeForSkills = true, -- v1.1.43: charge CE only when a ready skill is short of its cost
     AutoChargeSafeRadius = 45,
@@ -1344,6 +1359,8 @@ CONFIG.DodgeCooldown = clampf(CONFIG.DodgeCooldown, 0.3, 5)
 CONFIG.FarmCloseDodgeRange = clampf(CONFIG.FarmCloseDodgeRange, 4, 24)
 CONFIG.AutoChargeSafeRadius = clampf(CONFIG.AutoChargeSafeRadius, 10, 150)
 if CONFIG.AttackPosition ~= "behind" and CONFIG.AttackPosition ~= "above" then CONFIG.AttackPosition = "default" end
+CONFIG.BackAttachDistance = clampf(CONFIG.BackAttachDistance, 1.0, 12.0)
+CONFIG.AboveAttachDistance = clampf(CONFIG.AboveAttachDistance, 5.0, 16.0)
 CONFIG.DangerPad = clampf(CONFIG.DangerPad, 2, 14)
 CONFIG.AutoAbilityInterval = clampf(CONFIG.AutoAbilityInterval, 1, 60)
 CONFIG.ChantDelayMs = clampf(CONFIG.ChantDelayMs, 0, 2000)
@@ -3680,7 +3697,7 @@ registerToggle("LastLifeGuard", Combat, {
     })
     State.ui.attackPosDropdown = Combat:Dropdown({
         Title = "Attack positioning",
-        Desc = "Default: walk to the target and swing. Behind: walk behind the target (target's back) so its front hitbox does not reach you, then stay glued there (sticky hold, unanchored). Above: hover overhead, face DOWN at the target (v1.1.13) so overhead attacks actually hit, held in place so you do not fall. Applies to Auto-Farm, Auto-Mission combat and the Zen'in ritual fight.",
+        Desc = "Default: walk to the target and swing. Behind: walk behind the target (target's back) so its front hitbox does not reach you, then stay glued there (sticky hold, unanchored). Above: hover overhead, face DOWN at the target (v1.1.13) so overhead attacks actually hit, held in place so you do not fall. Applies to Auto-Farm, Auto-Mission combat and the Zen'in ritual fight. Behind distance is adjustable with the slider below (v1.1.51).",
         Values = { "Default (closest)", "Behind the target (back attack)", "Above the target (overhead attack)" },
         Value = CONFIG.AttackPosition == "behind" and "Behind the target (back attack)" or (CONFIG.AttackPosition == "above" and "Above the target (overhead attack)" or "Default (closest)"),
         AllowNone = false,
@@ -3693,8 +3710,22 @@ registerToggle("LastLifeGuard", Combat, {
             else setOption("AttackPosition", "default") end
         end,
     })
+Combat:Slider({
+    Title = "Back attach distance (studs behind target)",
+    Desc = "ATTACH DISTANCE — behind mode. How far behind the target's facing the character holds when Attack positioning is 'Behind the target (back attack)'; used by the approach, the sticky behind hold and the Zen'in ritual behind mode. Default 3.2 studs (the old hardcoded value). Larger values keep you further from the boss's front hitbox; the behind attack check scales with this distance.",
+    Step = 0.1,
+    Value = { Min = 1.0, Max = 12.0, Default = clampf(tonumber(CONFIG.BackAttachDistance) or 3.2, 1.0, 12.0) },
+    Callback = function(v) setOption("BackAttachDistance", v) end,
+})
+Combat:Slider({
+    Title = "Above attach height (studs above target)",
+    Desc = "ATTACH DISTANCE — above mode. How high over the target the character holds when Attack positioning is 'Above the target (overhead attack)' — used by the approach, the sticky overhead hold and the Zen'in ritual overhead mode. Default 8.0 studs (the old hardcoded value). Keep it at 5 or higher so overhead M1s still land.",
+    Step = 0.5,
+    Value = { Min = 5.0, Max = 16.0, Default = clampf(tonumber(CONFIG.AboveAttachDistance) or 8.0, 5.0, 16.0) },
+    Callback = function(v) setOption("AboveAttachDistance", v) end,
+})
 
-    Combat:Section({ Title = "Auto abilities (hotbar rotation)", Opened = true })
+Combat:Section({ Title = "Auto abilities (hotbar rotation)", Opened = true })
     State.ui.abilityStatus = Combat:Paragraph({ Title = "Ability rotation", Desc = "Auto abilities are OFF." })
     registerToggle("AutoAbilities", Combat, {
         Title = "Auto-use hotbar abilities in combat",
@@ -5951,7 +5982,8 @@ local selectMissionAutoTarget = nil
 
 local function attachGoal(mode, target, tpos)
     if mode == "above" then
-        return Vector3.new(tpos.X, tpos.Y + 8.0, tpos.Z)
+        local up = clampf(tonumber(CONFIG.AboveAttachDistance) or 8.0, 5.0, 16.0)
+        return Vector3.new(tpos.X, tpos.Y + up, tpos.Z)
     elseif mode == "behind" then
         local hrp = target:FindFirstChild("HumanoidRootPart")
         local lv = hrp and hrp.CFrame.LookVector or nil
@@ -5959,10 +5991,11 @@ local function attachGoal(mode, target, tpos)
             local okp, pivot = pcall(function() return target:GetPivot().LookVector end)
             lv = okp and pivot or Vector3.new(1, 0, 0)
         end
-        local fx, fz = lv.X, lv.Z
-        local fm = math.sqrt(fx * fx + fz * fz)
-        if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
-        return Vector3.new(tpos.X - fx * 3.2, tpos.Y, tpos.Z - fz * 3.2)
+    local fx, fz = lv.X, lv.Z
+    local fm = math.sqrt(fx * fx + fz * fz)
+    if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
+    local back = clampf(tonumber(CONFIG.BackAttachDistance) or 3.2, 1.0, 12.0)
+    return Vector3.new(tpos.X - fx * back, tpos.Y, tpos.Z - fz * back)
     end
     return nil
 end
@@ -6167,20 +6200,22 @@ local function farmLoop()
                     if posMode == "behind" and pos then
                         local hrp = target:FindFirstChild("HumanoidRootPart")
                         local lv = hrp and hrp.CFrame.LookVector or target:GetPivot().LookVector
-                        local fx, fz = lv.X, lv.Z
-                        local fm = math.sqrt(fx * fx + fz * fz)
-                        if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
-                        goal = Vector3.new(pos.X - fx * 3.2, pos.Y, pos.Z - fz * 3.2)
-                        goalStop = 2.0
-                        local gd = (root.Position - goal).Magnitude
-                        local behind = ((root.Position.X - pos.X) * fx + (root.Position.Z - pos.Z) * fz) < -0.5
-                        local fallback = (now - (State.farm.positionSince or now)) > 3.5
-                        attackOK = (((gd <= 2.8 and behind) or fallback) and (dist or 99) <= 11)
-                    elseif posMode == "above" and pos then
-                        goal = Vector3.new(pos.X, pos.Y + 8.0, pos.Z)
-                        goalStop = 1.5
-                        local horiz = math.sqrt((root.Position.X - pos.X) ^ 2 + (root.Position.Z - pos.Z) ^ 2)
-                        attackOK = (root.Position.Y - pos.Y) >= 4.5 and horiz <= 4.5 and (dist or 99) <= 11
+        local fx, fz = lv.X, lv.Z
+        local fm = math.sqrt(fx * fx + fz * fz)
+        if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
+        local back = clampf(tonumber(CONFIG.BackAttachDistance) or 3.2, 1.0, 12.0)
+        goal = Vector3.new(pos.X - fx * back, pos.Y, pos.Z - fz * back)
+        goalStop = 2.0
+        local gd = (root.Position - goal).Magnitude
+        local behind = ((root.Position.X - pos.X) * fx + (root.Position.Z - pos.Z) * fz) < -0.5
+        local fallback = (now - (State.farm.positionSince or now)) > 3.5
+        attackOK = (((gd <= 2.8 and behind) or fallback) and (dist or 99) <= math.max(11, back + 3.0))
+        elseif posMode == "above" and pos then
+            local up = clampf(tonumber(CONFIG.AboveAttachDistance) or 8.0, 5.0, 16.0)
+            goal = Vector3.new(pos.X, pos.Y + up, pos.Z)
+            goalStop = 1.5
+            local horiz = math.sqrt((root.Position.X - pos.X) ^ 2 + (root.Position.Z - pos.Z) ^ 2)
+            attackOK = (root.Position.Y - pos.Y) >= 4.5 and horiz <= 4.5 and (dist or 99) <= 11
                     end
                     -- Default: approach from the camera's forward side (camera read only)
                     -- so the target is in the existing view and M1s actually land.
@@ -7555,6 +7590,33 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
     return false
 end
 
+-- v1.1.51: a "living" auto-kill pick (e.g. a mission CurseUser boss shown as
+-- "<name> · alive") must not linger after its mission and block Auto-Farm on
+-- the next job. Live 11:23: after cu_sewer ended, the Tatsuya Hayami pick made
+-- Auto-Farm wait for a boss that was gone while the next JT school job ran.
+-- Clear the pick when no living entity with that display name exists.
+function FN.clearStaleLivingPick(why)
+    local raw = trim(tostring(CONFIG.FarmPick or ""))
+    if raw == "" or raw:sub(-8) ~= " · alive" then return false end
+    local name = raw:sub(1, -9)
+    local alive = false
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if ents then
+        for _, m in ipairs(ents:GetChildren()) do
+            if m:IsA("Model") and isBossCandidate(m) and bossDisplayOf(m) == name then
+                alive = true
+                break
+            end
+        end
+    end
+    if alive then return false end
+    setOption("FarmPick", "")
+    local dd = State.ui and State.ui.farmPickDropdown
+    if dd and dd.Set then pcall(function() dd:Set("Auto (nearest)") end) end
+    log("Auto-kill target: cleared stale '%s'%s — back to Auto (nearest)", raw, why and (" " .. tostring(why)) or "")
+    return true
+end
+
 -- Short CFrame-step travel segment (max ~1 s) so Auto-Farm can interleave and
 -- take over the moment a mission curse/curse user comes into range.
 local function jtTravelSegment(goalFn, stopDist, budget)
@@ -7617,6 +7679,7 @@ local function jtPhoneThink(now, callState)
             State.mission.jtKey = ""
             State.mission.jtRing = 0
             log("Jujutsu Tech job active: %s (PhoneState=%s MissionWith=%s)", id, phoneState, tostring(missionWith))
+            FN.clearStaleLivingPick("when the job started")
         end
         if phoneState == "job" and missionWith == nil and not (mm and mm.on) then
             -- Not in the mission world yet: walk into the mission limo to board.
@@ -7720,6 +7783,7 @@ local function jtPhoneThink(now, callState)
         log("Jujutsu Tech job ended: %s (%.0fs) — Lv %s exp %s/%s CP %s Yen %s", tostring(done.id), now - (done.startedAt or now),
             tostring(LocalPlayer:GetAttribute("Level")), tostring(LocalPlayer:GetAttribute("Exp")), tostring(LocalPlayer:GetAttribute("ExpNext")),
             tostring(LocalPlayer:GetAttribute("CursePoints")), tostring(LocalPlayer:GetAttribute("Yen")))
+        FN.clearStaleLivingPick("after the job ended")
         State.mission.nextJtClockAt = now + 8
         State.mission.status = string.format("Jujutsu Tech job ended: %s — next Clock In in 8s", tostring(done.id))
         return true
@@ -9974,20 +10038,22 @@ function FN.ritualLoop()
                     if posMode == "behind" and aimPos and target then
                         local hrp = target:FindFirstChild("HumanoidRootPart")
                         local lv = hrp and hrp.CFrame.LookVector or target:GetPivot().LookVector
-                        local fx, fz = lv.X, lv.Z
-                        local fm = math.sqrt(fx * fx + fz * fz)
-                        if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
-                        goal = Vector3.new(aimPos.X - fx * 3.2, aimPos.Y, aimPos.Z - fz * 3.2)
-                        goalStop = 2.0
-                        local gd = (root.Position - goal).Magnitude
-                        local behind = ((root.Position.X - aimPos.X) * fx + (root.Position.Z - aimPos.Z) * fz) < -0.5
-                        local fallback = (now - (R.positionSince or now)) > 3.5
-                        attackOK = (((gd <= 2.8 and behind) or fallback) and tdist <= 11)
-                    elseif posMode == "above" and aimPos then
-                        goal = Vector3.new(aimPos.X, aimPos.Y + 8.0, aimPos.Z)
-                        goalStop = 1.5
-                        local horiz = math.sqrt((root.Position.X - aimPos.X) ^ 2 + (root.Position.Z - aimPos.Z) ^ 2)
-                        attackOK = (root.Position.Y - aimPos.Y) >= 4.5 and horiz <= 4.5 and tdist <= 11
+        local fx, fz = lv.X, lv.Z
+        local fm = math.sqrt(fx * fx + fz * fz)
+        if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
+        local back = clampf(tonumber(CONFIG.BackAttachDistance) or 3.2, 1.0, 12.0)
+        goal = Vector3.new(aimPos.X - fx * back, aimPos.Y, aimPos.Z - fz * back)
+        goalStop = 2.0
+        local gd = (root.Position - goal).Magnitude
+        local behind = ((root.Position.X - aimPos.X) * fx + (root.Position.Z - aimPos.Z) * fz) < -0.5
+        local fallback = (now - (R.positionSince or now)) > 3.5
+        attackOK = (((gd <= 2.8 and behind) or fallback) and tdist <= math.max(11, back + 3.0))
+        elseif posMode == "above" and aimPos then
+            local up = clampf(tonumber(CONFIG.AboveAttachDistance) or 8.0, 5.0, 16.0)
+            goal = Vector3.new(aimPos.X, aimPos.Y + up, aimPos.Z)
+            goalStop = 1.5
+            local horiz = math.sqrt((root.Position.X - aimPos.X) ^ 2 + (root.Position.Z - aimPos.Z) ^ 2)
+            attackOK = (root.Position.Y - aimPos.Y) >= 4.5 and horiz <= 4.5 and tdist <= 11
                     end
                     -- Default: move to the camera-facing side of the prime (camera read
                     -- only) so its M1s travel toward the target without aiming the camera.
