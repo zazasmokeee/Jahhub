@@ -966,6 +966,20 @@
 --   JTRoute.walk now hands control back to Auto-Farm whenever a live, non-downed
 --   curse is within 24 studs of the character, then resumes travel once clear.
 --   This also protects escort allies during every map's walking phase.
+--
+-- v1.1.76 (2027-01-01 ~13:50 ET) — live 13:41, new character's first Grade 3
+--   vouch step: Auto-Vouch walked only while Auto-Farm/Auto-Mission were
+--   manually paused because runTo("guide") returned "guide paused" whenever
+--   they were ON (the default). It also ignored the game's named vouch NPC
+--   (GuideNext names it in PinName, not Who), overrode it with a nearest-NPC
+--   guess, and then fell back to the nearest talk prompt — the generic Story
+--   hub — so the real Kaisen vouch dialogue never opened. Auto-Vouch now:
+--   * drives the guide walk with Auto-Farm/Auto-Mission still ON (they pause
+--     themselves for the vouch errand);
+--   * honours PinName as the named NPC instead of picking its own;
+--   * finds that Kaisen NPC's Greet prompt by the entity's KaisenName
+--     attribute (the prompt path/ObjectText never contains the name) and
+--     prefers talk prompts at the guide pin over nearer generic NPCs.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -978,7 +992,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.75"
+local APP_VERSION = "1.1.76"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2883,7 +2897,14 @@ local function runTo(goalFn, stopDist, timeout, owner)
         -- stepping until its 8-9s timeout even after automation was turned OFF.
         if owner == "mission" and not CONFIG.AutoMission then releaseMove(owner) return false, "mission off" end
         if owner == "farm" and not CONFIG.AutoFarm then releaseMove(owner) return false, "farm off" end
-        if owner == "guide" and (not CONFIG.AutoGuide or CONFIG.AutoMission or CONFIG.AutoFarm or CONFIG.UnderMapHover) then
+        -- v1.1.76: Auto-Vouch drives the same guide walk while Auto-Farm and
+        -- Auto-Mission stay ON (they pause themselves via vouchStepActive()).
+        -- Without this exemption runTo returned "guide paused" on the first
+        -- step, so AutoVouch could only walk while the user had paused farming.
+        local vouchDrive = State.guide and State.guide.vouchActive == true and CONFIG.AutoVouch == true
+        if owner == "guide" and ((not CONFIG.AutoGuide and not vouchDrive)
+            or (not vouchDrive and (CONFIG.AutoMission or CONFIG.AutoFarm))
+            or CONFIG.UnderMapHover) then
             releaseMove(owner) return false, "guide paused"
         end
         -- Auto-Mission's combat loop has a live target; yield the move lock so
@@ -12024,9 +12045,52 @@ function FN.guideFindTalkPrompt(rootPos, entry, pin)
     if not rootPos then return nil, math.huge end
     local who = type(entry) == "table" and tostring(entry.Who or "") or ""
     local id = type(entry) == "table" and tostring(entry.Id or "") or ""
+    -- v1.1.76: the game's vouch GuideNext entries carry the NPC name in
+    -- PinName (e.g. "Hana Ito"), not Who. Without this the lookup fell back to
+    -- the nearest talk prompt, which was the generic Story hub NPC — so the
+    -- vouch dialogue never opened and the hub cycled through random NPCs.
+    if who == "" and type(entry) == "table" and type(entry.PinName) == "string" then
+        who = entry.PinName
+    end
     if who ~= "" then
         local p, dd = findPromptByPath(who, 26, rootPos)
         if p then return p, dd end
+        -- v1.1.76: Kaisen NPC prompts don't put the NPC's name in their path
+        -- (<entity>.HumanoidRootPart.KaisenGreet, ObjectText is the generic
+        -- role). Match the entity's KaisenName attribute and take its Greet
+        -- prompt instead; prefer whichever matching prompt is closest to the
+        -- guide pin.
+        local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+        if ents then
+            local bestPrompt, bestScore = nil, math.huge
+            for _, m in ipairs(ents:GetChildren()) do
+                if m:IsA("Model") then
+                    local kn = tostring(m:GetAttribute("KaisenName") or "")
+                    if kn ~= "" and (kn == who or kn:find(who, 1, true) ~= nil or who:find(kn, 1, true) ~= nil) then
+                        for _, d in ipairs(m:GetDescendants()) do
+                            if d:IsA("ProximityPrompt") and d.Enabled then
+                                local isGreet = d.Name == "KaisenGreet" or d:GetAttribute("KaisenPrompt") == true
+                                    or string.lower(tostring(d.ActionText or "")):find("greet", 1, true) ~= nil
+                                    or string.lower(tostring(d.ActionText or "")):find("talk", 1, true) ~= nil
+                                local pp = isGreet and promptPos(d) or nil
+                                if pp then
+                                    local pd = (pp - rootPos).Magnitude
+                                    local pinD = pin and (pp - pin).Magnitude or pd
+                                    local score = pd + pinD * 2
+                                    if pd <= 30 and score < bestScore then
+                                        bestPrompt, bestScore = d, score
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if bestPrompt then
+                local pp = promptPos(bestPrompt)
+                return bestPrompt, (pp and (pp - rootPos).Magnitude or math.huge)
+            end
+        end
     end
     if id == "standing_ct" or string.lower(tostring(entry.Text or "")):find("kagemura", 1, true) then
         local p, dd = findKagemuraPrompt(rootPos)
@@ -12051,10 +12115,22 @@ function FN.guideFindTalkPrompt(rootPos, entry, pin)
                 local pos = promptPos(prompt)
                 if pos then
                     local d = (pos - rootPos).Magnitude
-                    if d <= 26 and d < bestD then best, bestD = prompt, d end
+                    -- v1.1.76: when the guide supplies a pin, prefer the talk
+                    -- prompt at that pin over whichever NPC happens to be
+                    -- closest to us (the generic Story hub stood next to the
+                    -- vouch NPCs and kept stealing the interaction).
+                    local pinD = pin and (pos - pin).Magnitude or 0
+                    local score = pin and (pinD * 2 + d * 0.25) or d
+                    if d <= 26 and (not pin or pinD <= 14) and score < bestD then
+                        best, bestD = prompt, score
+                    end
                 end
             end
         end
+    end
+    if best then
+        local pp = promptPos(best)
+        return best, (pp and (pp - rootPos).Magnitude or bestD)
     end
     return best, bestD
 end
@@ -12202,7 +12278,15 @@ function FN.guideLoop()
             releaseMove("guide")
         else
             local entry, pin = peek, peekPin
-            if vouchMode and entry and (not pin or not (type(entry.Who) == "string" and entry.Who ~= "")) then
+            local whoName = ""
+            if type(entry) == "table" then
+                if type(entry.Who) == "string" and entry.Who ~= "" then whoName = entry.Who
+                elseif type(entry.PinName) == "string" and entry.PinName ~= "" then whoName = entry.PinName end
+            end
+            -- v1.1.76: the game names the vouch NPC in PinName; only fall back
+            -- to picking our own nearest Grade 2+ sorcerer for a genuinely
+            -- generic "Get a vouch" step with no named NPC or pin.
+            if vouchMode and entry and (not pin or whoName == "") then
                 -- Generic "Get a vouch" step with no pinned NPC: pick the
                 -- nearest Grade 2+ Kaisen sorcerer ourselves.
                 local _, root = getChar()
