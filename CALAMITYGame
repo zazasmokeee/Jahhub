@@ -980,6 +980,16 @@
 --   * finds that Kaisen NPC's Greet prompt by the entity's KaisenName
 --     attribute (the prompt path/ObjectText never contains the name) and
 --     prefers talk prompts at the guide pin over nearer generic NPCs.
+--
+-- v1.1.77 (2027-01-01 ~14:00 ET) — fresh-character shrine gate: after the new
+--   character's first job, the game ignored every Clock In because GuideNext
+--   only offered "Kneel at a shrine"; AutoGuide's walk was paused while
+--   AutoFarm/AutoMission were ON, so it never knelt. The guide now drives that
+--   errand itself between jobs: Auto-Farm/Auto-Mission and Clock In hold while
+--   a shrine step is active, guideLoop walks to the guide pin, steps into the
+--   Kneel prompt's reach and fires it (alternating fireproximityprompt and
+--   InputHoldBegin/End). Then Auto-Vouch takes over if the game offers the
+--   vouch step next.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -992,7 +1002,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.76"
+local APP_VERSION = "1.1.77"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2901,7 +2911,9 @@ local function runTo(goalFn, stopDist, timeout, owner)
         -- Auto-Mission stay ON (they pause themselves via vouchStepActive()).
         -- Without this exemption runTo returned "guide paused" on the first
         -- step, so AutoVouch could only walk while the user had paused farming.
-        local vouchDrive = State.guide and State.guide.vouchActive == true and CONFIG.AutoVouch == true
+        local vouchDrive = State.guide ~= nil and (
+            (State.guide.vouchActive == true and CONFIG.AutoVouch == true)
+            or State.guide.shrineActive == true)
         if owner == "guide" and ((not CONFIG.AutoGuide and not vouchDrive)
             or (not vouchDrive and (CONFIG.AutoMission or CONFIG.AutoFarm))
             or CONFIG.UnderMapHover) then
@@ -6557,7 +6569,8 @@ local function farmLoop()
         -- v1.1.54: let the Auto-Vouch errand run without Auto-Farm chasing
         -- curses / gluing the character while Auto-Vouch walks to the sorcerer.
         local vouchPause = active and CONFIG.AutoVouch == true and FN.vouchStepActive()
-        if not active or ritualPause or vouchPause or playerDowned or healPause then
+        local shrinePause = active and FN.shrineStepActive()
+        if not active or ritualPause or vouchPause or shrinePause or playerDowned or healPause then
             State.farm.target = nil
             State.farm.missionFighting = false
             if playerDowned then
@@ -6568,6 +6581,8 @@ local function farmLoop()
                 State.farm.reason = "LAST LIFE — Auto-Farm blocked (LastLifeGuard; defence only)"
             elseif vouchPause then
                 State.farm.reason = "Paused: Auto-Vouch errand (getting a grade vouch)"
+            elseif shrinePause then
+                State.farm.reason = "Paused: guide shrine step (kneeling at the shrine)"
             else
                 State.farm.reason = ritualPause and "Paused: Ten Shadows ritual" or "Off"
             end
@@ -9153,6 +9168,12 @@ local function jtPhoneThink(now, callState)
             State.mission.status = "Jujutsu Tech phone: holding Clock In — Auto-Vouch is getting a grade vouch first"
             return true
         end
+        -- v1.1.77: a fresh character's guide blocks job calls until the first
+        -- shrine kneel; hold Clock In while the guide errand runs.
+        if FN.shrineStepActive() then
+            State.mission.status = "Jujutsu Tech phone: holding Clock In — the guide wants a shrine kneel first"
+            return true
+        end
         -- v1.1.74: while the Watch wants us, waiting 55 s in town gets us
         -- attacked; skip the grade wait and let Clock In take us out of town.
         local wantedNow = LocalPlayer:GetAttribute("WatchWanted") == true
@@ -9220,6 +9241,12 @@ local function missionThink()
     if CONFIG.AutoVouch == true and FN.vouchStepActive() then
         State.mission.phase = "auto_vouch"
         State.mission.status = "Auto-Vouch: getting a grade vouch first (Auto-Mission paused)"
+        releaseMove("mission")
+        return true
+    end
+    if FN.shrineStepActive() then
+        State.mission.phase = "guide_shrine"
+        State.mission.status = "Guide: kneeling at the shrine first (Auto-Mission paused)"
         releaseMove("mission")
         return true
     end
@@ -11928,6 +11955,67 @@ function FN.vouchStepActive()
     return FN.findGradeVoucher(root.Position) ~= nil
 end
 
+-- v1.1.77: fresh-character shrine gate. A brand-new sorcerer's GuideNext blocks
+-- job calls until they kneel at a shrine ("Kneel at a shrine", Icon=shrine,
+-- pin at Shrine.KneelOf). Live 13:37-13:41 the new character's first job ended
+-- and the game silently ignored every Clock In while only that step remained;
+-- AutoGuide's walk was paused because AutoFarm/AutoMission were ON, so it never
+-- knelt on its own. Treat the shrine step as an actionable errand between jobs,
+-- walk to the pin, and fire the nearby Kneel prompt (then Auto-Vouch takes over
+-- if the game offers the vouch step next).
+function FN.guideEntryIsShrine(entry)
+    if type(entry) ~= "table" then return false end
+    local id = string.lower(tostring(entry.Id or ""))
+    local icon = string.lower(tostring(entry.Icon or ""))
+    local text = string.lower(tostring(entry.Text or "") .. " " .. tostring(entry.Sub or ""))
+    if id == "shrine" or id == "firstshrine" or id == "curseshrine" then return true end
+    if icon == "shrine" then return true end
+    return text:find("kneel at", 1, true) ~= nil
+end
+
+function FN.shrineStepActive()
+    if CONFIG.AutoGuide ~= true and CONFIG.AutoMission ~= true and CONFIG.AutoFarm ~= true then return false end
+    if LocalPlayer:GetAttribute("InTengen") == true then return false end
+    if LocalPlayer:GetAttribute("Kneeling") ~= nil then return false end
+    if (tonumber(LocalPlayer:GetAttribute("Lives")) or 3) <= 0 then return false end
+    local phoneState = tostring(LocalPlayer:GetAttribute("PhoneState") or "off")
+    if phoneState == "job" or phoneState == "waiting" or phoneState == "call" then return false end
+    if LocalPlayer:GetAttribute("MissionWith") ~= nil then return false end
+    if State.mission.jt and State.mission.jt.id then return false end
+    if State.retreat and State.retreat.active then return false end
+    local entry = FN.guideCurrentEntry()
+    if not FN.guideEntryIsShrine(entry) then return false end
+    local pt = entry.Pin
+    if type(pt) == "table" then
+        local x, y, z = tonumber(pt[1]), tonumber(pt[2]), tonumber(pt[3])
+        if x and y and z then return true end
+    end
+    return false
+end
+
+function FN.findShrineKneelPrompt(pin)
+    if typeof(pin) ~= "Vector3" then return nil, nil end
+    local best, bestPos, bestD = nil, nil, math.huge
+    local map = workspace:FindFirstChild("Map")
+    local root = map and map:FindFirstChild("Setup")
+    root = root and root:FindFirstChild("Shrines")
+    if root then
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then
+                local act = string.lower(tostring(d.ActionText or ""))
+                if d.Name == "Kneel" or act:find("kneel", 1, true) then
+                    local pp = promptPos(d)
+                    if pp then
+                        local pd = (pp - pin).Magnitude
+                        if pd <= 20 and pd < bestD then best, bestPos, bestD = d, pp, pd end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestPos
+end
+
 -- v1.1.70: true when the character has met the level + Grade EXP requirement
 -- for the next grade (or the server already published a GradeTrial pin). The
 -- game takes ~45 s after a job ends to update GuideNext to the assessment / vouch
@@ -12264,13 +12352,16 @@ function FN.guideLoop()
             and (peekId == "vouch" or peekId == "vouchwho" or peekWords:find("vouch", 1, true) ~= nil)
             and FN.vouchStepActive()
         G.vouchActive = vouchMode == true
-        if not CONFIG.AutoGuide and not vouchMode then
+        -- v1.1.77: fresh-character shrine gate errand (kneel at the pinned shrine).
+        local shrineMode = FN.shrineStepActive()
+        G.shrineActive = shrineMode == true
+        if not CONFIG.AutoGuide and not vouchMode and not shrineMode then
             if T.active then pcall(FN.tapKeyCode, Enum.KeyCode.Q, 0.07) end
             T.active = false
             T.entryId = ""
             G.status = "Off" .. (CONFIG.AutoVouch == true and " (Auto-Vouch watching GuideNext)" or "")
             releaseMove("guide")
-        elseif (CONFIG.AutoMission or CONFIG.AutoFarm) and not vouchMode then
+        elseif (CONFIG.AutoMission or CONFIG.AutoFarm) and not vouchMode and not shrineMode then
             G.status = "Paused: Auto-Mission/Auto-Farm is active (guide walking yields the move lock)"
             releaseMove("guide")
         elseif CONFIG.UnderMapHover or State.hover.active or State.hover.returning then
@@ -12307,6 +12398,8 @@ function FN.guideLoop()
                 T.lastText = ""
                 T.lastGui = nil
                 T.debtLogged = false
+                G.shrineAttempts = 0
+                G.shrineFireAt = 0
             end
             if not entry then
                 G.status = "No GuideNext step right now — waiting for the game to offer one."
@@ -12338,7 +12431,36 @@ function FN.guideLoop()
                         local kind = tostring(entry.PinKind or "")
                         local talkStep = kind == "talk" or (type(entry.Who) == "string" and entry.Who ~= "")
                             or tostring(entry.Icon or "") == "offer" or id == "standing_ct"
-                        if talkStep then
+                        if shrineMode then
+                            -- v1.1.77: kneel at the shrine the guide points at.
+                            local prompt, ppos = FN.findShrineKneelPrompt(pin)
+                            if prompt and ppos then
+                                local maxD = tonumber(prompt.MaxActivationDistance) or 10
+                                local pd = (ppos - root.Position).Magnitude
+                                if pd > maxD - 1.2 then
+                                    local okA = runTo(ppos + Vector3.new(0, 2.5, 0), math.max(2.5, maxD - 2.5), 4, "guide")
+                                    G.status = string.format("At shrine: stepping into reach (%.1f studs, max %s, ok=%s)", pd, tostring(maxD), tostring(okA))
+                                elseif now - (G.shrineFireAt or 0) >= 2.0 then
+                                    G.shrineFireAt = now
+                                    G.shrineAttempts = (G.shrineAttempts or 0) + 1
+                                    releaseMove("guide")
+                                    facePosition(ppos)
+                                    if G.shrineAttempts % 2 == 0 then
+                                        pcall(function() prompt:InputHoldBegin() end)
+                                        task.wait(0.12)
+                                        pcall(function() prompt:InputHoldEnd() end)
+                                    else
+                                        pcall(function() firePromptHelper(prompt) end)
+                                    end
+                                    log("Guide shrine: fired 'Kneel' at the guide shrine (attempt %d, %.1f studs, max %s)", G.shrineAttempts, pd, tostring(maxD))
+                                    G.status = string.format("At shrine: knelt (attempt %d) — waiting for the guide to advance", G.shrineAttempts)
+                                else
+                                    G.status = "At shrine: waiting for the Kneel to register"
+                                end
+                            else
+                                G.status = string.format("At shrine pin: no Kneel prompt within 20 studs (%.0f studs from pin) — navigation only", d)
+                            end
+                        elseif talkStep then
                             local jobNow = lp:GetAttribute("UnderworldJob")
                             local kageStep = id == "standing_ct" or (type(pin) == "Vector3" and (pin - KAGEMURA_PIN).Magnitude <= 25)
                             local boardNow = kageStep and FN.getCTBoard and FN.getCTBoard() or nil
