@@ -873,6 +873,13 @@
 --   nearest area in the next allowed stage zone — undercity → the vault), and
 --   findDoorForCurse(nil) selects an allowed-zone entry even when its twin exit
 --   door has been streamed out (FreightLift → "The freight lift").
+--
+-- v1.1.66 (2027-01-01 ~12:25 ET) — live 12:17: at the boss phase the game also
+--   removed the zone-4 room boxes from MissionKit.Areas (only zones 2/3 remain),
+--   so allowedAreaTarget found no vault target and the follower still idled.
+--   MissionKit.Zones survives with the coarse per-zone markers (Vault at
+--   (3921,-42,3811), Zone=4); allowedAreaTarget now uses Zones as a per-zone
+--   fallback whenever fine-grained Areas for a zone have been streamed out.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -885,7 +892,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.65"
+local APP_VERSION = "1.1.66"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7831,13 +7838,18 @@ function FN.JTRoute.allowedAreaTarget(job, stage)
         end
     end
     if next(allowed) == nil then return nil end
-    local areas = {}
+    -- Areas are small, precise rooms; MissionKit.Zones holds one coarse marker
+    -- per zone. At boss phase the game removes the zone-4 Areas (vault) from the
+    -- Areas folder, but Zones.Vault remains — use Zones per-zone as a fallback.
+    local areas, haveAreaZone = {}, {}
     local locs = workspace:FindFirstChild("Locations")
     if locs then
         for _, loc in ipairs(locs:GetChildren()) do
             local mk = loc:FindFirstChild("MissionKit")
             local ar = mk and mk:FindFirstChild("Areas")
-            if ar and #ar:GetChildren() > 0 then
+            local zf = mk and mk:FindFirstChild("Zones")
+            local added = 0
+            if ar then
                 for _, a in ipairs(ar:GetChildren()) do
                     if a:IsA("BasePart") then
                         local zn = tonumber(a:GetAttribute("Zone")) or 0
@@ -7846,11 +7858,29 @@ function FN.JTRoute.allowedAreaTarget(job, stage)
                                 part = a, zone = zn,
                                 name = tostring(a:GetAttribute("Name") or a.Name),
                             }
+                            haveAreaZone[zn] = true
+                            added = added + 1
                         end
                     end
                 end
-                if #areas > 0 then break end
             end
+            if zf then
+                for _, z in ipairs(zf:GetChildren()) do
+                    if z:IsA("BasePart") then
+                        local zn = tonumber(z:GetAttribute("Zone")) or 0
+                        if allowed[zn] and not haveAreaZone[zn] then
+                            areas[#areas + 1] = {
+                                part = z, zone = zn,
+                                name = tostring(z:GetAttribute("Name") or z.Name),
+                                coarse = true,
+                            }
+                            haveAreaZone[zn] = true
+                            added = added + 1
+                        end
+                    end
+                end
+            end
+            if added > 0 then break end
         end
     end
     if #areas == 0 then return nil end
