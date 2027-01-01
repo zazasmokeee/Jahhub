@@ -926,6 +926,14 @@
 --   never treats an escort "Get up / Help up" prompt as loot. Escort context is
 --   now detected even before ally/exit targets appear, targets a wounded ally
 --   (enabled Get up prompt) and leads to the exit once he is up.
+--
+-- v1.1.71 (2027-01-01 ~13:08 ET) — live 13:04: GuideNext had
+--   [shrine (pinned), assess ("Clock in for your assessment"), shop_mend].
+--   guideCurrentEntry preferred any pinned entry, returned shrine, so
+--   vouchStepActive/Clock In never saw assess and waited out the 55 s grace.
+--   Grade-trial steps now have priority over ordinary pins:
+--   vouchwho > vouch > assess > assesswait. This also fixes Auto-Vouch when a
+--   generic "Get a vouch" entry coexists with the shrine/shop pins.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -938,7 +946,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.70"
+local APP_VERSION = "1.1.71"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -11700,6 +11708,30 @@ function FN.guideCurrentEntry()
         local kind = tostring(e.PinKind or "")
         return kind == "talk" or (type(e.Who) == "string" and e.Who ~= "") or tostring(e.Icon or "") == "offer"
     end
+    -- v1.1.71: grade-trial / vouch steps must outrank ordinary pinned guide
+    -- entries. Live 13:04 GuideNext was [shrine, assess, shop_mend]; picking the
+    -- first pinned entry returned shrine and hid the assessment from Clock In
+    -- and Auto-Vouch. Priority: specific vouch NPC → generic vouch → assessment
+    -- → waiting for assessment.
+    local trialPriority = { vouchwho = 1, vouch = 2, assess = 3, assesswait = 4 }
+    local bestTrial, bestTrialRank, bestTrialPin = nil, 99, nil
+    for _, entry in ipairs(list) do
+        if type(entry) == "table" then
+            local id = string.lower(tostring(entry.Id or ""))
+            local rank = trialPriority[id]
+            if rank and rank < bestTrialRank then
+                bestTrial, bestTrialRank = entry, rank
+                local pt = entry.Pin
+                local pin = nil
+                if type(pt) == "table" then
+                    local x, y, z = tonumber(pt[1]), tonumber(pt[2]), tonumber(pt[3])
+                    if x and y and z then pin = Vector3.new(x, y, z) end
+                end
+                bestTrialPin = pin
+            end
+        end
+    end
+    if bestTrial then return bestTrial, bestTrialPin end
     for _, entry in ipairs(list) do
         if type(entry) == "table" and not alreadyAccepted(entry) then
             if not firstAny then firstAny = entry end
