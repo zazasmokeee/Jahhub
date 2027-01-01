@@ -1081,6 +1081,18 @@
 --   Humanoid:MoveTo walking. If the game rewinds the CFrame steps (stuck
 --   climbs while a path is active), that path falls back to Humanoid walking.
 --   Maps with no navmesh keep using the legacy CFrame travel follower.
+--
+-- v1.1.89 (2027-01-01 ~15:00 ET) — user reports: "remove auto interact ... make
+--   it so it only interacts with those and only once cause it might go in the
+--   door go out multiple times" and "it be taking too long to back attach".
+--   * Auto-Pickup (isPromptWhitelisted / missionPromptAllowed) now excludes
+--     mission doors (*.Doors.*, ActionText Go in/out/through/up/down) and body
+--     lift prompts (BodyPrompt/BodyLift/"Lift"); it only fires real loot.
+--   * Mission body lifts are a dedicated one-shot (JTRoute.tryMissionBodyLift,
+--     3 s cooldown, never while carrying) when the tracked target is the body.
+--   * Behind attach: the sticky hold first engages from up to 18 studs (was 8),
+--     behind attackOK radius 2.8→3.2, fallback 3.5→2.0 s, so the character
+--     snaps behind the target and starts attacking faster.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1093,7 +1105,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.88"
+local APP_VERSION = "1.1.89"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2413,6 +2425,19 @@ local function isPromptWhitelisted(prompt)
     if string.lower(path):find("escortprompt", 1, true)
         or actLower:find("get up", 1, true) or actLower:find("help up", 1, true)
         or actLower:find("revive", 1, true) then
+        return false
+    end
+    -- v1.1.89: Auto-Pickup must only touch real loot. Never fire mission doors
+    -- (they belong to JTRoute) or mission body-lift prompts (handled once by
+    -- JTRoute.tryMissionBodyLift). Live 14:45-14:53 the generic pickup path
+    -- fired "The canteen"/"The plaza" door prompts and "Yuma Ogawa" every few
+    -- seconds, causing door in/out loops and repeated lifts (user report).
+    local lowPath = string.lower(path)
+    if lowPath:find("%.doors%.") or lowPath:find("bodyprompt", 1, true) or lowPath:find("bodylift", 1, true) then
+        return false
+    end
+    if actLower == "go in" or actLower == "go out" or actLower == "go through"
+        or actLower == "go up" or actLower == "go down" or actLower == "lift" then
         return false
     end
     -- The live game flags many ordinary world prompts (stalls, NPC talk, ice
@@ -5514,6 +5539,18 @@ end
 
 local function missionPromptAllowed(prompt)
     if typeof(prompt) ~= "Instance" or not prompt.Enabled then return false end
+    -- v1.1.89: same exclusions for the mission pickup path. Doors and the body
+    -- lift often carry MissionPrompt=true or a mission-ish path; Auto-Pickup
+    -- must never fire them here (doors are JTRoute's job; the body lift is a
+    -- one-shot from JTRoute.tryMissionBodyLift).
+    local lpath = string.lower(prompt:GetFullName())
+    local lact = string.lower(trim(tostring(prompt.ActionText or "")))
+    local lname = string.lower(tostring(prompt.Name or ""))
+    if lpath:find("%.doors%.") or lpath:find("bodyprompt", 1, true) or lpath:find("bodylift", 1, true)
+        or lact == "go in" or lact == "go out" or lact == "go through" or lact == "go up" or lact == "go down"
+        or lact == "lift" or lname:find("bodylift", 1, true) or lname:find("door", 1, true) then
+        return false
+    end
     if isPromptWhitelisted(prompt) then return true end
     if prompt:GetAttribute("MissionPrompt") == true then return true end
     local n = string.lower(tostring(prompt.Name))
@@ -6675,7 +6712,11 @@ local function attachLoop()
         local delta = goal - root.Position
         local d = delta.Magnitude
         local engaged = (A.target == target)
-        local limit = engaged and 26.0 or (mode == "above" and 8.5 or 8.0)
+        -- v1.1.89: "back attach" was taking too long to engage — the first-time
+        -- limit for behind was 8 studs, so the character walked around the
+        -- target before the sticky hold began. Snap behind from up to 18 studs
+        -- away (an already-engaged hold still re-applies from 26).
+        local limit = engaged and 26.0 or (mode == "above" and 8.5 or 18.0)
         if d <= limit then
             root.Anchored = false
             root.AssemblyLinearVelocity = Vector3.zero
@@ -6841,8 +6882,11 @@ local function farmLoop()
         goalStop = 2.0
         local gd = (root.Position - goal).Magnitude
         local behind = ((root.Position.X - pos.X) * fx + (root.Position.Z - pos.Z) * fz) < -0.5
-        local fallback = (now - (State.farm.positionSince or now)) > 3.5
-        attackOK = (((gd <= 2.8 and behind) or fallback) and (dist or 99) <= math.max(11, back + 3.0))
+        -- v1.1.89: down from 3.5 s and a slightly looser behind radius; the
+        -- sticky hold now snaps behind from farther out, so attacks should start
+        -- as soon as the character is behind instead of after a long approach.
+        local fallback = (now - (State.farm.positionSince or now)) > 2.0
+        attackOK = (((gd <= 3.2 and behind) or fallback) and (dist or 99) <= math.max(11, back + 3.0))
         elseif posMode == "above" and pos then
             local up = clampf(tonumber(CONFIG.AboveAttachDistance) or 8.0, 5.0, 16.0)
             goal = Vector3.new(pos.X, pos.Y + up, pos.Z)
@@ -8738,11 +8782,46 @@ function FN.JTRoute.walkLeg(goal, stopDist)
     return "walking"
 end
 
+-- v1.1.89: fire the mission body's Lift prompt once when the tracked target is
+-- the body on the ground (body_sewer / "Get <name> to the van"). Auto-Pickup no
+-- longer touches BodyPrompt/BodyLift prompts, so this dedicated one-shot handles
+-- the lift (3 s cooldown per attempt; never while already carrying).
+function FN.JTRoute.tryMissionBodyLift(tracked, root, now)
+    if type(tracked) ~= "table" or not root then return false end
+    if carryingMissionBody() then return false end
+    if now - (State.mission.jtBodyAt or 0) < 3.0 then return false end
+    local best, bestD = nil, math.huge
+    for prompt in pairs(getPromptCache()) do
+        if prompt.Parent and prompt.Enabled and prompt:IsA("ProximityPrompt") then
+            local path = string.lower(prompt:GetFullName())
+            local act = string.lower(trim(tostring(prompt.ActionText or "")))
+            local nm = string.lower(tostring(prompt.Name or ""))
+            local isBody = path:find("bodyprompt", 1, true) or path:find("bodylift", 1, true)
+                or nm:find("bodylift", 1, true) or act == "lift"
+            if isBody then
+                local pos = promptPos(prompt)
+                local maxD = (tonumber(prompt.MaxActivationDistance) or 8) + 0.5
+                local d = pos and (pos - root.Position).Magnitude or math.huge
+                if d <= maxD and d < bestD then best, bestD = prompt, d end
+            end
+        end
+    end
+    if not best then return false end
+    State.mission.jtBodyAt = now
+    local okF = firePromptHelper(best)
+    log("Jujutsu Tech body: fired '%s' (%s) at %.1f studs (one-shot)", tostring(best.ActionText or "Lift"),
+        tostring(best.ObjectText or (tracked and tracked.name) or "body"), bestD)
+    return okF
+end
+
 -- Route/sewer movement handler used by jtPhoneThink before the legacy
 -- Auto-Farm yield. Returns true when it handled this tick.
 function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting, now)
     local M = State.mission
     local sewerJob = FN.JTRoute.isSewerJob(id)
+    if tracked and tostring(tracked.kind or "") == "body" and root then
+        FN.JTRoute.tryMissionBodyLift(tracked, root, now)
+    end
     -- v1.1.67: try PathfindingService on every map first. Live 12:26 forest:
     -- from the ruins (y≈435) to "The south slope" (314,267,6995) the service
     -- returned a real 336-waypoint route, while the old sewer/via-only gate kept
