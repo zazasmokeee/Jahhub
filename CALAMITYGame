@@ -1171,6 +1171,25 @@
 --     last hit (extended while they stay within 35 studs) and Auto-Farm pauses
 --     so nothing glues us to a curse while escaping. Config: PlayerThreatAvoid
 --     (default true), PlayerThreatRange 75, PlayerThreatHold 10.
+--
+-- v1.1.96 (2027-01-01 ~15:32 ET) — live check of v1.1.95: the school job took a
+--   reversed indoor route and the very first tween hop logged "wall ahead on the
+--   tween path", dropping to slow Humanoid walking. The wall ray followed the
+--   waypoint's Y slope and hit stairs/floors on descending paths. walkLeg and
+--   jtTravelSegment now raycast HORIZONTALLY at chest height and only treat
+--   steep surfaces (|normal.y| < 0.7) that are not living entities as walls.
+--
+-- v1.1.97 (2027-01-01 ~15:36 ET) — user: "make the pathfinding constant for
+--   tween so it just keeps going instead of stopping them going stopping then
+--   going". walkLeg no longer tweens a 0.5 s burst per mission tick (which left
+--   a 0.14 s stop between bursts). It now starts ONE background tween chain
+--   that glides waypoint-to-waypoint with no tick gaps (95 studs/s, next tween
+--   starts the moment the previous ends) until the route finishes. missionThink
+--   still ticks every 0.14 s; Auto-Farm target, stage/pin change, path
+--   replacement or job end cancels the chain immediately. The chain keeps the
+--   jtphone move lock fresh, runs the horizontal wall/embedded checks before
+--   each segment, detects server rewinds after each tween and cancels itself on
+--   wall/rewind so the Humanoid walks the rest.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1183,7 +1202,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.95"
+local APP_VERSION = "1.1.97"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8886,6 +8905,17 @@ function FN.JTRoute.findDoorForCurse(cursePos)
     return bestOld
 end
 
+-- v1.1.97: cancel the background tween chain that follows a PathfindingService
+-- route (see walkLeg). Safe to call when nothing is running.
+function FN.JTRoute.cancelPathTween()
+    local T = State.mission and State.mission.jtTween
+    if type(T) == "table" then
+        T.cancelled = true
+        if T.tween then pcall(function() T.tween:Cancel() end) end
+    end
+    State.mission.jtTween = nil
+end
+
 function FN.JTRoute.computePath(fromPos, goalPos)
     local ok, wps = pcall(function()
         local path = game:GetService("PathfindingService"):CreatePath({
@@ -8918,6 +8948,12 @@ function FN.JTRoute.walkLeg(goal, stopDist)
     local now = os.clock()
     local M = State.mission
     local P = M.jtPath
+    -- v1.1.97: the background tween chain finished the route — report arrival.
+    if type(P) == "table" and P.arrived and P.goal and FN.JTRoute.flatDist(P.goal, goal) <= 4.0 then
+        M.jtPath = nil
+        if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
+        return "arrived"
+    end
     local needNew = true
     if type(P) == "table" and type(P.wps) == "table" and (P.index or 1) <= #P.wps then
         needNew = false
@@ -8966,6 +9002,8 @@ function FN.JTRoute.walkLeg(goal, stopDist)
         end
     end
     if needNew then
+        -- v1.1.97: stop any old chain before computing/replacing the path.
+        if M.jtTween then FN.JTRoute.cancelPathTween() end
         local repaths = (type(P) == "table" and P.repaths or 0)
         if repaths >= 7 then
             M.jtPath = nil
@@ -9025,6 +9063,7 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                 log("Jujutsu Tech route: character was pulled back along the path — re-syncing to waypoint %d (was %d)", nearIdx, P.index)
             end
             P.index = nearIdx
+            if M.jtTween then FN.JTRoute.cancelPathTween() end
         end
     end
     local wp = P.wps[P.index]
@@ -9039,138 +9078,163 @@ function FN.JTRoute.walkLeg(goal, stopDist)
         return "arrived"
     end
     State.moveLock = { owner = "jtphone", expires = now + 1.2 }
-    -- v1.1.95: follow the navmesh waypoints with TweenService instead of the
-    -- instant CFrame snaps of v1.1.88 ("try tweening instead of cfraing" /
-    -- "use tween for the movements wit the pathfinding stuff"). Each waypoint
-    -- segment is one linear tween at PATH_SPEED studs/s; segments are chained
-    -- for up to PATH_BUDGET seconds per tick so movement stays continuous while
-    -- still returning to the mission brain often enough to react. The v1.1.94
-    -- wall/cliff + embedded checks run before every tween; a wall, being
-    -- embedded, or repeated server rewinds hand the rest of the path to the
-    -- Humanoid (server-legit walking) instead of tweening into geometry or a
-    -- pullback.
-    local PATH_SPEED, PATH_BUDGET = 95.0, 0.5
+    -- v1.1.97: CONSTANT tween path-follow. Instead of tweening a few waypoints
+    -- per mission tick (and pausing 0.14 s between ticks), a background chain
+    -- glides from waypoint to waypoint without gaps until the route ends
+    -- (user: "make the pathfinding constant for tween so it just keeps going
+    -- instead of stopping them going stopping then going"). missionThink keeps
+    -- ticking every 0.14 s; if a curse comes into range, the stage/pin changes
+    -- or the path is replaced, the chain is cancelled. The chain refreshes the
+    -- jtphone move lock, runs the horizontal wall/embedded checks before every
+    -- segment, detects server rewinds after each tween, and hands the rest of
+    -- the path to the Humanoid on a wall/rewind.
+    local PATH_SPEED = 95.0
     if wp and P.cfWalk ~= false then
+        local active = M.jtTween
+        if active and active.active and active.path == P then
+            -- this path is already gliding in the background
+            return "walking"
+        end
+        if active and active.active and active.path ~= P then
+            FN.JTRoute.cancelPathTween()
+        end
         if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
-        local t0 = os.clock()
-        while State.running and (os.clock() - t0) < PATH_BUDGET do
-            local ch0, r0 = getChar()
-            if not (ch0 and r0) then break end
-            cur = r0.Position
-            if FN.JTRoute.flatDist(cur, goal) <= stopDist then
-                M.jtPath = nil
-                if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
-                return "arrived"
-            end
-            wp = P.wps[P.index]
-            while wp and P.index < #P.wps and FN.JTRoute.flatDist(cur, wp.Position) <= 3.0 do
-                P.index = P.index + 1
-                wp = P.wps[P.index]
-            end
-            if not wp then wp = P.wps[#P.wps]; P.index = #P.wps end
-            if P.index >= #P.wps and FN.JTRoute.flatDist(cur, wp.Position) <= 2.5 then
-                M.jtPath = nil
-                if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
-                return "arrived"
-            end
-            local target = wp.Position + Vector3.new(0, 2.8, 0)
-            local delta = target - cur
-            local d = delta.Magnitude
-            if d < 0.05 then
-                if P.index >= #P.wps then
-                    M.jtPath = nil
-                    return "arrived"
+        local T = { active = true, path = P, cancelled = false }
+        M.jtTween = T
+        P.tweenActive = true
+        local stopD = stopDist
+        task.spawn(function()
+            while State.running and not T.cancelled and State.mission.jtPath == P and not P.arrived do
+                if not (CONFIG.AutoMission or CONFIG.PhoneAutoJT or CONFIG.AutoFarm) then break end
+                local ch0, r0, h0 = getChar()
+                if not (ch0 and r0 and h0) or h0.Health <= 0 then break end
+                if FN.JTRoute.flatDist(r0.Position, goal) <= stopD then
+                    P.arrived = true
+                    break
                 end
-                P.index = P.index + 1
-                continue
-            end
-            -- v1.1.94: wall/cliff + embedded checks before every tween.
-            local rp = RaycastParams.new()
-            rp.FilterType = Enum.RaycastFilterType.Exclude
-            rp.FilterDescendantsInstances = { ch0 }
-            local hit = workspace:Raycast(cur + Vector3.new(0, 1.8, 0), delta, rp)
-            local wallAhead = hit ~= nil and hit.Instance ~= nil and hit.Instance.CanCollide
-                and hit.Distance < d - 0.25
-            local embedded = false
-            do
-                local op = OverlapParams.new()
-                op.FilterType = Enum.RaycastFilterType.Exclude
-                op.FilterDescendantsInstances = { ch0 }
-                for _, part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(cur), Vector3.new(2.0, 4.0, 2.0), op)) do
-                    if part.CanCollide then embedded = true break end
+                local w = P.wps[P.index]
+                while w and P.index < #P.wps and FN.JTRoute.flatDist(r0.Position, w.Position) <= 3.0 do
+                    P.index = P.index + 1
+                    w = P.wps[P.index]
                 end
-            end
-            if embedded then
-                P.embeddedTicks = (P.embeddedTicks or 0) + 1
-            else
-                P.embeddedTicks = 0
-                P.safePos = cur
-            end
-            if wallAhead or (P.embeddedTicks or 0) >= 2 then
-                P.cfWalk = false
-                M.jtTweenBlockedUntil = os.clock() + 12
-                if (P.embeddedTicks or 0) >= 2 and P.safePos then
-                    r0.Anchored = false
-                    r0.AssemblyLinearVelocity = Vector3.zero
-                    r0.CFrame = CFrame.new(P.safePos + Vector3.new(0, 1.2, 0))
-                    P.stuck = 0
-                    log("Jujutsu Tech route: character was inside geometry — moved back to the last safe position and walking the waypoints")
+                if not w then w = P.wps[#P.wps]; P.index = #P.wps end
+                if P.index >= #P.wps and FN.JTRoute.flatDist(r0.Position, w.Position) <= 2.5 then
+                    P.arrived = true
+                    break
+                end
+                local target = w.Position + Vector3.new(0, 2.8, 0)
+                local delta = target - r0.Position
+                local d = delta.Magnitude
+                if d < 0.05 then
+                    if P.index >= #P.wps then
+                        P.arrived = true
+                        break
+                    end
+                    P.index = P.index + 1
+                    continue
+                end
+                -- v1.1.96 horizontal wall / embedded checks before every tween.
+                local rp = RaycastParams.new()
+                rp.FilterType = Enum.RaycastFilterType.Exclude
+                rp.FilterDescendantsInstances = { ch0 }
+                local wallAhead = false
+                do
+                    local flatDelta = Vector3.new(delta.X, 0, delta.Z)
+                    local fd = flatDelta.Magnitude
+                    if fd > 0.6 then
+                        local hit = workspace:Raycast(r0.Position + Vector3.new(0, 1.2, 0), flatDelta.Unit * math.max(0.1, fd - 0.4), rp)
+                        if hit and hit.Instance and hit.Instance.CanCollide and math.abs(hit.Normal.Y) < 0.7 then
+                            local hm = hit.Instance:FindFirstAncestorOfClass("Model")
+                            local hh = hm and hm:FindFirstChildOfClass("Humanoid")
+                            if not hh then wallAhead = true end
+                        end
+                    end
+                end
+                local embedded = false
+                do
+                    local op = OverlapParams.new()
+                    op.FilterType = Enum.RaycastFilterType.Exclude
+                    op.FilterDescendantsInstances = { ch0 }
+                    for _, part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(r0.Position), Vector3.new(2.0, 4.0, 2.0), op)) do
+                        if part.CanCollide then embedded = true break end
+                    end
+                end
+                if embedded then
+                    P.embeddedTicks = (P.embeddedTicks or 0) + 1
                 else
-                    log("Jujutsu Tech route: wall ahead on the tween path — walking the waypoints with the Humanoid")
+                    P.embeddedTicks = 0
+                    P.safePos = r0.Position
                 end
-                break
-            end
-            -- Tween along this waypoint segment.
-            local dur = clampf(d / PATH_SPEED, 0.05, 0.5)
-            local targetCF = r0.CFrame - r0.CFrame.Position + target
-            r0.Anchored = false
-            r0.AssemblyLinearVelocity = Vector3.zero
-            local okT, tween = pcall(function()
-                return TweenService:Create(r0, TweenInfo.new(dur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = targetCF })
-            end)
-            if okT and tween then
-                local okPlay = pcall(function() tween:Play() end)
-                if okPlay then
-                    task.wait(dur + 0.02)
-                else
-                    r0.CFrame = targetCF
-                    task.wait(0.02)
-                end
-            else
-                r0.CFrame = targetCF
-                task.wait(0.02)
-            end
-            State.moveLock = { owner = "jtphone", expires = os.clock() + 1.2 }
-            local _, r1 = getChar()
-            if r1 then
-                local off = (r1.Position - target).Magnitude
-                if off > math.max(4.0, d * 0.6) then
-                    P.rewinds = (P.rewinds or 0) + 1
-                    log("Jujutsu Tech route: tween step ended %.0f studs off target — the game rewound it (rewind %d)", off, P.rewinds)
-                    if P.rewinds >= 2 then
-                        P.cfWalk = false
-                        M.jtTweenBlockedUntil = os.clock() + 20
-                        log("Jujutsu Tech route: tween path-follow keeps getting rewound — walking the rest with the Humanoid")
+                if wallAhead or (P.embeddedTicks or 0) >= 2 then
+                    P.cfWalk = false
+                    M.jtTweenBlockedUntil = os.clock() + 12
+                    if (P.embeddedTicks or 0) >= 2 and P.safePos then
+                        r0.Anchored = false
+                        r0.AssemblyLinearVelocity = Vector3.zero
+                        r0.CFrame = CFrame.new(P.safePos + Vector3.new(0, 1.2, 0))
+                        P.stuck = 0
+                        log("Jujutsu Tech route: character was inside geometry — moved back to the last safe position and walking the waypoints")
+                    else
+                        log("Jujutsu Tech route: wall ahead on the tween path — walking the waypoints with the Humanoid")
                     end
                     break
                 end
+                -- Glide along this waypoint segment; the next segment starts the
+                -- moment this one ends (no tick gap → constant movement).
+                local dur = clampf(d / PATH_SPEED, 0.05, 0.5)
+                local targetCF = r0.CFrame - r0.CFrame.Position + target
+                r0.Anchored = false
+                r0.AssemblyLinearVelocity = Vector3.zero
+                local okT, tween = pcall(function()
+                    return TweenService:Create(r0, TweenInfo.new(dur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = targetCF })
+                end)
+                if okT and tween then
+                    T.tween = tween
+                    local okPlay = pcall(function() tween:Play() end)
+                    if okPlay then
+                        task.wait(dur)
+                    else
+                        r0.CFrame = targetCF
+                        task.wait(0.01)
+                    end
+                else
+                    r0.CFrame = targetCF
+                    task.wait(0.01)
+                end
+                if T.cancelled or not State.running or State.mission.jtPath ~= P then break end
+                State.moveLock = { owner = "jtphone", expires = os.clock() + 1.2 }
+                local _, r1 = getChar()
+                if r1 then
+                    local off = (r1.Position - target).Magnitude
+                    if off > math.max(4.0, d * 0.6) then
+                        P.rewinds = (P.rewinds or 0) + 1
+                        log("Jujutsu Tech route: tween step ended %.0f studs off target — the game rewound it (rewind %d)", off, P.rewinds)
+                        if P.rewinds >= 2 then
+                            P.cfWalk = false
+                            M.jtTweenBlockedUntil = os.clock() + 20
+                            log("Jujutsu Tech route: tween path-follow keeps getting rewound — walking the rest with the Humanoid")
+                        end
+                        break
+                    end
+                end
+                if P.index >= #P.wps and w.Action == Enum.PathWaypointAction.Jump then h0.Jump = true end
+                if P.index < #P.wps then
+                    P.index = P.index + 1
+                else
+                    P.arrived = true
+                    break
+                end
+                -- a curse came into range while pathing — stop gliding so the
+                -- mission brain / Auto-Farm can take over on the next tick
+                if State.farm and (State.farm.target ~= nil or State.farm.missionFighting == true) then break end
             end
-            if P.index >= #P.wps and wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-            if P.index < #P.wps then
-                P.index = P.index + 1
-            else
-                M.jtPath = nil
-                if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
-                return "arrived"
-            end
-            -- a curse came into range while pathing — let the mission brain
-            -- (Auto-Farm / combat) take over on the next tick
-            if CONFIG.AutoFarm == true and State.farm.target ~= nil then break end
-        end
-        if P.cfWalk ~= false then
-            return "walking"
-        end
+            T.active = false
+            P.tweenActive = nil
+            if M.jtTween == T then M.jtTween = nil end
+        end)
+        return "walking"
     end
+    if P.cfWalk == false and M.jtTween then FN.JTRoute.cancelPathTween() end
     if wp then
         local _, rF, hF = getChar()
         if hF then
@@ -9500,9 +9564,10 @@ local function jtTravelSegment(goalFn, stopDist, budget)
             local _, r0 = getChar()
             startPos = r0 and r0.Position or nil
         end
-        -- v1.1.94: never CFrame straight through forest cliffs/walls. Raycast
-        -- the next hop; if a collidable part blocks it, walk with the Humanoid
-        -- instead (the legacy CFrame follower wedged the character in a wall).
+        -- v1.1.94/96: never tween straight through walls/cliffs. Raycast the
+        -- next hop HORIZONTALLY at chest height; only steep surfaces count as a
+        -- wall (floors/stairs and living entities are ignored), otherwise walk
+        -- with the Humanoid instead (the old CFrame follower wedged in a wall).
         local wallAhead = false
         do
             local _, rn = getChar()
@@ -9514,8 +9579,15 @@ local function jtTravelSegment(goalFn, stopDist, budget)
                     local rp = RaycastParams.new()
                     rp.FilterType = Enum.RaycastFilterType.Exclude
                     rp.FilterDescendantsInstances = { LocalPlayer.Character }
-                    local hit = workspace:Raycast(rn.Position + Vector3.new(0, 1.8, 0), toGoal.Unit * (stepLen + 1.2), rp)
-                    if hit and hit.Instance and hit.Instance.CanCollide then wallAhead = true end
+                    local flat = Vector3.new(toGoal.X, 0, toGoal.Z)
+                    if flat.Magnitude > 0.6 then
+                        local hit = workspace:Raycast(rn.Position + Vector3.new(0, 1.2, 0), flat.Unit * (stepLen + 0.8), rp)
+                        if hit and hit.Instance and hit.Instance.CanCollide and math.abs(hit.Normal.Y) < 0.7 then
+                            local hm = hit.Instance:FindFirstAncestorOfClass("Model")
+                            local hh = hm and hm:FindFirstChildOfClass("Humanoid")
+                            if not hh then wallAhead = true end
+                        end
+                    end
                 end
             end
         end
@@ -9528,7 +9600,7 @@ local function jtTravelSegment(goalFn, stopDist, budget)
             last = "wall-walk"
             if os.clock() - (State.mission.jtWallLogAt or 0) > 3 then
                 State.mission.jtWallLogAt = os.clock()
-                log("Jujutsu Tech travel: wall/cliff ahead — walking with the Humanoid instead of CFrame-stepping through it")
+                log("Jujutsu Tech travel: wall/cliff ahead — walking with the Humanoid instead of tweening through it")
             end
             if startPos then
                 local _, r1 = getChar()
@@ -9557,6 +9629,7 @@ local function jtTravelSegment(goalFn, stopDist, budget)
             local back = (r2.Position - startPos).Magnitude
             if maxD >= 10 and back <= 3 then
                 State.mission.jtWalkMode = State.mission.jt and State.mission.jt.id or true
+                if FN.JTRoute.cancelPathTween then FN.JTRoute.cancelPathTween() end
                 State.mission.jtPath = nil
                 log("Jujutsu Tech travel: CFrame stepping was rewound (went %.0f studs, back to %.1f) — switching to PathfindingService walking", maxD, back)
                 return "rewound"
@@ -9685,6 +9758,7 @@ local function jtPhoneThink(now, callState)
             if State.mission.jtKey ~= key then
                 State.mission.jtKey = key
                 State.mission.jtRing = 0
+                if FN.JTRoute.cancelPathTween then FN.JTRoute.cancelPathTween() end
                 State.mission.jtPath = nil
                 State.mission.jtAtPinSince = nil
                 State.mission.jtPinHuntKey = nil
@@ -9940,6 +10014,7 @@ local function jtPhoneThink(now, callState)
         local done = State.mission.jt
         State.mission.jt = nil
         State.mission.jtKey = ""
+        if FN.JTRoute.cancelPathTween then FN.JTRoute.cancelPathTween() end
         State.mission.jtPath = nil
         State.mission.jtWalkMode = nil
         State.mission.jtDoorKey = ""
