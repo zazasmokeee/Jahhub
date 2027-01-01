@@ -880,6 +880,17 @@
 --   MissionKit.Zones survives with the coarse per-zone markers (Vault at
 --   (3921,-42,3811), Zone=4); allowedAreaTarget now uses Zones as a per-zone
 --   fallback whenever fine-grained Areas for a zone have been streamed out.
+--
+-- v1.1.67 (2027-01-01 ~12:35 ET) — live 12:24 forest (esc_forest) stalled:
+--   CFrame-stepping from the ruins (y≈435) toward the south slope (y≈267) was
+--   rewound by the game every tick and the character ended wedged in the rim.
+--   PathfindingService now computes a real 336-waypoint route there, so every
+--   JT job tries PathfindingService first; maps without a navmesh set jtNoNav
+--   and immediately fall back to the legacy CFrame follower until the target
+--   changes. Also: Auto-Farm/attach/downed-execute hold still while the PLAYER
+--   is downed, Auto-Heal pauses attacks for the item use and marks a failed
+--   item on a short cooldown so a different consumable is tried; a failed log
+--   is rate-limited instead of spamming.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -892,7 +903,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.66"
+local APP_VERSION = "1.1.67"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1734,10 +1745,12 @@ local State = {
         lastAttackAt = 0,
         missionFighting = false,
         assassinBusy = false,
+        -- v1.1.67: Auto-Heal pauses attacks briefly so UseItem can land
+        healPauseUntil = 0,
     },
     -- v1.1.11: sticky "Above"/"Behind" attack-position hold state.
     attach = { active = false, mode = "", target = nil, targetName = "", count = 0, paused = "", faceYaw = nil },
-    heal = { status = "Off", uses = 0, lastItem = "", lastAt = 0, lastResult = "" },
+    heal = { status = "Off", uses = 0, lastItem = "", lastAt = 0, lastResult = "", lastFailLogAt = 0 },
     pickup = {
         count = 0,
         lastPrompt = "",
@@ -1789,6 +1802,8 @@ local State = {
         -- v1.1.50: route / door walking (cu_sewer) and out-of-map recovery
         jtPath = nil,
         jtWalkMode = nil,
+        -- v1.1.67: set when PathfindingService has no navmesh for this target
+        jtNoNav = nil,
         jtDoorAt = 0,
         jtDoorKey = "",
         jtOutsideSince = nil,
@@ -6295,6 +6310,15 @@ local function attachLoop()
         local ch, root, hum = getChar()
         if not (root and hum) or hum.Health <= 0 then A.active = false; continue end
         local now = os.clock()
+        -- v1.1.67: hold the sticky hold still while the player is downed or
+        -- briefly while Auto-Heal is using a consumable.
+        local playerDowned = hum:GetState() == Enum.HumanoidStateType.PlatformStanding
+        if playerDowned or now < (State.farm.healPauseUntil or 0) then
+            A.active = false
+            A.paused = playerDowned and "player-downed" or "healing"
+            A.target = nil
+            continue
+        end
         local D, R = State.dodge, State.ritual
         local target, tpos = nil, nil
         local farmOn = CONFIG.AutoFarm == true or (CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true)
@@ -6400,6 +6424,12 @@ local function farmLoop()
         task.wait((CONFIG.AutoFarm or CONFIG.AutoMission) and 0.08 or 0.25)
         local now = os.clock()
         local lastLife = lastLifeActive()
+        -- v1.1.67: the player being downed (PlatformStanding at ~1 HP) must stop
+        -- farm movement/attacks just like a dead character; Auto-Heal also gets
+        -- a short pause while it invokes a consumable.
+        local _, _, phum0 = getChar()
+        local playerDowned = phum0 ~= nil and (phum0:GetState() == Enum.HumanoidStateType.PlatformStanding or phum0.Health <= 0)
+        local healPause = now < (State.farm.healPauseUntil or 0)
         local missionAuto = CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true
         local offensiveOn = CONFIG.AutoFarm == true or missionAuto
         local active = offensiveOn and not lastLife
@@ -6407,10 +6437,14 @@ local function farmLoop()
         -- v1.1.54: let the Auto-Vouch errand run without Auto-Farm chasing
         -- curses / gluing the character while Auto-Vouch walks to the sorcerer.
         local vouchPause = active and CONFIG.AutoVouch == true and FN.vouchStepActive()
-        if not active or ritualPause or vouchPause then
+        if not active or ritualPause or vouchPause or playerDowned or healPause then
             State.farm.target = nil
             State.farm.missionFighting = false
-            if lastLife and offensiveOn then
+            if playerDowned then
+                State.farm.reason = "PLAYER DOWNED — holding still until revived"
+            elseif healPause then
+                State.farm.reason = "Paused: using a healing item"
+            elseif lastLife and offensiveOn then
                 State.farm.reason = "LAST LIFE — Auto-Farm blocked (LastLifeGuard; defence only)"
             elseif vouchPause then
                 State.farm.reason = "Paused: Auto-Vouch errand (getting a grade vouch)"
@@ -8209,12 +8243,13 @@ end
 function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting, now)
     local M = State.mission
     local sewerJob = FN.JTRoute.isSewerJob(id)
-    -- v1.1.53: PathfindingService walking is for the sewer jobs (cu_*) and
-    -- missions that explicitly give a route door (route.via). Other maps have
-    -- no usable navmesh (live 11:32: forest "The Old Ruins" at y≈440 returned
-    -- no path to The north terrace for 960 studs, stalling the follower); they
-    -- keep the legacy CFrame stepping unless that gets rewound (jtWalkMode).
-    if not (sewerJob or via ~= nil or M.jtWalkMode == id) then return false end
+    -- v1.1.67: try PathfindingService on every map first. Live 12:26 forest:
+    -- from the ruins (y≈435) to "The south slope" (314,267,6995) the service
+    -- returned a real 336-waypoint route, while the old sewer/via-only gate kept
+    -- the follower on CFrame stepping that the game rewound every tick. Maps
+    -- without a usable navmesh return no-path immediately; walk() then sets
+    -- jtNoNav and hands movement back to the legacy CFrame follower.
+    if M.jtNoNav == true and via == nil and not sewerJob then return false end
     if not (root and hum) then return false end
     M.jtWalkMode = id
     local phase = tostring(mm.phase or "job")
@@ -8324,6 +8359,7 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
                         tostring(tracked and tracked.name or "target"), tostring(w))
                 end
                 M.jtWalkMode = nil
+                M.jtNoNav = true
                 releaseMove("jtphone")
                 return false
             end
@@ -8466,6 +8502,7 @@ local function jtPhoneThink(now, callState)
             State.mission.jtRing = 0
             State.mission.jtAtPinSince = nil
             State.mission.jtPinHuntKey = nil
+            State.mission.jtNoNav = nil
             State.mission.jtLootPrompt = nil
             State.mission.jtLootSince = 0
             State.mission.jtLootFireAt = 0
@@ -8502,6 +8539,7 @@ local function jtPhoneThink(now, callState)
                 State.mission.jtPath = nil
                 State.mission.jtAtPinSince = nil
                 State.mission.jtPinHuntKey = nil
+                State.mission.jtNoNav = nil
                 if via then
                     State.mission.jtWalkMode = id
                     State.mission.jtDoorAt = 0
@@ -8738,6 +8776,7 @@ local function jtPhoneThink(now, callState)
         State.mission.jtRecoverAt = 0
         State.mission.jtRecoverCount = 0
         State.mission.jtNoPathAt = 0
+        State.mission.jtNoNav = nil
         State.mission.jtMM = nil
         State.mission.jtAtPinSince = nil
         State.mission.jtPinHuntKey = nil
@@ -12550,7 +12589,11 @@ function FN.downedExecuteLoop()
                 local _, root = getChar()
                 local d = (p and root) and (p - root.Position).Magnitude or 99
                 local downed = t:GetAttribute("KnockedDown") == true or t:GetAttribute("Limp") == true or t:GetAttribute("FistDown") == true
-                if th and th.Health > 0 and downed and th.Health <= 3 and d <= 12 then
+                local _, _, phum = getChar()
+                local playerDowned = phum ~= nil and (phum:GetState() == Enum.HumanoidStateType.PlatformStanding or phum.Health <= 0)
+                if playerDowned then
+                    State.farm.reason = "Player downed — waiting to revive"
+                elseif th and th.Health > 0 and downed and th.Health <= 3 and d <= 12 then
                     local now = os.clock()
                     local playerGripped = LocalPlayer:GetAttribute("Gripped") == true
                     local castPause = State.abilities and State.abilities.pauseAttackUntil and now < State.abilities.pauseAttackUntil
@@ -12743,6 +12786,10 @@ function FN.healLoop()
             elseif hum:GetState() == Enum.HumanoidStateType.PlatformStanding then
                 -- v1.1.5: while downed UseItem answers truthy without consuming anything.
                 H.status = string.format("HP %d/%d — downed; cannot use items until up", math.floor(hp), math.floor(maxHP))
+            elseif LocalPlayer:GetAttribute("Gripped") == true then
+                -- v1.1.67: a grab blocks item use just like being downed; do not
+                -- burn attempts while held.
+                H.status = string.format("HP %d/%d — gripped; will heal when free", math.floor(hp), math.floor(maxHP))
             elseif LocalPlayer:GetAttribute("InMenu") == true or LocalPlayer:GetAttribute("InDialogue") == true then
                 H.status = "Paused: menu/dialogue open"
             elseif CONFIG.UnderMapHover or State.hover.active or State.hover.returning then
@@ -12806,6 +12853,11 @@ function FN.healLoop()
                     else
                         H.lastAt = os.clock()
                         H.lastItem = best.name
+                        -- v1.1.67: stop M1/attach for a moment so the attack
+                        -- animation does not swallow the item use.
+                        State.farm.healPauseUntil = os.clock() + 0.9
+                        pressVirtual("M1", false)
+                        task.wait(0.12)
                         local okI, used, why = pcall(function() return rem:InvokeServer(best.id, nil) end)
                         if okI and used == true then
                             -- v1.1.5: live 05:58 the old loop trusted InvokeServer's truthy return while
@@ -12828,7 +12880,16 @@ function FN.healLoop()
                             else
                                 H.lastResult = "not consumed (item still in bag)"
                                 H.status = string.format("Heal not consumed (%s stayed in bag; HP %d→%d) — will retry", tostring(best.name), math.floor(hp), math.floor(hpAfter))
-                                log("Auto-heal: %s not consumed (HP %d→%d) — not counting as a use", tostring(best.name), math.floor(hp), math.floor(hpAfter))
+                                -- v1.1.67: put the failed item on a short cooldown so
+                                -- the next attempt tries a different consumable, and
+                                -- rate-limit the failure log.
+                                H.itemReadyAt = H.itemReadyAt or {}
+                                H.itemReadyAt[best.id] = os.clock() + 1.5
+                                H.lastAt = os.clock() - 0.5
+                                if os.clock() - (H.lastFailLogAt or 0) >= 3.0 then
+                                    H.lastFailLogAt = os.clock()
+                                    log("Auto-heal: %s not consumed (HP %d→%d) — not counting as a use", tostring(best.name), math.floor(hp), math.floor(hpAfter))
+                                end
                             end
                         else
                             H.lastResult = tostring(why or (okI and "refused" or used))
