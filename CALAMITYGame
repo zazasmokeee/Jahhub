@@ -1048,6 +1048,16 @@
 --   recoverInside. The sewer door walk now also falls back to small unanchored
 --   CFrame steps toward the door when it is in the same sewer area within 90
 --   studs, and treats it as arrived at <=3.2 studs so the door prompt fires.
+--
+-- v1.1.85 (2027-01-01 ~14:40 ET) — live 14:34-14:36, Grade 3 assessment run
+--   body_sewer: the character picked up Yuma Ogawa's body and the mission UI
+--   says "You can't fight while you carry them — V sets them down — Get Yuma
+--   Ogawa to the van". The hub instead held still "attacking" a 100%-HP
+--   Hand-Footed Centipede (Auto-Farm not paused; mission travel yielded to the
+--   hostile within 24 studs). carryingMissionBody() detects the carried entity
+--   (MissionBody == MissionWith, within 6 studs, FallingDown/Ragdoll). While
+--   carrying: Auto-Farm and the sticky attack-position hold pause, and mission
+--   travel runs to the exit past nearby hostiles.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1060,7 +1070,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.84"
+local APP_VERSION = "1.1.85"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2287,6 +2297,36 @@ local function entityDowned(model)
         or model:GetAttribute("FistDown") == true
         or model:GetAttribute("Ragdolled") == true
         or model:GetAttribute("Gripped") == true
+end
+
+-- v1.1.85: mission body carry (body_sewer — "Get X to the van"). The carried
+-- body is an entity with MissionBody == MissionWith; while carried it rides at
+-- ~0 studs from the character (Humanoid FallingDown). The mission UI says
+-- "You can't fight while you carry them — V sets them down", and live
+-- 14:34-14:36 the hub held still "attacking" a 100%-HP Centipede while
+-- carrying Yuma Ogawa. While carrying: pause Auto-Farm/attach and let mission
+-- travel run to the exit even with hostiles nearby.
+local function carryingMissionBody()
+    local mw = LocalPlayer:GetAttribute("MissionWith")
+    if mw == nil then return false end
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if not ents then return false end
+    local _, root = getChar()
+    if not root then return false end
+    for _, m in ipairs(ents:GetChildren()) do
+        if m:IsA("Model") and m:GetAttribute("MissionBody") == mw then
+            local pos = entityPos(m)
+            local d = pos and (pos - root.Position).Magnitude or 999
+            if d <= 6 then
+                local hum = m:FindFirstChildOfClass("Humanoid")
+                local st = hum and hum:GetState() or nil
+                if st == Enum.HumanoidStateType.FallingDown or st == Enum.HumanoidStateType.Ragdoll or d <= 3 then
+                    return true
+                end
+            end
+        end
+    end
+    return false
 end
 
 local function isKaisen(model)
@@ -6531,6 +6571,14 @@ local function attachLoop()
             A.target = nil
             continue
         end
+        -- v1.1.85: no sticky attack positioning while carrying a mission body
+        -- (the character cannot fight; Auto-Farm is paused for the carry).
+        if carryingMissionBody() then
+            A.active = false
+            A.paused = "carrying"
+            A.target = nil
+            continue
+        end
         local D, R = State.dodge, State.ritual
         local target, tpos = nil, nil
         local farmOn = CONFIG.AutoFarm == true or (CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true)
@@ -6646,7 +6694,8 @@ local function farmLoop()
         -- curses / gluing the character while Auto-Vouch walks to the sorcerer.
         local vouchPause = active and CONFIG.AutoVouch == true and FN.vouchStepActive()
         local shrinePause = active and FN.shrineStepActive()
-        if not active or ritualPause or vouchPause or shrinePause or playerDowned or healPause then
+        local carryPause = active and carryingMissionBody()
+        if not active or ritualPause or vouchPause or shrinePause or carryPause or playerDowned or healPause then
             State.farm.target = nil
             State.farm.missionFighting = false
             if playerDowned then
@@ -6659,6 +6708,8 @@ local function farmLoop()
                 State.farm.reason = "Paused: Auto-Vouch errand (getting a grade vouch)"
             elseif shrinePause then
                 State.farm.reason = "Paused: guide shrine step (kneeling at the shrine)"
+            elseif carryPause then
+                State.farm.reason = "Paused: carrying the mission body (cannot fight — heading to the exit)"
             else
                 State.farm.reason = ritualPause and "Paused: Ten Shadows ritual" or "Off"
             end
@@ -8578,7 +8629,12 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
     -- kept downing him while the follower walked on. If a live, non-downed
     -- curse is within 24 studs, hand control back to Auto-Farm (return false);
     -- jtPhoneThink's fighting branch then holds travel until the target is gone.
-    if fighting then
+    if fighting and carryingMissionBody() then
+        -- v1.1.85: carrying a mission body makes fighting impossible — run for
+        -- the exit instead of yielding to Auto-Farm (live 14:34-14:36).
+        M.status = string.format("Jujutsu Tech job %s — %s: carrying the mission body — heading to %s past nearby hostiles",
+            id, phase, tostring(tracked and tracked.name or "the exit"))
+    elseif fighting then
         local nearHostile = false
         local tgt = State.farm and State.farm.target
         local tposNow = tgt and entityPos(tgt) or nil
