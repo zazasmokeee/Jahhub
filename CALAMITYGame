@@ -537,6 +537,37 @@
 --   armed but holds position (no escape step) while R.critUntil is in the
 --   future, so the KatanaHeavy hit at ~0.417 s lands; normal escapes resume
 --   as soon as the 0.92 s window ends.
+--
+-- v1.1.43 (2027-01-01 ~02:45 ET) — rebuilt-character support: cooldown-driven
+-- Auto-Abilities, CE charging for skills, and Auto Jujutsu Tech phone.
+--   The Lv 25 perma Zen'in from Round 45 died/reset while unattended (slot 1
+--   came back empty; a Lv 1 UnmatchedProdigy/perma Sorcerer was created and
+--   then wiped). Slot 1 was rebuilt with the Round 4 Slot-remote recipe:
+--   Flaws DullSenses/CurseMagnet/OwesMeiMei/SlowLearner/Sparkless → Clan
+--   Zenin → Path Mechamaru → Technique Ten Shadows → Perks Wellspring +
+--   IronStomach → LockBuild → LifeMode perma → SpecialLock (UnmatchedProdigy)
+--   → Finish; tutorial skipped with Play:FireServer(true); ts_dogs bought
+--   at the Jujutsu High shrine (CP 5→4).
+--   * Auto-Abilities are now driven by the game's REAL cooldowns: the local
+--     entity's Behavior table (ReplicatedStorage.Entity.Replicators.
+--     EntityReplicator.Entity.Behavior:GetAllBehaviors()) exposes
+--     `DivineDogsCall` while casting and `DivineDogsCooldown` (11.12 s
+--     measured) while cooling down. The loop polls every 80 ms and taps each
+--     configured hotbar slot the moment its cooldown is gone; untamed Ten
+--     Shadows tools are skipped so it cannot start a taming prompt.
+--   * Charge-for-skills: when a configured skill is ready but CE is below its
+--     cost, the charge loop holds Charge until enough CE is available and then
+--     releases so the skill fires. Costs are learned from the CE delta after
+--     the first cast (Divine Dogs: 189→171 = 18 CE). Safety releases on red
+--     zone on you / block / dodge pending / low HP / menus / moving.
+--   * Auto Jujutsu Tech phone (`PhoneAutoJT`): with MissionAutoStart ON, the
+--     mission worker fires Titan.Remotes.Phone("In") when the phone is off,
+--     answers Ijichi's call through PlayerScripts.Missions.CallAction
+--     ("answer"), boards the mission limo (Workspace.PickupClient.
+--     MissionLimo_*), then follows Utilities.Visuals.MissionMarkers.State()
+--     (job, stage, phase, tracked target world position) — walking to the
+--     tracked target and orbiting it while Auto-Farm fights the mission
+--     curses / curse users. First live job: cu_tundra "The frozen camp".
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -549,7 +580,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.42"
+local APP_VERSION = "1.1.43"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -840,6 +871,7 @@ local DEFAULT_CONFIG = {
     PhoneAllowSchool = false,
     PhoneAllowSide = true,
     PhoneAllowHunt = false,
+    PhoneAutoJT = false, -- v1.1.43: Auto Jujutsu Tech phone — Clock In, calls, limo, MissionMarkers follow
 
     -- Zen'in / Ten Shadows taming ritual
     AutoZeninRitual = false,
@@ -888,6 +920,7 @@ local DEFAULT_CONFIG = {
     AutoEquipWeapon = true, -- equip/draw a Weapon item before attacking (only used when attack automation runs)
     AttackPosition = "default", -- default | behind | above
     AutoChargeCE = false, -- opt-in safe charge while idle; releases on movement/threat
+    AutoChargeForSkills = true, -- v1.1.43: charge CE only when a ready skill is short of its cost
     AutoChargeSafeRadius = 45,
     AutoAbilities = false,
     AutoAbilitySlots = "2,3,4",
@@ -953,6 +986,7 @@ local AUTOMATION_KEYS = {
     "AutoGuide", "AutoInvest", "AutoStillThere",
     "AutoDodge", "AutoAbilities", "AutoChants",
     "AutoHeal", "MissionAssassinateCivilians", "AutoChargeCE",
+    "AutoChargeForSkills", "PhoneAutoJT",
 }
 
 local ESP_KEYS = { "EspPlayers", "EspCurses", "EspNPCs", "EspPickups", "EspMission" }
@@ -1331,7 +1365,12 @@ local State = {
     weapon = { ready = false, equippedItem = "", weapon = "", lastError = "", nextCheckAt = 0 },
     danger = { zones = {}, seen = 0, escapes = 0, lastKind = "", lastAt = 0, lastEscapeAt = 0, activeNow = false, hooked = false, status = "Off", lastLogAt = 0 },
     hidden = { status = "Off", hops = 0, lastAt = 0, lastMode = "", rewinds = 0, lastOff = 0, aroundHops = 0, airHops = 0 },
-    abilities = { status = "Off", count = 0, lastSlot = 0, index = 0, nextAt = 0 },
+    abilities = {
+        status = "Off", count = 0, lastSlot = 0, index = 0, nextAt = 0,
+        -- v1.1.43: cooldown-driven rotation + CE charging
+        chargeNeed = nil, cost = {}, lastTap = {}, nextAtBySlot = {}, pending = nil,
+        lastName = "", skippedUntamed = 0, tamedList = "",
+    },
     chants = { pending = {}, status = "Idle", count = 0, last = "" },
     retreat = { active = false, startedAt = 0, targetName = "", reason = "", disableParryOnEnd = false },
     parry = {
@@ -1410,6 +1449,13 @@ local State = {
         menuKey = "",
         menuSince = 0,
         collectionPressed = false,
+        -- v1.1.43: Auto Jujutsu Tech phone / mission follower
+        nextJtClockAt = 0,
+        lastJtClockAt = 0,
+        jt = nil,
+        jtKey = "",
+        jtRing = 0,
+        jtDoneAt = 0,
     },
     hover = {
         active = false,
@@ -3487,7 +3533,7 @@ local function buildUI()
     State.ui.abilityStatus = Combat:Paragraph({ Title = "Ability rotation", Desc = "Auto abilities are OFF." })
     registerToggle("AutoAbilities", Combat, {
         Title = "Auto-use hotbar abilities in combat",
-        Desc = "OFF by default. While Auto-Farm or Auto-Mission auto-fight has a living target, taps the configured hotbar slot keys in rotation at a fixed interval (real key presses through VirtualInputManager; the camera is not touched). Pauses while a dialogue/menu is open or during a Zen'in taming ritual.",
+        Desc = "OFF by default. While Auto-Farm or Auto-Mission auto-fight has a living target, v1.1.43 reads the game's REAL cooldowns from the local entity's Behavior table (e.g. DivineDogsCooldown 11 s, DivineDogsCall while casting) and taps each configured hotbar slot the moment its cooldown has expired — no more blind fixed interval. Untamed Ten Shadows tools are skipped so the hub cannot trigger a taming prompt or ritual. If a ready skill is short of CE it asks the charge loop to charge for skills (see AutoChargeForSkills). Pauses while a dialogue/menu is open or during a Zen'in taming ritual.",
         Value = CONFIG.AutoAbilities == true,
         Callback = function(v) if not State.uiSyncing then setOption("AutoAbilities", v == true); if v == true and CONFIG.AutoAbilities ~= true then return end; if v ~= true then State.abilities.nextAt = 0 end end end,
     })
@@ -3507,14 +3553,14 @@ local function buildUI()
     })
     Combat:Slider({
         Title = "Ability rotation interval (seconds)",
-        Desc = "Time between hotbar key taps while a target is engaged. Default 5s.",
+        Desc = "Fallback minimum spacing only for tools whose cooldown the hub cannot match. Cooldown-driven tools cast as soon as their real cooldown ends. Default 5s.",
         Step = 0.5,
         Value = { Min = 1, Max = 30, Default = math.floor(CONFIG.AutoAbilityInterval) },
         Callback = function(v) setOption("AutoAbilityInterval", v) end,
     })
     Combat:Paragraph({
         Title = "Auto-ability notes",
-        Desc = "This is a simple fixed-order hotbar rotation, not a smart skill prioritizer: the hub cannot read official cooldowns for hotbar tools, so it uses the interval you set. It taps the same number keys you would press, through VirtualInputManager; key names are 1..6 (hotbar). It never uses M2/Critical/Execute/Crouch or camera input. If a slot is empty or on cooldown the key press simply does nothing.",
+        Desc = "v1.1.43: cooldown-driven. The game exposes per-tool behaviors on the local entity (ReplicatedStorage.Entity.Replicators.EntityReplicator.Entity.Behavior): DivineDogsCall (casting) then DivineDogsCooldown. The loop polls every 80 ms, so a skill is pressed the moment its real cooldown ends. Each tool's CE cost is learned from the CE delta after its first successful cast (Divine Dogs 18). If CE is short for a ready skill and AutoChargeForSkills is ON, the charge loop holds Charge until it is affordable. Untamed Ten Shadows tools are never pressed. It only sends hotbar key presses through VirtualInputManager; no camera input, never M2/Critical/Execute/Crouch.",
     })
 
     Combat:Section({ Title = "Chant QTE solvers (ClashChant / VeilChant)", Opened = true })
@@ -3752,6 +3798,17 @@ local function buildUI()
             setOption("PhoneQuestsEnabled", v == true)
             State.phone.attempts = 0
             log("Auto phone quests %s", v == true and "enabled" or "disabled")
+            State.lastStatusRefresh = 0
+        end,
+    })
+    registerToggle("PhoneAutoJT", Automation, {
+        Title = "Auto Jujutsu Tech phone (Clock In + Ijichi call + limo + mission markers)",
+        Desc = "v1.1.43. ON: when MissionAutoStart is ON and the phone is off, the mission worker clocks in on the Jujutsu Tech app (Titan.Remotes.Phone:FireServer('In')), answers Ijichi's call (Missions.CallAction 'answer'), walks to the mission limo to board it, then follows the live Utilities.Visuals.MissionMarkers.State() — job/stage/phase and the tracked target's world position — walking to the target and orbiting it while Auto-Farm fights the mission curses / curse users. A finished job is logged with the new level/exp/CP and the worker clocks in again after ~8 s. Requires Auto-Mission OR this toggle to be ON (the mission worker runs for either). When this toggle is ON it takes priority over the Contractor jobs; turn it OFF to use Kagemura's phone jobs. Blocked at Lives <= 1 by LastLifeGuard like Auto-Mission.",
+        Value = CONFIG.PhoneAutoJT == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            setOption("PhoneAutoJT", v == true)
+            log("Auto Jujutsu Tech phone %s", v == true and "enabled" or "disabled")
             State.lastStatusRefresh = 0
         end,
     })
@@ -4436,6 +4493,22 @@ local function buildUI()
                 State.charge.blockedHere = false
                 State.charge.startCe = nil
                 State.charge.status = "Off"
+            end
+        end,
+    })
+    registerToggle("AutoChargeForSkills", Progression, {
+        Title = "Auto-charge CE when a ready skill is short of Cursed Energy",
+        Desc = "v1.1.43. While Auto-Abilities is ON, if a configured skill is off cooldown but CE is below its cost (cost is learned from the CE delta after the first cast — Divine Dogs costs 18), the charge loop holds Charge until enough CE is available and then releases so the ability fires immediately. Works during Auto-Farm/Auto-Mission combat too, but still releases on a red zone on you, active Block, a pending dodge, low HP, moving, or an open menu.",
+        Value = CONFIG.AutoChargeForSkills == true,
+        Callback = function(v)
+            if State.uiSyncing then return end
+            setOption("AutoChargeForSkills", v == true)
+            if v ~= true then
+                State.abilities.chargeNeed = nil
+                if not CONFIG.AutoChargeCE then
+                    pcall(function() FN.setChargeKey(false) end)
+                    State.charge.holding = false
+                end
             end
         end,
     })
@@ -6357,7 +6430,9 @@ local function handleMissionCallState(now)
             State.mission.callAnswerMode = nil
         end
     end
-    if not (CONFIG.AutoMission and CONFIG.MissionAutoCalls) then return end
+    -- v1.1.43: Auto Jujutsu Tech phone answers Ijichi's call even when
+    -- Auto-Mission itself is OFF (PhoneAutoJT runs the mission worker).
+    if not (CONFIG.MissionAutoCalls and (CONFIG.AutoMission == true or CONFIG.PhoneAutoJT == true)) then return end
     if callState == "ringing" then
         if now - State.mission.lastCallActionAt > 1.0 then
             local mode = missionCallAction("answer")
@@ -6866,6 +6941,185 @@ function FN.phoneStatusText()
     return table.concat(lines, "\n")
 end
 
+-- ── v1.1.43: Auto Jujutsu Tech phone ───────────────────────────────────────
+-- Live 2027-01-01: Clock In on the Jujutsu Tech phone is
+-- Titan.Remotes.Phone:FireServer("In") (the phone's App screen "Clock In"
+-- button does the same). Ijichi's call arrives ~15-20 s later; answering via
+-- PlayerScripts.Missions.CallAction:Fire("answer") sets MissionCall=talking
+-- and the client finishes the call itself (PhoneState=job, MissionCallId).
+-- The mission limo is Workspace.PickupClient.MissionLimo_*; stepping into it
+-- boards it and teleports to the mission world. The live mission thread is
+-- exposed by require(ReplicatedStorage.Utilities.Visuals.MissionMarkers).State():
+--   { on, job, stage, phase, tracked, targets = { {kind,name,sub,at,walk,own,tracked} }, route, guide }
+local function jtMissionState()
+    local ok, mm = pcall(function()
+        return require(ReplicatedStorage.Utilities.Visuals:WaitForChild("MissionMarkers", 5))
+    end)
+    if ok and type(mm) == "table" and type(mm.State) == "function" then
+        local ok2, st = pcall(mm.State)
+        if ok2 and type(st) == "table" then return st end
+    end
+    return nil
+end
+local function jtLimoPos()
+    local pc = workspace:FindFirstChild("PickupClient")
+    if not pc then return nil end
+    for _, m in ipairs(pc:GetChildren()) do
+        if m.Name:find("MissionLimo") then
+            local p = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart")
+            if p then return p.Position end
+        end
+    end
+    return nil
+end
+local function jtPhoneRemote()
+    local titan = ReplicatedStorage:FindFirstChild("Titan")
+    local rem = titan and titan:FindFirstChild("Remotes")
+    return rem and rem:FindFirstChild("Phone") or nil
+end
+local function jtTracked(mm)
+    if type(mm) ~= "table" then return nil end
+    local targets = mm.targets or {}
+    for _, t in ipairs(targets) do if t.tracked then return t end end
+    return targets[1]
+end
+-- Short CFrame-step travel segment (max ~1 s) so Auto-Farm can interleave and
+-- take over the moment a mission curse/curse user comes into range.
+local function jtTravelSegment(goalFn, stopDist, budget)
+    local t0 = os.clock()
+    local last = "moving"
+    while State.running and os.clock() - t0 < (budget or 0.9) do
+        if CONFIG.AutoFarm == true and State.farm.target ~= nil then return "yield" end
+        local goal = type(goalFn) == "function" and goalFn() or goalFn
+        if not goal then return "lost" end
+        local d, reason = stepToward(goal, stopDist or 4.5, "jtphone", { face = false, step = 24, delay = 0.06 })
+        last = tostring(reason or last)
+        if not d then return last end
+        if d <= (stopDist or 4.5) then return "arrived" end
+        if reason == "busy" then task.wait(0.07) else task.wait(0.06) end
+    end
+    return last
+end
+local function jtPhoneThink(now, callState)
+    local phoneState = tostring(LocalPlayer:GetAttribute("PhoneState") or "off")
+    local missionWith = LocalPlayer:GetAttribute("MissionWith")
+    local callId = tostring(LocalPlayer:GetAttribute("MissionCallId") or "")
+    local mm = jtMissionState()
+    local active = (mm and mm.on == true and mm.job ~= nil) or missionWith ~= nil or phoneState == "job"
+    if active then
+        local jt = State.mission.jt
+        local id = tostring((mm and mm.job) or callId)
+        if not jt or jt.id ~= id then
+            State.mission.jt = { id = id, startedAt = now }
+            State.mission.jtKey = ""
+            State.mission.jtRing = 0
+            log("Jujutsu Tech job active: %s (PhoneState=%s MissionWith=%s)", id, phoneState, tostring(missionWith))
+        end
+        if phoneState == "job" and missionWith == nil and not (mm and mm.on) then
+            -- Not in the mission world yet: walk into the mission limo to board.
+            if jtLimoPos() then
+                State.mission.phase = "jt_limo"
+                State.mission.status = string.format("Jujutsu Tech job %s: boarding the limo", id)
+                local r = jtTravelSegment(jtLimoPos, 2.6, 0.9)
+                if r == "lost" then State.mission.status = string.format("Jujutsu Tech job %s: limo left — waiting for the mission start", id) end
+                return true
+            end
+            State.mission.phase = "jt_wait"
+            State.mission.status = string.format("Jujutsu Tech job %s: waiting for the mission limo / mission start", id)
+            return true
+        end
+        if mm and mm.on then
+            local tracked = jtTracked(mm)
+            local key = string.format("%s|%s|%s|%s", id, tostring(mm.stage), tostring(mm.phase), tostring(tracked and (tracked.name or tracked.kind) or "none"))
+            if State.mission.jtKey ~= key then
+                State.mission.jtKey = key
+                State.mission.jtRing = 0
+                log("Jujutsu Tech job %s: stage %s phase %s — target %s (%s)%s", id, tostring(mm.stage), tostring(mm.phase),
+                    tostring(tracked and tracked.name or "none"), tostring(tracked and tracked.kind or "?"),
+                    tracked and tracked.at and string.format(" at (%.0f,%.0f,%.0f)", tracked.at.X, tracked.at.Y, tracked.at.Z) or "")
+            end
+            local tpos = tracked and tracked.at
+            if not tpos then
+                State.mission.phase = "jt_" .. tostring(mm.phase or "job")
+                State.mission.status = string.format("Jujutsu Tech job %s — %s: waiting for the next marker", id, tostring(mm.phase or "job"))
+                return true
+            end
+            local _, root = getChar()
+            local d = root and (tpos - root.Position).Magnitude or math.huge
+            local fighting = State.farm and (State.farm.missionFighting or (CONFIG.AutoFarm == true and State.farm.target ~= nil))
+            State.mission.phase = "jt_" .. tostring(mm.phase or "job")
+            if fighting then
+                State.mission.status = string.format("Jujutsu Tech job %s — %s: fighting %s while %s (%s) is tracked",
+                    id, tostring(mm.phase or "job"), tostring(State.farm.targetName or "mission target"),
+                    tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"))
+                return true
+            end
+            State.mission.status = string.format("Jujutsu Tech job %s — %s: %s (%s) %.0f studs", id, tostring(mm.phase or "job"),
+                tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"), d)
+            if d > 6 then
+                local goalFn = function()
+                    local st2 = jtMissionState()
+                    if not (st2 and st2.on) then return nil end
+                    local t2 = jtTracked(st2)
+                    return t2 and t2.at or nil
+                end
+                local r = jtTravelSegment(goalFn, 4.5, 0.9)
+                if r == "lost" then
+                    State.mission.status = string.format("Jujutsu Tech job %s: marker changed — re-reading", id)
+                elseif r == "blocked" then
+                    State.mission.status = string.format("Jujutsu Tech job %s: movement blocked — retrying", id)
+                end
+                return true
+            end
+            -- Close to the tracked spot: small ring so investigation/hunt
+            -- progresses and the hidden curse user comes into Auto-Farm range.
+            State.mission.jtRing = (State.mission.jtRing or 0) + 1
+            local ang = State.mission.jtRing * 0.45
+            local goal = Vector3.new(tpos.X + math.cos(ang) * 5, tpos.Y, tpos.Z + math.sin(ang) * 5)
+            stepToward(goal, 2.0, "jtphone", { face = false, step = 10, delay = 0.14 })
+            return true
+        end
+        State.mission.phase = "jt_wait"
+        State.mission.status = string.format("Jujutsu Tech job %s: waiting for mission data", id)
+        return true
+    end
+    if State.mission.jt and State.mission.jt.id then
+        local done = State.mission.jt
+        State.mission.jt = nil
+        State.mission.jtKey = ""
+        State.mission.jtDoneAt = now
+        log("Jujutsu Tech job ended: %s (%.0fs) — Lv %s exp %s/%s CP %s Yen %s", tostring(done.id), now - (done.startedAt or now),
+            tostring(LocalPlayer:GetAttribute("Level")), tostring(LocalPlayer:GetAttribute("Exp")), tostring(LocalPlayer:GetAttribute("ExpNext")),
+            tostring(LocalPlayer:GetAttribute("CursePoints")), tostring(LocalPlayer:GetAttribute("Yen")))
+        State.mission.nextJtClockAt = now + 8
+        State.mission.status = string.format("Jujutsu Tech job ended: %s — next Clock In in 8s", tostring(done.id))
+        return true
+    end
+    if phoneState == "waiting" or phoneState == "call" or callState == "ringing" or callState == "talking" then
+        State.mission.phase = "jt_call"
+        State.mission.status = string.format("Jujutsu Tech phone: %s%s", phoneState, callState and (" / call " .. tostring(callState)) or "")
+        return true
+    end
+    if CONFIG.MissionAutoStart and callState == nil and phoneState == "off" and missionWith == nil and not (mm and mm.on) then
+        if now >= (State.mission.nextJtClockAt or 0) then
+            local phone = jtPhoneRemote()
+            if phone then
+                local ok = pcall(function() phone:FireServer("In") end)
+                State.mission.nextJtClockAt = now + 20
+                State.mission.lastJtClockAt = now
+                if ok then log("Jujutsu Tech phone: Clock In sent (Phone:FireServer('In')) — waiting for Ijichi's call") end
+                State.mission.status = ok and "Jujutsu Tech phone: clocked in — waiting for Ijichi's call" or "Jujutsu Tech phone: Clock In failed to fire"
+            else
+                State.mission.status = "Jujutsu Tech phone: Phone remote missing"
+            end
+        else
+            State.mission.status = string.format("Jujutsu Tech phone: next Clock In in %.0fs", math.max(0, (State.mission.nextJtClockAt or 0) - now))
+        end
+        return true
+    end
+    return false
+end
+
 local function missionThink()
     local now = os.clock()
     local ch, root, hum = getChar()
@@ -6886,6 +7140,19 @@ local function missionThink()
     end
     State.mission.lastHP = hum.Health
     handleMissionCallState(now)
+    -- v1.1.43: Auto Jujutsu Tech phone gets first claim when enabled; when it
+    -- has nothing to do (or is OFF) the Kagemura/Contractor Auto-Mission logic
+    -- below runs as before.
+    if CONFIG.PhoneAutoJT == true then
+        local callStateNow = LocalPlayer:GetAttribute("MissionCall")
+        if jtPhoneThink(now, callStateNow) then return end
+    end
+    if CONFIG.AutoMission ~= true then
+        State.mission.phase = "idle"
+        State.mission.status = "Off (Auto-Mission OFF; JT phone idle)"
+        releaseMove("mission")
+        return
+    end
     local job = getJob()
     local oldJob = State.mission.job
     State.mission.job = job
@@ -7378,10 +7645,11 @@ end
 
 local function missionLoop()
     while State.running do
-        task.wait(CONFIG.AutoMission and 0.14 or 0.4)
-        local lastLifeBlocked = lastLifeActive() and CONFIG.AutoMission == true
-        if not CONFIG.AutoMission or lastLifeBlocked then
-            State.mission.status = lastLifeBlocked and "LAST LIFE — Auto-Mission blocked (LastLifeGuard)" or "Off"
+        local armed = CONFIG.AutoMission == true or CONFIG.PhoneAutoJT == true
+        task.wait(armed and 0.14 or 0.4)
+        local lastLifeBlocked = lastLifeActive() and armed
+        if not armed or lastLifeBlocked then
+            State.mission.status = lastLifeBlocked and "LAST LIFE — Auto-Mission / JT phone blocked (LastLifeGuard)" or "Off"
             State.mission.phase = "idle"
             State.mission.fieldHold = false
             releaseMove("mission")
@@ -8228,13 +8496,17 @@ end
 function FN.chargeLoop()
     while State.running do
         local ritualHolding = State.ritual and State.ritual.phase == "charging"
-        task.wait((CONFIG.AutoChargeCE or ritualHolding) and 0.12 or 0.5)
+        local A0 = State.abilities
+        local need0 = (CONFIG.AutoChargeForSkills ~= false and CONFIG.AutoAbilities == true) and A0 and A0.chargeNeed or nil
+        task.wait((CONFIG.AutoChargeCE or need0 or ritualHolding) and 0.1 or 0.5)
         local Q = State.charge
         if ritualHolding then
             Q.status = "Charging for the ritual (ritual worker holds Charge)"
             continue
         end
-        if not CONFIG.AutoChargeCE then
+        local A = State.abilities
+        local need = (CONFIG.AutoChargeForSkills ~= false and CONFIG.AutoAbilities == true) and A and A.chargeNeed or nil
+        if not CONFIG.AutoChargeCE and not need then
             if Q.holding then FN.setChargeKey(false) end
             Q.holding = false
             Q.blockedHere = false
@@ -8246,7 +8518,9 @@ function FN.chargeLoop()
         local lp = LocalPlayer
         local ce = tonumber(lp:GetAttribute("CursedEnergy")) or 0
         local maxCE = tonumber(lp:GetAttribute("MaxCursedEnergy")) or 0
+        local now = os.clock()
         local reason = nil
+        local skillMode = false
         if not (ch and root and hum) or hum.Health <= 0 then
             reason = "character unavailable"
         elseif maxCE <= 1 then
@@ -8257,38 +8531,67 @@ function FN.chargeLoop()
             reason = "low HP"
         elseif CONFIG.UnderMapHover or State.hover.active or State.hover.returning then
             reason = "under-map hover"
-        elseif CONFIG.AutoMission or CONFIG.AutoFarm or CONFIG.AutoZeninRitual then
-            reason = "combat automation active"
         elseif lp:GetAttribute("InMenu") == true or lp:GetAttribute("InDialogue") == true
             or lp:GetAttribute("InventoryOpen") == true or lp:GetAttribute("PhoneOpen") == true then
             reason = "menu open"
-        elseif FN.isInCombat and FN.isInCombat() then
-            reason = "in combat"
-        elseif hum.MoveDirection.Magnitude > 0.12 then
-            reason = "moving"
         else
-            local st = hum:GetState()
-            if st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall
-                or st == Enum.HumanoidStateType.Climbing or st == Enum.HumanoidStateType.Swimming then
-                reason = "airborne"
-            elseif State.parry and State.parry.lastSwingAt and (os.clock() - State.parry.lastSwingAt) < 1.5 then
-                reason = "recent enemy swing"
-            elseif State.lastAttackVisualAt and (os.clock() - State.lastAttackVisualAt) < 2.0 then
-                reason = "recent attack visual"
-            else
-                local radius = clampf(CONFIG.AutoChargeSafeRadius, 10, 150)
-                local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
-                if ents then
-                    for _, model in ipairs(ents:GetChildren()) do
-                        if model:IsA("Model") then
-                            local mhum = model:FindFirstChildOfClass("Humanoid")
-                            if mhum and mhum.Health > 0 then
-                                local mp = entityPos(model)
-                                if mp and (mp - root.Position).Magnitude <= radius
-                                    and (isCurse(model) or (isKaisen(model) and isKaisenHostile(model))
-                                        or model:GetAttribute("Faction") == "CurseUser" or model:GetAttribute("CurseUser") == true) then
-                                    reason = string.format("hostile within %d studs", math.floor(radius))
-                                    break
+            if need then
+                -- v1.1.43: charge CE only because a configured skill is ready
+                -- and unaffordable. Allowed during Auto-Farm / Auto-Mission /
+                -- JT missions, but still cancelled by red zones on you, an
+                -- active Block, a pending dodge, movement or low HP.
+                local targetCost = tonumber(need.cost) or 0
+                local dangerNow = State.danger and (State.danger.activeNow == true
+                    or (State.danger.lastEscapeAt and (now - State.danger.lastEscapeAt) < 0.35))
+                local dodgeAt = (State.dodge and State.dodge.at ~= nil) or (State.ritual and State.ritual.dodgeAt ~= nil)
+                local blocking = State.parry and (State.parry.autoDown == true or ((State.parry.blockUntil or 0) > now))
+                local moving = State.moveLock and State.moveLock.expires and State.moveLock.expires > now
+                if ce >= targetCost then
+                    reason = string.format("enough CE for %s (%.0f/%.0f)", tostring(need.name or "skill"), ce, targetCost)
+                elseif dangerNow then
+                    reason = "red zone on you — skill charge paused"
+                elseif dodgeAt then
+                    reason = "dodge pending"
+                elseif blocking then
+                    reason = "blocking"
+                elseif moving then
+                    reason = "moving"
+                else
+                    skillMode = true
+                end
+            end
+            if not reason and not skillMode then
+                if CONFIG.AutoMission or CONFIG.AutoFarm or CONFIG.AutoZeninRitual then
+                    reason = "combat automation active"
+                elseif FN.isInCombat and FN.isInCombat() then
+                    reason = "in combat"
+                elseif hum.MoveDirection.Magnitude > 0.12 then
+                    reason = "moving"
+                else
+                    local st = hum:GetState()
+                    if st == Enum.HumanoidStateType.Jumping or st == Enum.HumanoidStateType.Freefall
+                        or st == Enum.HumanoidStateType.Climbing or st == Enum.HumanoidStateType.Swimming then
+                        reason = "airborne"
+                    elseif State.parry and State.parry.lastSwingAt and (now - State.parry.lastSwingAt) < 1.5 then
+                        reason = "recent enemy swing"
+                    elseif State.lastAttackVisualAt and (now - State.lastAttackVisualAt) < 2.0 then
+                        reason = "recent attack visual"
+                    else
+                        local radius = clampf(CONFIG.AutoChargeSafeRadius, 10, 150)
+                        local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+                        if ents then
+                            for _, model in ipairs(ents:GetChildren()) do
+                                if model:IsA("Model") then
+                                    local mhum = model:FindFirstChildOfClass("Humanoid")
+                                    if mhum and mhum.Health > 0 then
+                                        local mp = entityPos(model)
+                                        if mp and (mp - root.Position).Magnitude <= radius
+                                            and (isCurse(model) or (isKaisen(model) and isKaisenHostile(model))
+                                                or model:GetAttribute("Faction") == "CurseUser" or model:GetAttribute("CurseUser") == true) then
+                                            reason = string.format("hostile within %d studs", math.floor(radius))
+                                            break
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -8300,10 +8603,14 @@ function FN.chargeLoop()
             if not Q.holding then
                 local ok = FN.setChargeKey(true)
                 Q.holding = ok
-                Q.startedAt = os.clock()
+                Q.startedAt = now
                 Q.startCe = ce
                 Q.blockedHere = false
-                log("Auto-charge CE: holding Charge (CE %.0f/%.0f)", ce, maxCE)
+                if skillMode and need then
+                    log("Auto-charge CE: holding Charge for %s (need %.0f, CE %.0f/%.0f)", tostring(need.name or "skill"), tonumber(need.cost) or 0, ce, maxCE)
+                else
+                    log("Auto-charge CE: holding Charge (CE %.0f/%.0f)", ce, maxCE)
+                end
             end
             -- v1.1.29: only report charging when the game is actually charging.
             -- In Kagenuma (safe zone and the open ground just outside) the game
@@ -8323,6 +8630,8 @@ function FN.chargeLoop()
                 Q.status = "Could not hold Charge (key send failed)"
             elseif Q.blockedHere then
                 Q.status = string.format("Holding Charge — CE not rising (charging looks blocked here) • CE %.0f/%.0f", ce, maxCE)
+            elseif skillMode and need then
+                Q.status = string.format("Charging CE for %s (need %.0f) — CE %.0f/%.0f (auto-stops on red zone/block/low HP)", tostring(need.name or "skill"), tonumber(need.cost) or 0, ce, maxCE)
             else
                 Q.status = string.format("Charging while idle & safe — CE %.0f/%.0f (stops on movement/threat)", ce, maxCE)
             end
@@ -10066,17 +10375,118 @@ end
 -- Category 2: hotbar ability rotation + ClashChant / VeilChant QTE solvers
 -- ────────────────────────────────────────────────────────────────────────────
 
+-- v1.1.43 helpers: real cooldown / cast state for a hotbar tool, read from the
+-- local entity's Behavior table. Live 2027-01-01: pressing Divine Dogs (slot 2)
+-- cost 189→171 CE and produced DivineDogsCall=0.04 then DivineDogsCooldown
+-- 11.12 → 10.87 → …. Other tools follow <ToolNameWithoutSpaces>Cooldown.
+local abilityER = nil
+local function abilityReplicator()
+    if not abilityER then
+        local ok, mod = pcall(function() return require(ReplicatedStorage.Entity.Replicators.EntityReplicator) end)
+        if ok and type(mod) == "table" then abilityER = mod end
+    end
+    return abilityER
+end
+local function abilityNorm(s) return string.lower(tostring(s or "")):gsub("[^%w]", "") end
+local function abilityHotbarTool(slot)
+    if type(slot) ~= "number" then return nil end
+    local barNow = tonumber(LocalPlayer:GetAttribute("BarNow")) or 1
+    for _, parent in ipairs({ LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack") }) do
+        if parent then
+            for _, tool in ipairs(parent:GetChildren()) do
+                if tool:IsA("Tool") then
+                    local s = tonumber(tool:GetAttribute(barNow == 2 and "HotbarSlot2" or "HotbarSlot")) or tonumber(tool:GetAttribute("HotbarSlot"))
+                    if s == slot then return tool end
+                end
+            end
+        end
+    end
+    return nil
+end
+local function abilityCooldownState(tool)
+    local res = { cooling = false, casting = false, remaining = 0 }
+    local er = abilityReplicator()
+    local ent = er and er.Entity
+    local beh = ent and ent.Behavior
+    if not beh then return res end
+    local ok, all = pcall(function() return beh:GetAllBehaviors() end)
+    if not ok or type(all) ~= "table" then return res end
+    local key = abilityNorm(tool.Name)
+    for name, b in pairs(all) do
+        local nk = abilityNorm(name)
+        if nk:sub(-8) == "cooldown" then
+            local base = nk:sub(1, -9)
+            if base == key or base:find(key, 1, true) ~= nil then
+                res.cooling = true
+                res.remaining = math.max(res.remaining, tonumber(b and b.LifeTime) or 0)
+            end
+        else
+            local base = nil
+            if nk:sub(-4) == "call" then base = nk:sub(1, -5)
+            elseif nk:sub(-4) == "cast" then base = nk:sub(1, -5)
+            elseif nk:sub(-8) == "activate" then base = nk:sub(1, -9)
+            end
+            if base and (base == key or base:find(key, 1, true) ~= nil) then res.casting = true end
+        end
+    end
+    return res
+end
+local function abilityIsUntamed(tool, tamed)
+    if tool:GetAttribute("WeaponClass") ~= "Ten Shadows" then return false end
+    return not FN.ritualShadowTamed(tool.Name, tamed)
+end
+local function abilitySlotList()
+    local list = {}
+    for token in string.gmatch(tostring(CONFIG.AutoAbilitySlots or ""), "[^,]+") do
+        local n = tonumber(trim(token))
+        if n and n == math.floor(n) and n >= 1 and n <= 6 and not table.find(list, n) then list[#list + 1] = n end
+    end
+    return list
+end
+
 function FN.abilityLoop()
     while State.running do
-        task.wait(CONFIG.AutoAbilities and 0.25 or 1.0)
+        task.wait(CONFIG.AutoAbilities and 0.08 or 0.6)
         local A = State.abilities
         if not CONFIG.AutoAbilities then
             A.status = "Off"
+            A.chargeNeed = nil
+            A.pending = nil
         else
-            local _, root, hum = getChar()
+            local now = os.clock()
+            local ch, root, hum = getChar()
             local inMenu = LocalPlayer:GetAttribute("InMenu") == true or LocalPlayer:GetAttribute("InDialogue") == true
             local ritual = State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true
             local fighting = State.farm.target ~= nil and (CONFIG.AutoFarm == true or (CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true))
+            -- Learn the CE cost of the last cast 0.9 s after the key tap, and
+            -- detect a cast that never started (CE was short / no cooldown).
+            if A.pending and now >= (A.pending.at or 0) then
+                local P = A.pending
+                A.pending = nil
+                local ceNow = tonumber(LocalPlayer:GetAttribute("CursedEnergy")) or 0
+                local delta = (tonumber(P.before) or ceNow) - ceNow
+                local tool = abilityHotbarTool(P.slot)
+                local cd = tool and abilityCooldownState(tool) or nil
+                if delta >= 1 and delta <= 180 and (P.name or "") ~= "" then
+                    local learned = math.floor(delta + 0.5)
+                    if A.cost[P.name] ~= learned then
+                        A.cost[P.name] = learned
+                        log("Auto-ability: %s costs %d CE (learned)", P.name, learned)
+                    end
+                end
+                if tool and not (cd and (cd.cooling or cd.casting)) then
+                    if tool:GetAttribute("WeaponClass") == "Ten Shadows" and not (delta >= 1) then
+                        local est = math.max((tonumber(A.cost[P.name]) or 16) + 6, (tonumber(P.before) or 0) + 8)
+                        A.cost[P.name] = math.min(est, 239)
+                        log("Auto-ability: %s did not cast at CE %.0f — raising its CE estimate to %d", P.name, tonumber(P.before) or 0, A.cost[P.name])
+                    elseif not (delta >= 1) then
+                        -- Tool has a cooldown name we cannot match: fall back to
+                        -- the configured interval so we do not spam it.
+                        if A.nextAtBySlot then A.nextAtBySlot[P.name] = now + clampf(CONFIG.AutoAbilityInterval, 1, 60) end
+                    end
+                end
+            end
+            A.chargeNeed = nil
             if not (root and hum) or hum.Health <= 0 then
                 A.status = "Waiting for character"
             elseif ritual then
@@ -10087,30 +10497,73 @@ function FN.abilityLoop()
                 A.status = "Paused: menu/dialogue is open"
             elseif not fighting then
                 A.status = "Waiting for an Auto-Farm / Auto-Mission combat target"
-            elseif os.clock() >= (A.nextAt or 0) then
-                local list = {}
-                for token in string.gmatch(tostring(CONFIG.AutoAbilitySlots or ""), "[^,]+") do
-                    local n = tonumber(trim(token))
-                    if n and n == math.floor(n) and n >= 1 and n <= 6 and not table.find(list, n) then list[#list + 1] = n end
-                end
+            else
+                local list = abilitySlotList()
                 if #list == 0 then
                     A.status = "No valid slots configured (use 1-6 separated by commas)"
-                    A.nextAt = os.clock() + 2.0
                 else
-                    local idx = ((A.index or 0) % #list) + 1
-                    A.index = idx
-                    local slot = list[idx]
-                    pcall(FN.ensureWeaponEquipped)
-                    local ok = FN.tapRitualHotkey(slot)
-                    if ok then
-                        A.count = (A.count or 0) + 1
-                        A.lastSlot = slot
-                        A.status = string.format("Used hotbar slot %d (rotation %d/%d, next in %ds)", slot, idx, #list, math.floor(CONFIG.AutoAbilityInterval))
-                        log("Auto-ability: hotbar slot %d", slot)
-                    else
-                        A.status = "Hotbar key send failed (VirtualInputManager unavailable)"
+                    local tamed = tostring(LocalPlayer:GetAttribute("TamedShadows") or "")
+                    A.tamedList = tamed
+                    local ce = tonumber(LocalPlayer:GetAttribute("CursedEnergy")) or 0
+                    local ready, needCheapest = {}, nil
+                    local skipped = 0
+                    for _, slot in ipairs(list) do
+                        local tool = abilityHotbarTool(slot)
+                        if tool and tool:GetAttribute("WeaponClass") ~= "Mimic" then
+                            if abilityIsUntamed(tool, tamed) then
+                                skipped = skipped + 1
+                            else
+                                local cd = abilityCooldownState(tool)
+                                local guard = A.nextAtBySlot and A.nextAtBySlot[tool.Name] or 0
+                                if not cd.cooling and not cd.casting and now >= guard then
+                                    local cost = tonumber(A.cost[tool.Name]) or 16
+                                    if ce >= cost then
+                                        ready[#ready + 1] = { slot = slot, tool = tool, cost = cost }
+                                    elseif (tonumber(needCheapest and needCheapest.cost) or 1e9) > cost then
+                                        needCheapest = { slot = slot, name = tool.Name, cost = cost }
+                                    end
+                                end
+                            end
+                        end
                     end
-                    A.nextAt = os.clock() + clampf(CONFIG.AutoAbilityInterval, 1, 60)
+                    A.skippedUntamed = skipped
+                    if needCheapest and CONFIG.AutoChargeForSkills ~= false then
+                        A.chargeNeed = needCheapest
+                    end
+                    local charging = State.charge and State.charge.holding == true
+                    if charging then
+                        A.status = string.format("Waiting for CE charge: %s needs %.0f CE (have %.0f)", tostring(A.chargeNeed and A.chargeNeed.name or "skill"), tonumber(A.chargeNeed and A.chargeNeed.cost) or 0, ce)
+                    elseif #ready > 0 then
+                        local pick = ready[1]
+                        if now >= (A.nextAt or 0) then
+                            pcall(FN.ensureWeaponEquipped)
+                            local before = ce
+                            local ok = FN.tapRitualHotkey(pick.slot)
+                            if ok then
+                                A.count = (A.count or 0) + 1
+                                A.lastSlot = pick.slot
+                                A.lastName = pick.tool.Name
+                                A.lastAt = now
+                                A.nextAt = now + 0.22
+                                if A.nextAtBySlot then A.nextAtBySlot[pick.tool.Name] = now + 0.45 end
+                                A.pending = { name = pick.tool.Name, before = before, at = now + 0.9, slot = pick.slot }
+                                A.status = string.format("Cast %s (slot %d) — cooldown-driven", pick.tool.Name, pick.slot)
+                                log("Auto-ability: %s (slot %d, CD ready, CE %.0f)", pick.tool.Name, pick.slot, ce)
+                            else
+                                A.status = "Hotbar key send failed (VirtualInputManager unavailable)"
+                            end
+                        end
+                    else
+                        local bits = {}
+                        for _, slot in ipairs(list) do
+                            local tool = abilityHotbarTool(slot)
+                            if tool and tool:GetAttribute("WeaponClass") ~= "Mimic" and not abilityIsUntamed(tool, tamed) then
+                                local cd = abilityCooldownState(tool)
+                                if cd.cooling then bits[#bits + 1] = string.format("%s %.1fs", tool.Name, cd.remaining) elseif cd.casting then bits[#bits + 1] = tool.Name .. " casting" end
+                            end
+                        end
+                        A.status = #bits > 0 and ("All skills cooling: " .. table.concat(bits, ", ")) or (skipped > 0 and "Only untamed Ten Shadows tools configured — skipped" or "No ready skill found in configured slots")
+                    end
                 end
             end
         end
