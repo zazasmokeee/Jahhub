@@ -1275,6 +1275,23 @@
 --     max(7 studs, 75% of the step).
 --   * Humanoid-walking progress watchdog: if the current waypoint isn't getting
 --     closer for ~2 s (16 calls), repath (was: oscillating in place for 8 s).
+--
+-- v1.2.5 (2027-01-01 ~16:12 ET) — user: "instead of attacking and attaching its
+--   orbiting around them" / "please fix". Live school job 16:07-16:09: the
+--   character circled Akane Kirishima for minutes, took hits from 111 → 1 HP and
+--   was downed repeatedly, with no "Attack position: glued" / "grip downed"
+--   lines at all. Cause: **both Auto-Farm and Mission-Auto-Fight were OFF** in
+--   the saved options (MissionAutoFight=false, AutoFarm=false), so farmLoop's
+--   offensiveOn was false — no attack selector, no attach, and no emergency
+--   instant-heal "fighting" flag; the only motion left was the mission travel
+--   ring around the tracked curse (orbiting). Fix: re-enabled MissionAutoFight
+--   live (and in CalamityGameHub_options.json) → attach "glued above Akane
+--   Kirishima", "grip downed Akane Kirishima (attempt 1)", emergency onigiri
+--   1→16→32→43 HP, bandage 58→84 HP, Lives 3/3 intact, job progressing.
+--   Code guard: when a concrete job curse is tracked within reach and BOTH
+--   Auto-Farm and Mission-Auto-Fight are OFF, the ring step no longer orbits —
+--   the hub holds still and logs/status why it isn't attacking (enable one of
+--   the two toggles to attack/attach).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1287,7 +1304,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.4"
+local APP_VERSION = "1.2.5"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -10384,6 +10401,26 @@ local function jtPhoneThink(now, callState)
             end
             -- Close to the tracked spot: small ring so investigation/hunt
             -- progresses and the hidden curse user comes into Auto-Farm range.
+            -- v1.2.5: if BOTH Auto-Farm and Auto-Mission auto-fight are OFF, a job
+            -- curse that is already here cannot be attacked — the old ring step
+            -- just orbited around it ("instead of attacking and attaching its
+            -- orbiting around them"; live 16:08 school: MissionAutoFight had been
+            -- switched off, so the character circled Akane Kirishima without a
+            -- single swing and took hits until downed). Hold still and say why.
+            local kindLow = string.lower(tostring(tracked and tracked.kind or ""))
+            if not fighting and not CONFIG.AutoFarm and not CONFIG.MissionAutoFight
+                and (kindLow == "jobcurse" or kindLow == "curse" or kindLow == "curseuser" or kindLow == "boss") then
+                if not State.mission.jtNoFightWarnAt or now - State.mission.jtNoFightWarnAt > 15 then
+                    State.mission.jtNoFightWarnAt = now
+                    log("Auto-Mission: Auto-Farm and Mission-Auto-Fight are both OFF — holding at %s without attacking (enable Mission-Auto-Fight or Auto-Farm to attack/attach)", tostring(tracked and tracked.name or "the curse"))
+                end
+                State.mission.status = string.format("Jujutsu Tech job %s — %s: at %s (%.0f studs) — Auto-Farm and Mission-Auto-Fight are OFF, so it won't be attacked", id, tostring(mm.phase or "job"), tostring(tracked and tracked.name or "the curse"), d)
+                if State.mission.jtPath then
+                    if FN.JTRoute.cancelPathTween then FN.JTRoute.cancelPathTween() end
+                    State.mission.jtPath = nil
+                end
+                return true
+            end
             State.mission.jtRing = (State.mission.jtRing or 0) + 1
             local ang = State.mission.jtRing * 0.45
             local goal = Vector3.new(tpos.X + math.cos(ang) * 5, tpos.Y, tpos.Z + math.sin(ang) * 5)
