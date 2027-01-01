@@ -7251,7 +7251,17 @@ local function attachLoop()
     if target and tpos then
         local downed = entityDowned(target)
         local playerGripped = LocalPlayer:GetAttribute("Gripped") == true
-        if downed or playerGripped or (State.farm and (State.farm.executeAttempts or 0) > 0) then
+        -- v1.2.20: a PlatformStanding target is only "downed for gripping" when it is
+        -- actually low (<= 12 HP) or a grip is already in progress. Stationary bosses
+        -- such as the Ten Shadows ritual Toad stay PlatformStanding at full HP —
+        -- treating them as downed put the attach loop into its hold-only branch (no
+        -- XZ re-centering above the target after a red-zone dodge). Those keep the
+        -- normal smooth glue.
+        local gripAttempts = (State.farm and (State.farm.executeAttempts or 0)) or 0
+        local thT = target:FindFirstChildOfClass("Humanoid")
+        local thpHp = (thT and thT.Health) or 0
+        local gripBusy = playerGripped or gripAttempts > 0 or (downed and thpHp <= 12)
+        if gripBusy then
             A.active = false
             A.paused = playerGripped and "gripped" or "downed"
             A.target = nil
@@ -7400,8 +7410,12 @@ local function attachLoop()
                 root.CFrame = root.CFrame + delta.Unit * math.min(d, MAX_STEP)
             end
             if mode == "above" then facePositionPitched(tpos) else facePosition(tpos) end
-            if not A.active or A.target ~= target or A.mode ~= mode then
+            -- v1.2.20: log the glue once per target/mode (the dodge pause clears
+            -- A.active every few seconds, which made this log repeat on every re-glue).
+            if A.loggedTarget ~= target or A.loggedMode ~= mode then
                 A.count = (A.count or 0) + 1
+                A.loggedTarget = target
+                A.loggedMode = mode
                 local nm = tostring(target:GetAttribute("CurseName") or target:GetAttribute("KaisenName") or target.Name)
                 A.targetName = nm
                 log("Attack position: glued %s %s (held in place, unanchored)", mode, nm)
