@@ -810,6 +810,15 @@
 --   to real curses / mission CurseUsers (mission-tagged Civilians such as
 --   567a8974 have MissionStage=nil and were briefly chosen) and widens the
 --   mission-loot detour from 110 to 150 studs.
+--
+-- v1.1.58 (2027-01-01 ~12:00 ET) — live 11:55: undercity reached stage 3, and
+--   the character (now Lv 6, GradeExp 690/690, onigiri 3 from loot) stood on
+--   the tracked pin "District 1's west towers (search) — Lying low" for 45+ s
+--   while the stage-3 job curse "What They Sealed" (MissionStage=3) waited
+--   645 studs away in the guild room. v1.1.58 adds a pin-stuck watchdog: after
+--   standing within 9 studs of a search/hunt pin for 6 s with the stage/phase
+--   unchanged, the follower goes for the job's own current-stage curse (and
+--   keeps hunting it for that pin until the stage advances).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -822,7 +831,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.57"
+local APP_VERSION = "1.1.58"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1729,6 +1738,9 @@ local State = {
         -- v1.1.54: current Jujutsu Tech MissionMarkers snapshot for Auto-Farm
         -- job-target filtering (job name, stage, tracked pin)
         jtMM = nil,
+        -- v1.1.58: pin-stuck watchdog
+        jtAtPinSince = nil,
+        jtPinHuntKey = nil,
         -- v1.1.56: mission lootbox detour state
         jtLootPrompt = nil,
         jtLootSince = 0,
@@ -8075,6 +8087,8 @@ local function jtPhoneThink(now, callState)
             State.mission.jt = { id = id, startedAt = now }
             State.mission.jtKey = ""
             State.mission.jtRing = 0
+            State.mission.jtAtPinSince = nil
+            State.mission.jtPinHuntKey = nil
             State.mission.jtLootPrompt = nil
             State.mission.jtLootSince = 0
             State.mission.jtLootFireAt = 0
@@ -8106,6 +8120,8 @@ local function jtPhoneThink(now, callState)
                 State.mission.jtKey = key
                 State.mission.jtRing = 0
                 State.mission.jtPath = nil
+                State.mission.jtAtPinSince = nil
+                State.mission.jtPinHuntKey = nil
                 if via then
                     State.mission.jtWalkMode = id
                     State.mission.jtDoorAt = 0
@@ -8117,6 +8133,48 @@ local function jtPhoneThink(now, callState)
                     via and string.format(" — route via door %s → %s", tostring(via.Name), tostring(via.Object)) or "")
             end
             local tpos = tracked and tracked.at
+            -- v1.1.58: pin-stuck watchdog. Live 11:55 undercity stage 3: the
+            -- tracked pin "District 1's west towers (search) — Lying low" sat
+            -- under the character for 45+ s while the stage-3 curse "What They
+            -- Sealed" (MissionStage=3) waited 645 studs away in the guild room;
+            -- the phase stayed "investigate". After 6 s standing on a
+            -- search/hunt pin without the stage/phase changing, go for the job's
+            -- own current-stage curse instead (and keep doing so for that pin).
+            local phaseLow = string.lower(tostring(mm.phase or ""))
+            local pinKey = string.format("%s|%s|%s|%s", tostring(id), tostring(mm.stage), tostring(mm.phase),
+                tostring(tracked and tracked.name or ""))
+            if tpos and State.mission.jtPinHuntKey == pinKey then
+                local fbP, fbPPos, fbPName = FN.JTRoute.stageCurse(id, tonumber(mm.stage) or 0)
+                if fbP and fbPPos then
+                    tracked = { kind = "jobcurse", name = fbPName or "job curse", at = fbPPos }
+                    tpos = fbPPos
+                else
+                    State.mission.jtPinHuntKey = nil
+                end
+            end
+            if tpos and State.mission.jtPinHuntKey ~= pinKey and (phaseLow == "investigate" or phaseLow == "hunt") then
+                local _, r0 = getChar()
+                local atPin = r0 and FN.JTRoute.flatDist(r0.Position, tpos) <= 9.0
+                if atPin then
+                    State.mission.jtAtPinSince = State.mission.jtAtPinSince or now
+                else
+                    State.mission.jtAtPinSince = nil
+                end
+                if atPin and (now - (State.mission.jtAtPinSince or now)) > 6.0 then
+                    local fbPin, fbPinPos, fbPinName = FN.JTRoute.stageCurse(id, tonumber(mm.stage) or 0)
+                    if fbPin and fbPinPos and FN.JTRoute.flatDist(fbPinPos, tpos) > 12 then
+                        local pinName = tostring(tracked and tracked.name or "?")
+                        State.mission.jtPinHuntKey = pinKey
+                        State.mission.jtFbKey = pinKey
+                        tracked = { kind = "jobcurse", name = fbPinName or "job curse", at = fbPinPos }
+                        tpos = fbPinPos
+                        log("Jujutsu Tech job %s: stuck at pin %s for 6s — going for the job's own curse %s at (%.0f,%.0f,%.0f)",
+                            id, pinName, tostring(fbPinName or "?"), fbPinPos.X, fbPinPos.Y, fbPinPos.Z)
+                    end
+                end
+            elseif not tpos then
+                State.mission.jtAtPinSince = nil
+            end
             if not tpos then
                 -- v1.1.56: no marker pin (phase "hunt"/"waiting") — fall back to
                 -- the job's own current-stage curse (Mission=<job> + MissionStage)
@@ -8255,6 +8313,8 @@ local function jtPhoneThink(now, callState)
         State.mission.jtRecoverCount = 0
         State.mission.jtNoPathAt = 0
         State.mission.jtMM = nil
+        State.mission.jtAtPinSince = nil
+        State.mission.jtPinHuntKey = nil
         State.mission.jtLootPrompt = nil
         State.mission.jtLootSince = 0
         State.mission.jtLootFireAt = 0
