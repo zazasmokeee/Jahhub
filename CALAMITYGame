@@ -605,6 +605,30 @@
 --     1.0 s to 1.6 s (Call→Cooldown can straddle 1.0 s) and the per-tool cast
 --     guard is 2.0 s. Costs stay at the safe base (Divine Dogs 18, others 20)
 --     and are only raised after a verified no-cast.
+--
+-- v1.1.46 (2027-01-01 ~03:30 ET) — live fixes from the Grade-3 assessment run:
+--   * ASSESSOR SAFETY: the Grade-3 assessor is Faction=Kaisen +
+--     Assessor=<MissionWith> (live 03:25 "undercity": Kohei Kondo, HP 320).
+--     v1.1.45's FarmTargets="both" inside a JT mission made Auto-Farm glue
+--     behind and attack him (320/320 HP — no damage dealt; disabled at once).
+--     Auto-Farm now never targets any model with an Assessor attribute, and
+--     KaisenFolk townsfolk are excluded from "both" mode. The JT worker no
+--     longer flips FarmTargets at all: mission CurseUsers are already allowed
+--     via isMissionEnemy() and Curse enemies via isCurse(), so "curses" is
+--     the safe setting inside missions too.
+--   * ABILITY COSTS: measured live in town at CE 189 (03:28:24-03:29:14):
+--     Divine Dogs 18 (189→171; Call 0.2 s → Cooldown 11.2 s), Toad 16
+--     (171→155; ToadCooldown ~10 s), Rabbit Escape 24 (189→165; bare
+--     "RabbitEscape" wind-up 3.5 s → RabbitEscapeCooldown 23.4 s). The old
+--     loop only recognised Cooldown/Call/Cast/Activate behaviors, so it
+--     re-tapped Rabbit during its 3.5 s wind-up and every failed check raised
+--     the estimate by before+8 — costs snowballed to 195.8/197, above max CE
+--     189, so no skill could ever cast again. v1.1.46 recognises a bare
+--     behavior matching the tool name as casting, uses the measured base
+--     costs, raises an estimate only after two consecutive misses at a CE
+--     already above it, caps estimates at 120 CE, and spaces casts 0.65 s
+--     apart (0.22 s could burn several taps into one animation).
+--   * Also fixed: the "hit" job pin path and KaisenFolk exclusion above.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -617,7 +641,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.45"
+local APP_VERSION = "1.1.46"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1406,6 +1430,7 @@ local State = {
         status = "Off", count = 0, lastSlot = 0, index = 0, nextAt = 0,
         -- v1.1.43: cooldown-driven rotation + CE charging
         chargeNeed = nil, cost = {}, lastTap = {}, nextAtBySlot = {}, pending = nil,
+        failCount = {},
         lastName = "", skippedUntamed = 0, tamedList = "",
     },
     chants = { pending = {}, status = "Idle", count = 0, last = "" },
@@ -5691,6 +5716,11 @@ local function farmTargetAllowed(model, job)
     if not hum or hum.Health <= 0 then return false, false end
     if model == LocalPlayer.Character or Players:GetPlayerFromCharacter(model) then return false, false end
     local curse = isCurse(model)
+    -- v1.1.46: NEVER attack a Jujutsu Tech assessor. The Grade-3 assessment
+    -- observer is Faction=Kaisen + Assessor=<MissionWith> (live 03:25
+    -- "undercity": Kohei Kondo, HP 320). FarmTargets="both" made Auto-Farm
+    -- glue behind and attack him; he stayed 320/320 only because we stopped.
+    if model:GetAttribute("Assessor") ~= nil then return false, curse end
     -- v1.1.21: an explicit target pick restricts Auto-Farm to that exact
     -- target by display name — including CurseUser bosses (Maki / Choso /
     -- Mei Mei / challenge bosses) that normal Auto-Farm never attacks.
@@ -5727,7 +5757,10 @@ local function farmTargetAllowed(model, job)
     if curse or missionEnemy then
         allow = true
     elseif npc then
-        allow = CONFIG.FarmTargets == "both"
+        -- v1.1.46: KaisenFolk are ordinary townsfolk (the 03:00 near-death
+        -- came from "both" targeting them). Only non-folk Kaisen can be a
+        -- "both" target; a "hit" job's own pin is still allowed below.
+        allow = CONFIG.FarmTargets == "both" and model:GetAttribute("KaisenFolk") ~= true
         if not allow and CONFIG.AutoMission and job and tostring(job.Kind) == "hit" then
             local pinName = tostring(job.PinName or "")
             local kn = tostring(model:GetAttribute("KaisenName") or "")
@@ -7049,15 +7082,13 @@ local function jtPhoneThink(now, callState)
     if active then
         local jt = State.mission.jt
         local id = tostring((mm and mm.job) or callId)
-        -- v1.1.45: only target CurseUsers while actually inside a JT mission
-        -- world (cu_* bosses are CurseUsers). Outside missions Auto-Farm must
-        -- keep its normal FarmTargets (curses) — live 03:00 Auto-Farm with
-        -- FarmTargets=both brawled Kagenuma NPCs and dropped the character to
-        -- 0.04 HP (saved only by reaching The Teahouse safe zone).
-        if CONFIG.AutoFarm == true and ((mm and mm.on == true) or missionWith ~= nil) then
-            if State.mission.jtFarmPrev == nil then State.mission.jtFarmPrev = tostring(CONFIG.FarmTargets or "curses") end
-            if CONFIG.FarmTargets ~= "both" then CONFIG.FarmTargets = "both" end
-        end
+        -- v1.1.46: do NOT flip FarmTargets to "both" inside JT missions.
+        -- v1.1.45 did, to catch cu_* bosses, but "both" also admits every
+        -- Faction=Kaisen NPC — including the Grade-3 assessor Kohei Kondo
+        -- (Assessor=3164938750), whom Auto-Farm attacked at 03:25. Mission
+        -- CurseUsers are already allowed by isMissionEnemy() and Curse
+        -- enemies by isCurse(), so the user's "curses" setting is kept.
+        -- A legacy jtFarmPrev (set by v1.1.45) is still restored on job end.
         if not jt or jt.id ~= id then
             State.mission.jt = { id = id, startedAt = now }
             State.mission.jtKey = ""
@@ -10473,6 +10504,12 @@ local function abilityReplicator()
     return abilityER
 end
 local function abilityNorm(s) return string.lower(tostring(s or "")):gsub("[^%w]", "") end
+-- v1.1.46: CE costs measured live in town at full CE 189 with no combat
+-- (CL105/CL106, 03:28:24-03:29:14): Divine Dogs 189→171 = 18; Toad 171→155
+-- = 16; Rabbit Escape 189→165 = 24. Everything else keeps the 20 default
+-- until a cast is observed.
+local ABILITY_BASE_COST = { ["Divine Dogs"] = 18, ["Toad"] = 16, ["Rabbit Escape"] = 24 }
+local function abilityBaseCost(name) return ABILITY_BASE_COST[name] or 20 end
 local function abilityHotbarTool(slot)
     if type(slot) ~= "number" then return nil end
     local barNow = tonumber(LocalPlayer:GetAttribute("BarNow")) or 1
@@ -10509,11 +10546,19 @@ local function abilityCooldownState(tool)
             local base = nil
             if nk:sub(-4) == "call" then base = nk:sub(1, -5)
             elseif nk:sub(-4) == "cast" then base = nk:sub(1, -5)
-            elseif nk:sub(-8) == "activate" then base = nk:sub(1, -9)
+                elseif nk:sub(-8) == "activate" then base = nk:sub(1, -9)
+                end
+                -- v1.1.46: a bare behavior whose name is the tool's own
+                -- (Rabbit Escape's 3.5 s wind-up is just "RabbitEscape")
+                -- counts as casting/active. Without this the loop re-tapped
+                -- Rabbit during the wind-up and inflated its CE estimate.
+                if nk == key then
+                    res.casting = true
+                elseif base and (base == key or base:find(key, 1, true) ~= nil) then
+                    res.casting = true
+                end
             end
-            if base and (base == key or base:find(key, 1, true) ~= nil) then res.casting = true end
         end
-    end
     return res
 end
 local function abilityIsUntamed(tool, tamed)
@@ -10571,11 +10616,30 @@ function FN.abilityLoop()
                 A.pending = nil
                 local tool = abilityHotbarTool(P.slot)
                 local cd = tool and abilityCooldownState(tool) or nil
-                if tool and not (cd and (cd.cooling or cd.casting)) then
+                if tool and (cd and (cd.cooling or cd.casting)) then
+                    -- v1.1.46: cast confirmed — clear the consecutive-miss count.
+                    A.failCount = A.failCount or {}
+                    A.failCount[P.name] = 0
+                elseif tool then
                     if tool:GetAttribute("WeaponClass") == "Ten Shadows" then
-                        local est = math.max((tonumber(A.cost[P.name]) or (P.name == "Divine Dogs" and 18 or 20)) + 8, (tonumber(P.before) or 0) + 8)
-                        A.cost[P.name] = math.min(est, 239)
-                        log("Auto-ability: %s did not cast at CE %.0f — raising its CE estimate to %d", P.name, tonumber(P.before) or 0, A.cost[P.name])
+                        -- v1.1.46: a missed verification is usually an input
+                        -- eaten by an attack animation or a late behavior start
+                        -- (or, before this version, Rabbit's bare wind-up), not
+                        -- low CE. Raise the estimate ONLY after two misses in a
+                        -- row at a CE already above it, and cap at 120 (max CE
+                        -- 189). v1.1.43-45 used before+8 and snowballed costs to
+                        -- 195.8/197 — above max CE, so nothing could cast again.
+                        A.failCount = A.failCount or {}
+                        local fails = (tonumber(A.failCount[P.name]) or 0) + 1
+                        A.failCount[P.name] = fails
+                        local oldCost = tonumber(A.cost[P.name]) or abilityBaseCost(P.name)
+                        if fails >= 2 and (tonumber(P.before) or 0) >= oldCost then
+                            A.cost[P.name] = math.min(oldCost + 6, 120)
+                            log("Auto-ability: %s did not cast at CE %.0f — raising its CE estimate to %d", P.name, tonumber(P.before) or 0, A.cost[P.name])
+                        else
+                            log("Auto-ability: %s cast not confirmed at CE %.0f (attempt %d) — will retry", P.name, tonumber(P.before) or 0, fails)
+                        end
+                        if A.nextAtBySlot then A.nextAtBySlot[P.name] = now + 1.4 end
                     else
                         -- Tool has a cooldown name we cannot match: fall back to
                         -- the configured interval so we do not spam it.
@@ -10626,7 +10690,7 @@ function FN.abilityLoop()
                                 local cd = abilityCooldownState(tool)
                                 local guard = A.nextAtBySlot and A.nextAtBySlot[tool.Name] or 0
                                 if not cd.cooling and not cd.casting and now >= guard then
-                                    local cost = tonumber(A.cost[tool.Name]) or (tool.Name == "Divine Dogs" and 18 or 20)
+                    local cost = tonumber(A.cost[tool.Name]) or abilityBaseCost(tool.Name)
                                     if ce >= cost then
                                         ready[#ready + 1] = { slot = slot, tool = tool, cost = cost }
                                     elseif (tonumber(needCheapest and needCheapest.cost) or 1e9) > cost then
@@ -10654,7 +10718,10 @@ function FN.abilityLoop()
                                 A.lastSlot = pick.slot
                                 A.lastName = pick.tool.Name
                                 A.lastAt = now
-                                A.nextAt = now + 0.22
+                                -- v1.1.46: one key every 0.65 s. 0.22 s could
+                                -- fire several taps into one cast animation and
+                                -- the dropped ones looked like "did not cast".
+                                A.nextAt = now + 0.65
                                 if A.nextAtBySlot then A.nextAtBySlot[pick.tool.Name] = now + 2.0 end
                                 A.pending = { name = pick.tool.Name, before = before, at = now + 1.6, slot = pick.slot }
                                 A.status = string.format("Cast %s (slot %d) — cooldown-driven", pick.tool.Name, pick.slot)
