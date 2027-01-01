@@ -1032,6 +1032,22 @@
 --   phone started the job immediately. jtPhoneThink now closes the phone (N)
 --   when PhoneOpen=true, PhoneState=job and MissionCall=nil (i.e. the call has
 --   ended but the screen is still up).
+--
+-- v1.1.83 (2027-01-01 ~14:34 ET) — live 14:28-14:30, Grade 3 assessment run
+--   body_sewer: the path to "The south bank (search)" (13 studs away, 5 studs
+--   above in the SAME sewer room) returned no-path and the hub looped
+--   recoverInside for 100 s without moving. JTRoute.walk now, when the tracked
+--   pin is in the sewer mission areas and within 30 studs, makes small
+--   unanchored CFrame steps toward it (stepToward step=6). A manual step made
+--   the search complete at once (Yuma Ogawa body appeared, lifted, mission
+--   moved to The van exit).
+--
+-- v1.1.84 (2027-01-01 ~14:36 ET) — live 14:33, same body_sewer assessment run:
+--   the carried body had to go through GalleryDoor (70 studs away in the same
+--   WestBasin room) and pathfinding again returned no-path, looping
+--   recoverInside. The sewer door walk now also falls back to small unanchored
+--   CFrame steps toward the door when it is in the same sewer area within 90
+--   studs, and treats it as arrived at <=3.2 studs so the door prompt fires.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1044,7 +1060,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.82"
+local APP_VERSION = "1.1.84"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8631,6 +8647,30 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
             M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (%.0f studs)",
                 id, phase, tostring(via.Name), tostring(via.Object), pFlat)
             w = FN.JTRoute.walkLeg(via.At, 3.2)
+            -- v1.1.84: same-room direct-step fallback when the sewer navmesh
+            -- has no path to the door (live 14:33 body_sewer: GalleryDoor
+            -- 70 studs away in the same WestBasin room; walkLeg no-path looped
+            -- recoverInside forever). Small unanchored CFrame steps toward the
+            -- door; once within 3.2 studs treat it as arrived so the prompt fires.
+            if (w == "no-path" or w == "no-character") and via.At
+                and pFlat <= 90
+                and FN.JTRoute.inSewerAreas(root.Position) and FN.JTRoute.inSewerAreas(via.At) then
+                if pFlat <= 3.2 then
+                    w = "arrived"
+                else
+                    if now - (M.jtNoPathAt or 0) > 2.5 then
+                        M.jtNoPathAt = now
+                        log("Jujutsu Tech route: no path to door %s (%s) but it is %.0f studs away in the same sewer area — stepping directly",
+                            tostring(via.Name), tostring(w), pFlat)
+                    end
+                    M.status = string.format("Jujutsu Tech job %s — %s: stepping to door %s → %s (%.0f studs)",
+                        id, phase, tostring(via.Name), tostring(via.Object), pFlat)
+                    State.moveLock = { owner = "jtphone", expires = now + 0.6 }
+                    stepToward(via.At, 2.8, "jtphone", { face = false, step = 8, delay = 0.12 })
+                    State.moveLock = { owner = "jtphone", expires = now + 0.6 }
+                    return true
+                end
+            end
         elseif pFlat <= 3.2 then
             w = "arrived"
         else
@@ -8699,6 +8739,27 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
                 M.jtNoNav = true
                 releaseMove("jtphone")
                 return false
+            end
+            -- v1.1.83: a search/body pin can sit on a raised bank inside the
+            -- same sewer room while the navmesh has no path (live 14:30
+            -- body_sewer: "The south bank" was 13 studs away and 5 studs up;
+            -- the hub looped recoverInside for 100 s and never moved). When the
+            -- pin is inside the sewer mission areas and close, make small
+            -- unanchored CFrame steps toward it (the legacy follower's move).
+            local trackedPos = tracked and tracked.at
+            if trackedPos and dFlat <= 30
+                and FN.JTRoute.inSewerAreas(root.Position) and FN.JTRoute.inSewerAreas(trackedPos) then
+                if now - (M.jtNoPathAt or 0) > 2.5 then
+                    M.jtNoPathAt = now
+                    log("Jujutsu Tech route: no path to %s (%s) but it is %.0f studs away in the same sewer area — stepping directly",
+                        tostring(tracked and tracked.name or "target"), tostring(w), dFlat)
+                end
+                M.status = string.format("Jujutsu Tech job %s — %s: stepping to %s (%s) %.0f studs",
+                    id, phase, tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"), dFlat)
+                State.moveLock = { owner = "jtphone", expires = now + 0.6 }
+                stepToward(trackedPos + Vector3.new(0, 1.5, 0), 3.0, "jtphone", { face = false, step = 6, delay = 0.1 })
+                State.moveLock = { owner = "jtphone", expires = now + 0.6 }
+                return true
             end
             if now - (M.jtNoPathAt or 0) > 2.5 then
                 M.jtNoPathAt = now
