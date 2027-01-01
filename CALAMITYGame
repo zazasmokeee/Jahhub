@@ -1025,6 +1025,13 @@
 --   largest ready INSTANT heal (Use.Verb Eat/Drink + Heal, e.g. onigiri, no
 --   channel) when HP <= 35% and a fight is in progress; the normal safe-gap
 --   channeled healing is unchanged.
+--
+-- v1.1.82 (2027-01-01 ~14:29 ET) — live 14:26-14:27: after the assessment call
+--   was answered the phone stayed open showing CALL ENDED and the job
+--   (body_sewer) sat on "boarding the limo" for 80 s. Pressing N to close the
+--   phone started the job immediately. jtPhoneThink now closes the phone (N)
+--   when PhoneOpen=true, PhoneState=job and MissionCall=nil (i.e. the call has
+--   ended but the screen is still up).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1037,7 +1044,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.81"
+local APP_VERSION = "1.1.82"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8817,6 +8824,18 @@ local function jtPhoneThink(now, callState)
         return true
     end
     if active then
+        -- v1.1.82: after Ijichi's call ends the phone screen can stay open
+        -- (CALL ENDED) and block the limo boarding / job start. Live 14:27:
+        -- body_sewer sat on "boarding the limo" for 80 s with PhoneOpen=true;
+        -- pressing N (PhoneOpen=false) started the job immediately.
+        if LocalPlayer:GetAttribute("PhoneOpen") == true
+            and callState == nil
+            and phoneState == "job"
+            and now >= (State.mission.nextPhoneCloseAt or 0) then
+            State.mission.nextPhoneCloseAt = now + 1.5
+            if FN.tapKeyCode then pcall(FN.tapKeyCode, Enum.KeyCode.N, 0.08) end
+            log("Jujutsu Tech phone: closing the phone screen (N) so the job can start")
+        end
         local jt = State.mission.jt
         local id = tostring((mm and mm.job) or callId)
         -- v1.1.46: do NOT flip FarmTargets to "both" inside JT missions.
