@@ -568,6 +568,26 @@
 --     (job, stage, phase, tracked target world position) — walking to the
 --     tracked target and orbiting it while Auto-Farm fights the mission
 --     curses / curse users. First live job: cu_tundra "The frozen camp".
+--
+-- v1.1.44 (2027-01-01 ~02:55 ET) — fixes after the first live JT job:
+--   * First live cu_tundra run completed 02:45:53 (134 s): Lv 1 → Lv 5,
+--     exp 120/981, CP 12, Yen 675, with Divine Dogs + Critical + Execute.
+--     The Jujutsu Tech worker clocked in, answered Ijichi, boarded the limo,
+--     walked to MissionMarkers targets and Auto-Farm killed the curse user
+--     boss Kenji Saeki ("Put down Kenji Saeki").
+--   * Ability cost learning fixed: the CE delta measured 0.9 s after a cast is
+--     polluted by CE regen in combat (it set Divine Dogs' cost to 1-2 and
+--     spammed slot 2). Costs are now a safe base (Divine Dogs 18, other
+--     Ten Shadows tools 20) and are only RAISED by +8 when a cast produces no
+--     Call/Cooldown behavior within 1.0 s. Cast guard 1.35 s before re-try.
+--   * Charge-for-skills no longer holds Charge while InCombat (the game blocks
+--     it: CE stayed 49 while holding C in the Kenji fight; 0→189 at spawn).
+--     Out of combat the ability loop now PRE-CHARGES to full whenever skills
+--     are configured and there is no current fight, so the next fight starts
+--     with CE.
+--   * New downedExecuteLoop: when an Auto-Farm target is KnockedDown / Limp /
+--     FistDown at <=3 HP and within 12 studs, tap Execute (B) and E
+--     alternately every 0.55 s so curse-user bosses actually get put down.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -580,7 +600,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.43"
+local APP_VERSION = "1.1.44"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8541,6 +8561,25 @@ function FN.chargeLoop()
                 -- JT missions, but still cancelled by red zones on you, an
                 -- active Block, a pending dodge, movement or low HP.
                 local targetCost = tonumber(need.cost) or 0
+                -- v1.1.44: the game blocks Charge while InCombat (live
+                -- 02:43:50: CE stayed 49 while holding C in the Kenji fight;
+                -- 0→189 at spawn). Do not hold C pointlessly mid-fight; the
+                -- pre-charge path tops up between fights instead.
+                local inCombatNow = false
+                do
+                    local okE, er = pcall(function() return require(ReplicatedStorage.Entity.Replicators.EntityReplicator) end)
+                    local beh = okE and type(er) == "table" and er.Entity and er.Entity.Behavior
+                    if beh then
+                        local okA, all = pcall(function() return beh:GetAllBehaviors() end)
+                        if okA and type(all) == "table" then
+                            for name in pairs(all) do if string.lower(tostring(name)) == "incombat" then inCombatNow = true break end end
+                        end
+                    end
+                    if not inCombatNow and FN.isInCombat then
+                        local okI, vI = pcall(FN.isInCombat)
+                        if okI and vI == true then inCombatNow = true end
+                    end
+                end
                 local dangerNow = State.danger and (State.danger.activeNow == true
                     or (State.danger.lastEscapeAt and (now - State.danger.lastEscapeAt) < 0.35))
                 local dodgeAt = (State.dodge and State.dodge.at ~= nil) or (State.ritual and State.ritual.dodgeAt ~= nil)
@@ -8556,6 +8595,8 @@ function FN.chargeLoop()
                     reason = "blocking"
                 elseif moving then
                     reason = "moving"
+                elseif inCombatNow then
+                    reason = "in combat (Charge blocked)"
                 else
                     skillMode = true
                 end
@@ -10435,6 +10476,22 @@ local function abilityIsUntamed(tool, tamed)
     if tool:GetAttribute("WeaponClass") ~= "Ten Shadows" then return false end
     return not FN.ritualShadowTamed(tool.Name, tamed)
 end
+local function abilityInCombat()
+    local er = abilityReplicator()
+    local ent = er and er.Entity
+    local beh = ent and ent.Behavior
+    if beh then
+        local ok, all = pcall(function() return beh:GetAllBehaviors() end)
+        if ok and type(all) == "table" then
+            for name in pairs(all) do if string.lower(tostring(name)) == "incombat" then return true end end
+        end
+    end
+    if FN.isInCombat then
+        local okI, vI = pcall(FN.isInCombat)
+        if okI and vI == true then return true end
+    end
+    return false
+end
 local function abilitySlotList()
     local list = {}
     for token in string.gmatch(tostring(CONFIG.AutoAbilitySlots or ""), "[^,]+") do
@@ -10458,28 +10515,22 @@ function FN.abilityLoop()
             local inMenu = LocalPlayer:GetAttribute("InMenu") == true or LocalPlayer:GetAttribute("InDialogue") == true
             local ritual = State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true
             local fighting = State.farm.target ~= nil and (CONFIG.AutoFarm == true or (CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true))
-            -- Learn the CE cost of the last cast 0.9 s after the key tap, and
-            -- detect a cast that never started (CE was short / no cooldown).
+            -- v1.1.44: verify the cast 1.0 s after the key tap. If a Ten
+            -- Shadows tool produced no Call/Cooldown behavior, the cast never
+            -- started (CE was short): raise its CE estimate instead of
+            -- trusting a noisy CE delta (CE regen in combat made the old
+            -- delta-learning set Divine Dogs' cost to 1-2 and spammed casts).
             if A.pending and now >= (A.pending.at or 0) then
                 local P = A.pending
                 A.pending = nil
-                local ceNow = tonumber(LocalPlayer:GetAttribute("CursedEnergy")) or 0
-                local delta = (tonumber(P.before) or ceNow) - ceNow
                 local tool = abilityHotbarTool(P.slot)
                 local cd = tool and abilityCooldownState(tool) or nil
-                if delta >= 1 and delta <= 180 and (P.name or "") ~= "" then
-                    local learned = math.floor(delta + 0.5)
-                    if A.cost[P.name] ~= learned then
-                        A.cost[P.name] = learned
-                        log("Auto-ability: %s costs %d CE (learned)", P.name, learned)
-                    end
-                end
                 if tool and not (cd and (cd.cooling or cd.casting)) then
-                    if tool:GetAttribute("WeaponClass") == "Ten Shadows" and not (delta >= 1) then
-                        local est = math.max((tonumber(A.cost[P.name]) or 16) + 6, (tonumber(P.before) or 0) + 8)
+                    if tool:GetAttribute("WeaponClass") == "Ten Shadows" then
+                        local est = math.max((tonumber(A.cost[P.name]) or (P.name == "Divine Dogs" and 18 or 20)) + 8, (tonumber(P.before) or 0) + 8)
                         A.cost[P.name] = math.min(est, 239)
                         log("Auto-ability: %s did not cast at CE %.0f — raising its CE estimate to %d", P.name, tonumber(P.before) or 0, A.cost[P.name])
-                    elseif not (delta >= 1) then
+                    else
                         -- Tool has a cooldown name we cannot match: fall back to
                         -- the configured interval so we do not spam it.
                         if A.nextAtBySlot then A.nextAtBySlot[P.name] = now + clampf(CONFIG.AutoAbilityInterval, 1, 60) end
@@ -10496,7 +10547,20 @@ function FN.abilityLoop()
             elseif inMenu then
                 A.status = "Paused: menu/dialogue is open"
             elseif not fighting then
-                A.status = "Waiting for an Auto-Farm / Auto-Mission combat target"
+                -- v1.1.44: out-of-combat pre-charge for skills (the game blocks
+                -- Charge while InCombat — verified live 02:43:50: CE 49→49 while
+                -- holding C in the Kenji Saeki fight, but 0→189 at spawn).
+                local ceP = tonumber(LocalPlayer:GetAttribute("CursedEnergy")) or 0
+                local maxCEP = tonumber(LocalPlayer:GetAttribute("MaxCursedEnergy")) or 0
+                local ml = State.moveLock
+                local movingP = ml and ml.expires and ml.expires > now
+                if CONFIG.AutoChargeForSkills ~= false and ceP < maxCEP - 5 and not movingP
+                    and hum.MoveDirection.Magnitude <= 0.12 and not abilityInCombat() then
+                    A.chargeNeed = { name = "skills pre-charge", cost = maxCEP, precharge = true }
+                    A.status = string.format("Pre-charging CE for skills — %.0f/%.0f", ceP, maxCEP)
+                else
+                    A.status = "Waiting for an Auto-Farm / Auto-Mission combat target"
+                end
             else
                 local list = abilitySlotList()
                 if #list == 0 then
@@ -10516,7 +10580,7 @@ function FN.abilityLoop()
                                 local cd = abilityCooldownState(tool)
                                 local guard = A.nextAtBySlot and A.nextAtBySlot[tool.Name] or 0
                                 if not cd.cooling and not cd.casting and now >= guard then
-                                    local cost = tonumber(A.cost[tool.Name]) or 16
+                                    local cost = tonumber(A.cost[tool.Name]) or (tool.Name == "Divine Dogs" and 18 or 20)
                                     if ce >= cost then
                                         ready[#ready + 1] = { slot = slot, tool = tool, cost = cost }
                                     elseif (tonumber(needCheapest and needCheapest.cost) or 1e9) > cost then
@@ -10545,8 +10609,8 @@ function FN.abilityLoop()
                                 A.lastName = pick.tool.Name
                                 A.lastAt = now
                                 A.nextAt = now + 0.22
-                                if A.nextAtBySlot then A.nextAtBySlot[pick.tool.Name] = now + 0.45 end
-                                A.pending = { name = pick.tool.Name, before = before, at = now + 0.9, slot = pick.slot }
+                                if A.nextAtBySlot then A.nextAtBySlot[pick.tool.Name] = now + 1.35 end
+                                A.pending = { name = pick.tool.Name, before = before, at = now + 1.0, slot = pick.slot }
                                 A.status = string.format("Cast %s (slot %d) — cooldown-driven", pick.tool.Name, pick.slot)
                                 log("Auto-ability: %s (slot %d, CD ready, CE %.0f)", pick.tool.Name, pick.slot, ce)
                             else
@@ -10564,6 +10628,51 @@ function FN.abilityLoop()
                         end
                         A.status = #bits > 0 and ("All skills cooling: " .. table.concat(bits, ", ")) or (skipped > 0 and "Only untamed Ten Shadows tools configured — skipped" or "No ready skill found in configured slots")
                     end
+                end
+            end
+        end
+    end
+end
+
+-- v1.1.44: finish downed/yielded Auto-Farm targets. Live 2027-01-01: the
+-- Jujutsu Tech "cu_tundra" curse-user boss Kenji Saeki dropped to 1 HP with
+-- KnockedDown=true / Limp=true / FistDown=true and sat there while Auto-Farm
+-- kept M1ing; the mission's "Put down Kenji Saeki" objective only completed
+-- when the downed boss was actually finished. Press the game's Execute action
+-- (B) and E (exorcise/interact) alternately while close to a downed target.
+function FN.downedExecuteLoop()
+    while State.running do
+        task.wait(0.2)
+        if (CONFIG.AutoFarm == true or CONFIG.AutoMission == true) and not (State.ritual.active and CONFIG.AutoZeninRitual == true) then
+            local t = State.farm and State.farm.target
+            if t and t.Parent then
+                local th = t:FindFirstChildOfClass("Humanoid")
+                local p = entityPos(t)
+                local _, root = getChar()
+                local d = (p and root) and (p - root.Position).Magnitude or 99
+                local downed = t:GetAttribute("KnockedDown") == true or t:GetAttribute("Limp") == true or t:GetAttribute("FistDown") == true
+                if th and th.Health > 0 and downed and th.Health <= 3 and d <= 12 then
+                    local now = os.clock()
+                    if now >= (State.farm.nextExecuteAt or 0) then
+                        State.farm.nextExecuteAt = now + 0.55
+                        State.farm.executeAttempts = (State.farm.executeAttempts or 0) + 1
+                        local nm = tostring(t:GetAttribute("CurseUserName") or t.Name)
+                        if State.farm.executeAttempts % 2 == 1 then
+                            tapVirtual("Execute", 0.1)
+                            log("Auto-Farm: Execute on downed %s (attempt %d, %.0f studs)", nm, State.farm.executeAttempts, d)
+                        else
+                            if FN.tapKeyCode then
+                                local okK = pcall(FN.tapKeyCode, Enum.KeyCode.E, 0.08)
+                                if not okK then tapVirtual("M1", 0.075) end
+                            else
+                                tapVirtual("M1", 0.075)
+                            end
+                            log("Auto-Farm: E on downed %s (attempt %d, %.0f studs)", nm, State.farm.executeAttempts, d)
+                        end
+                    end
+                elseif State.farm.executeAttempts and State.farm.executeAttempts > 0 then
+                    State.farm.executeAttempts = 0
+                    State.farm.nextExecuteAt = 0
                 end
             end
         end
@@ -13052,6 +13161,7 @@ local okInit, initErr = pcall(function()
     launch("charge", FN.chargeLoop)
     launch("danger", FN.dangerLoop)
     launch("abilities", FN.abilityLoop)
+    launch("execute", FN.downedExecuteLoop)
     launch("chants", FN.chantLoop)
     launch("heal", FN.healLoop)
     launch("monitor", monitorLoop)
