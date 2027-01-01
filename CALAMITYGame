@@ -409,6 +409,25 @@
 --     Lives 1/3, Lv 25, exp 7365/14375. No further live ritual was attempted
 --     on the last life; v1.1.32's two changes are deployed but not
 --     live-retested.
+--
+-- v1.1.33 (2026-12-31 ~20:35 ET) — Auto-Block redesign requested by the user:
+--   "auto block shouldnt block the whole time make it so auto block ONLY
+--    blocks during an attack nearby on YOU".
+--   * Auto-Block is now reactive, not a permanent hold. onCombatVisual opens a
+--     short block window (ParryBurstMs, default 720 ms) only when a hostile
+--     within ParryRange (default 18 studs) produces a Swing/Indicator that is
+--     aimed at or targeting the local player: involvedLocal payload, attacker
+--     facing the player (horizontal dot > 0.15), KaisenAggro == LocalPlayer,
+--     or being the current Auto-Farm / ritual target. No qualifying attack ->
+--     no Block. While the window is open Block is re-asserted every 0.12 s;
+--     when it expires Block is released.
+--   * This also removes the continuous Block that prevented Cursed Energy
+--     charging (live 20:29: CE 0/239 for 9 s while Block was held; releasing
+--     Auto-Block reached 239/239 in ~4 s). v1.1.32's special-case release
+--     during ritual charging is superseded by the reactive design; v1.1.32's
+--     pitch hold during red-zone dodge pauses is retained.
+--   * Live state at deploy: The Town Square, HP 133/133, Lives 1/3, Lv 25,
+--     exp 7365/14375, 1 Onigiri + 5 Dango. User authorized another ritual try.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -421,7 +440,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.32"
+local APP_VERSION = "1.1.33"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1215,6 +1234,10 @@ local State = {
         lastVisual = "",
         burstUntil = 0,
         autoDown = false,
+        blockUntil = 0,
+        blockTriggered = 0,
+        lastBlockTriggerAt = 0,
+        lastHoldLogAt = 0,
         nextPressAt = 0,
         releaseAt = 0,
         pendingBurstAt = nil,
@@ -1833,6 +1856,7 @@ local function releaseAllVirtual()
     end
     table.clear(State.keysHeld)
     State.parry.autoDown = false
+    State.parry.blockUntil = 0
     State.parry.burstUntil = 0
     State.parry.pendingBurstAt = nil
     State.parry.singleDone = false
@@ -3093,8 +3117,8 @@ local function buildUI()
     local Combat = window:Tab({ Title = "Combat", Icon = "solar:sword-bold", Border = true })
     Combat:Section({ Title = "Auto-block", Opened = true })
     registerToggle("AutoParry", Combat, {
-        Title = "Auto-Block (hold Block)",
-        Desc = "While ON the hub simply holds the game's Block action down through the real VirtualKeys/Block input path. No parry timing, no Block taps, no delay or calibration. Releases Block when turned OFF, on panic/low-HP stop/life loss or under-map hover, and temporarily while a Zen'in ritual (or Auto-charge CE) is charging Cursed Energy — holding Block blocks charging, so it is re-held as soon as charging ends.",
+        Title = "Auto-Block (reactive, only when attacked nearby)",
+        Desc = "While ON the hub holds Block ONLY during an incoming attack on you: a Swing/Indicator visual from a hostile within ParryRange (18 studs) that is facing/targeting you (or is your Auto-Farm/ritual target) opens a 0.72s Block window. Block is re-asserted through the real VirtualKeys/Block path for that window and released as soon as it expires — so it no longer blocks the whole time and does not stop Cursed Energy charging when nothing is attacking you. Releases immediately when turned OFF, on panic/low-HP stop/life loss or under-map hover.",
         Value = CONFIG.AutoParry == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -4991,10 +5015,51 @@ local function onCombatVisual(pkt)
     local enemyOK = isEnemyCombatant(attacker)
     if isAttackVisual and enemyOK then State.lastAttackVisualAt = os.clock() end
     local distance = math.huge
+    local root = nil
     if enemyOK then
         local pos = entityPos(attacker)
-        local _, root = getChar()
+        local _, r = getChar()
+        root = r
         if pos and root then distance = (pos - root.Position).Magnitude end
+    end
+    -- v1.1.33 (user request: "auto block shouldnt block the whole time make it
+    -- so auto block ONLY blocks during an attack nearby on YOU"): open a short
+    -- Block window only for an attack visual from a nearby hostile that is
+    -- aimed at / targeting the local player. No attack visual -> blockUntil
+    -- expires -> Block is released (so charging and normal play are free).
+    if isAttackVisual and enemyOK and CONFIG.AutoParry == true and root then
+        local range = clampf(CONFIG.ParryRange, 6, 60)
+        if distance <= range then
+            local targeted = involvedLocal == true
+            if not targeted then
+                local ahp = attacker:FindFirstChild("HumanoidRootPart")
+                if ahp then
+                    local toMe = root.Position - ahp.Position
+                    local flat = Vector3.new(toMe.X, 0, toMe.Z)
+                    local lv = ahp.CFrame.LookVector
+                    local lflat = Vector3.new(lv.X, 0, lv.Z)
+                    if flat.Magnitude > 0.1 and lflat.Magnitude > 0.1 then
+                        targeted = flat.Unit:Dot(lflat.Unit) > 0.15
+                    end
+                end
+            end
+            local R = State.ritual
+            if not targeted and attacker == State.farm.target then targeted = true end
+            if not targeted and R and R.active and R.enemy == attacker then targeted = true end
+            if not targeted and isKaisenHostile(attacker) then targeted = true end
+            if targeted then
+                local P = State.parry
+                local holdMs = clampf(CONFIG.ParryBurstMs, 150, 1500)
+                local wasOpen = (P.blockUntil or 0) <= os.clock()
+                P.blockUntil = math.max(P.blockUntil or 0, os.clock() + holdMs / 1000)
+                P.blockTriggered = (P.blockTriggered or 0) + 1
+                P.lastBlockTriggerAt = os.clock()
+                if wasOpen then
+                    local nm = tostring(attacker:GetAttribute("CurseUserName") or attacker:GetAttribute("CurseName") or attacker:GetAttribute("KaisenName") or attacker.Name)
+                    addParryRecent(string.format("block window: %s from %s @%.0f (%.0fms)", vname, nm, distance, holdMs))
+                end
+            end
+        end
     end
     if isAttackVisual and enemyOK and CONFIG.AutoZeninRitual == true and CONFIG.RitualAutoDodge == true
         and State.ritual and State.ritual.active and distance <= clampf(CONFIG.RitualDodgeRange, 8, 60) then
@@ -5033,10 +5098,12 @@ local function onCombatVisual(pkt)
 end
 
 local function parryLoop()
-    -- v1.1.20 (user request: "remove parry stuff" → "only do auto block"):
-    -- Auto-Block. While AutoParry (UI label Auto-Block) is ON the hub simply
-    -- holds the game's Block action down. No reactive bursts, no Block taps,
-    -- no delay/range/mode/indicator, no calibration.
+    -- v1.1.33 (user request: "auto block shouldnt block the whole time make it
+    -- so auto block ONLY blocks during an attack nearby on YOU"): reactive
+    -- hold. onCombatVisual opens P.blockUntil for a short window only when a
+    -- nearby hostile starts a Swing/Indicator aimed at / targeting the local
+    -- player. While that window is open Block is held and re-asserted every
+    -- 0.12s; when it expires Block is released. No attack nearby -> no Block.
     while State.running do
         task.wait(CONFIG.AutoParry and 0.05 or 0.15)
         ensureApi()
@@ -5045,26 +5112,23 @@ local function parryLoop()
         local P = State.parry
         local ch, root, hum = getChar()
         local alive = ch ~= nil and hum ~= nil and hum.Health > 0
-        -- v1.1.32: holding Block prevents the game from charging Cursed Energy
-        -- (live 20:29: CE stayed 0/239 for 9 s while Block was held; releasing
-        -- Auto-Block let the ritual pre-charge reach 239/239 in ~4 s). Release
-        -- Block only while the ritual/Auto-charge is actually charging, then
-        -- re-hold it as soon as charging ends so the fight stays guarded.
-        local ritualCharging = State.ritual and State.ritual.phase == "charging"
-        local autoCharging = CONFIG.AutoChargeCE == true and State.charge and State.charge.holding == true
+        local now = os.clock()
+        local threat = CONFIG.AutoParry == true and (P.blockUntil or 0) > now
         local active = CONFIG.AutoParry == true and IS_GAMEPLAY and not CONFIG.UnderMapHover
-            and State.running and alive and not ritualCharging and not autoCharging
+            and State.running and alive and threat
         if active then
-            local now = os.clock()
-            -- v1.1.20: keep Block held through our own M1 attack taps (the game
-            -- can drop the block state on attack). Re-assert Block every 0.12s
-            -- while the toggle stays ON, not only on the first press.
+            -- Re-assert Block every 0.12s while the incoming-attack window is
+            -- open (our own M1 taps / a dropped guard state must not leave it
+            -- down mid-attack).
             if (not P.autoDown) or (now - (P.lastBlockPress or 0) >= 0.12) then
                 local ok = pcall(vk.Press, "Block", true)
                 if ok then
                     if not P.autoDown then
                         P.blockSince = now
-                        log("Auto-block: holding Block")
+                        if now - (P.lastHoldLogAt or 0) >= 1.0 then
+                            P.lastHoldLogAt = now
+                            log("Auto-block: holding Block (attack nearby on you)")
+                        end
                     end
                     State.keysHeld["Block"] = true
                     P.autoDown = true
@@ -5075,6 +5139,7 @@ local function parryLoop()
             pcall(vk.Press, "Block", false)
             State.keysHeld["Block"] = nil
             P.autoDown = false
+            P.blockUntil = 0
             log("Auto-block: released Block")
         end
     end
@@ -10262,7 +10327,7 @@ local function refreshStatus(force)
 
     local p = State.parry
     local parryLines = {
-        string.format("%s  •  Block %s  •  swings seen %d  •  parries detected %d", CONFIG.AutoParry and "ON" or "OFF", p.autoDown and "held" or "released", p.swings, p.parries),
+        string.format("%s (reactive)  •  Block %s  •  attack windows %d  •  swings seen %d  •  parries detected %d", CONFIG.AutoParry and "ON" or "OFF", p.autoDown and "held" or "released", p.blockTriggered or 0, p.swings, p.parries),
         p.lastEnemy ~= "" and string.format("Last enemy attack: %s via %s", p.lastEnemy, p.lastVisual) or "No enemy attack visuals captured yet.",
     }
     for i = math.max(1, #p.recent - 2), #p.recent do parryLines[#parryLines + 1] = "  " .. p.recent[i] end
