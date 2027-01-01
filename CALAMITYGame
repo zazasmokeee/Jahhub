@@ -517,6 +517,17 @@
 --   0.68 s so the heavy windup completes, then logs the prime's HP before/
 --   after the window. With the real 5 s cooldown that is +22 dmg/5 s
 --   (~+4.4 dps) on top of the M1 stream — enough to finish inside 150 s.
+--
+-- v1.1.41 (2026-12-31 ~22:31 ET) — Critical landing reliability:
+--   v1.1.40 live 22:23-22:24: the R heavy attack only landed on ~1 of 9 casts
+--   (window deltas -4,-6,-3,-17,-3,-5,-5,-0,-0) while the M1 stream was
+--   tapping every 0.16 s. R was being pressed while the previous M1 swing was
+--   still in flight (so the heavy was queued/cancelled), and the glue release
+--   let Max Elephant walk out of the heavy's reach. Also casts during a
+--   red-zone escape always whiffed. Now: M1 stops 0.55 s before the R press
+--   and stays paused 0.92 s after it, the behind/above glue keeps tracking
+--   (so the heavy hitbox stays on the prime), and the cast is skipped while a
+--   red-zone attack is on you / a dodge is active (retried next tick).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -529,7 +540,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.40"
+local APP_VERSION = "1.1.41"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -5746,12 +5757,9 @@ local function attachLoop()
             or (D and D.at ~= nil)
             or (D and D.lastEscapeAt and (now - D.lastEscapeAt) < 0.3)
             or (R and R.active and R.dodgeAt ~= nil)
-        -- v1.1.40: release the behind/above glue while a ritual Critical (R
-        -- heavy attack) is winding up, so the hold cannot cancel its Step/hit.
-        local critBusy = R and R.active and R.critUntil and now < R.critUntil
-        if dodgeBusy or critBusy then
+        if dodgeBusy then
             A.active = false
-            A.paused = critBusy and "critical" or "dodge"
+            A.paused = "dodge"
             -- v1.1.32: do not stop pitching down while dodging red zones. The
             -- position hold must pause (the dodge owns movement), but the
             -- character's facing was reverting to flat/forward during these
@@ -9023,11 +9031,18 @@ function FN.ritualLoop()
                     local weaponReady = FN.ensureWeaponEquipped()
                     local chNow = LocalPlayer.Character
                     if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
-                    -- v1.1.40: M1 is paused for the Critical heavy-attack windup.
-                    local critCasting = R.critUntil and now < R.critUntil
+                    -- v1.1.40/41: M1 is paused for the Critical heavy attack —
+                    -- from 0.55 s BEFORE the R press (so the previous M1 swing is
+                    -- finished and R is not queued behind it) until critUntil
+                    -- (0.92 s after R, covering Coil 0.10 -> Hit 0.417 -> Through
+                    -- 0.46 plus network latency).
+                    local critSoon = CONFIG.FarmUseCritical == true and (
+                        (R.critUntil and now < R.critUntil)
+                        or (now >= (R.nextCritAt or 0) - 0.55 and tdist <= 12)
+                    )
                     if weaponReady then
                         if posMode == "above" then facePositionPitched(aimPos) else facePosition(aimPos) end
-                        if now >= (R.nextAttackAt or 0) and not critCasting then
+                        if now >= (R.nextAttackAt or 0) and not critSoon then
                             tapVirtual("M1", 0.075)
                             R.m1Taps = (R.m1Taps or 0) + 1
                             R.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.12, 1.2)
@@ -9038,15 +9053,19 @@ function FN.ritualLoop()
                             R.status = string.format("Ritual %s — equipping/drawing weapon before attacking %s", ritualName, tname)
                         else
                             R.status = string.format("Ritual %s — fighting %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
-                            if CONFIG.FarmUseCritical and now >= R.nextCritAt and now >= (R.critUntil or 0) then
+                            local dangerBusy = (State.danger and (State.danger.activeNow == true
+                                    or (State.danger.lastEscapeAt and (now - State.danger.lastEscapeAt) < 0.35)))
+                                or (State.dodge and State.dodge.at ~= nil)
+                                or (R.dodgeAt ~= nil)
+                            if CONFIG.FarmUseCritical and now >= R.nextCritAt and now >= (R.critUntil or 0) and not dangerBusy then
                                 facePosition(aimPos)
-                                R.critUntil = now + 0.68
+                                R.critUntil = now + 0.92
                                 R.critPending = true
                                 R.critHpBefore = thum.Health
                                 R.critAt = now
                                 R.nextCritAt = now + clampf(CONFIG.FarmCritInterval, 1.5, 15)
                                 tapVirtual("Critical", 0.09)
-                                log("Ritual Critical: R heavy attack on %s (M1 + glue paused %.2fs for the windup)", tname, 0.68)
+                                log("Ritual Critical: R heavy attack on %s (M1 paused 0.55s before + 0.92s after; glue holds behind)", tname)
                             end
                         end
                     end
