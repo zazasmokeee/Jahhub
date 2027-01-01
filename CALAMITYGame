@@ -825,6 +825,16 @@
 --   goalFn re-read jtTracked() (the pin under the character), so jtTravelSegment
 --   returned "arrived" and the character never moved. The legacy travel now
 --   walks toward the resolved tpos (watchdog/fallback target included).
+--
+-- v1.1.60 (2027-01-01 ~12:05 ET) — live 12:00: undercity stage 3 "boss" curse
+--   "What They Sealed" sits in the guild room at (3990,-48,3792). CFrame-step
+--   chasing it from the surface was zone-rewound (ping-pong (4233,27,4086) ↔
+--   (4313,57,4177)); entering through PlazaGuild "Go in" had worked earlier.
+--   When the watchdog/no-pin fallback's job curse is on a lower layer (char Y
+--   > curse Y + 18), the follower now routes through the nearest entering
+--   mission door ("Go in"/"Enter"/"Go down"/"Descend") within 160 studs of the
+--   curse (FN.JTRoute.findDoorForCurse; undercity → PlazaGuild → The guild
+--   room), fires its prompt, and then walks to the curse inside that layer.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -837,7 +847,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.59"
+local APP_VERSION = "1.1.60"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7747,6 +7757,58 @@ function FN.JTRoute.stageCurse(job, stage)
     return best, bestPos, bestName
 end
 
+-- v1.1.60: pick the mission door that leads into the layer where a job curse
+-- waits. Live 12:00 undercity stage 3 "boss": "What They Sealed" is at
+-- (3990,-48,3792) in the guild room (Y≈-48), while the character on the
+-- surface was CFrame-stepped downward and rewound every few ticks (ping-pong
+-- (4233,27,4086) ↔ (4313,57,4177)). Entering through the PlazaGuild "Go in"
+-- prompt teleported into the guild room earlier. Choose the nearest enabled
+-- entering door ("Go in" / "Enter" / "Go down" / "Descend") that sits above the
+-- curse and within 160 studs horizontally of it.
+function FN.JTRoute.findDoorForCurse(cursePos)
+    if typeof(cursePos) ~= "Vector3" then return nil end
+    local world = workspace:FindFirstChild("World")
+    local missions = world and world:FindFirstChild("Missions")
+    if not missions then return nil end
+    local mw = LocalPlayer:GetAttribute("MissionWith")
+    local folder = nil
+    if mw ~= nil then
+        local suffix = "_" .. tostring(mw)
+        for _, f in ipairs(missions:GetChildren()) do
+            if tostring(f.Name):sub(-#suffix) == suffix then folder = f; break end
+        end
+    end
+    if not folder then
+        for _, f in ipairs(missions:GetChildren()) do
+            if f:FindFirstChild("Doors") then folder = f; break end
+        end
+    end
+    local doors = folder and folder:FindFirstChild("Doors")
+    if not doors then return nil end
+    local best, bestD = nil, math.huge
+    for _, door in ipairs(doors:GetChildren()) do
+        for _, d in ipairs(door:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then
+                local act = string.lower(tostring(d.ActionText or ""))
+                local enter = act:find("go in", 1, true) or act:find("enter", 1, true)
+                    or act:find("go down", 1, true) or act:find("descend", 1, true)
+                if enter then
+                    local pos = promptPos(d)
+                    if pos and pos.Y > cursePos.Y + 10 then
+                        local dx, dz = pos.X - cursePos.X, pos.Z - cursePos.Z
+                        local dh = math.sqrt(dx * dx + dz * dz)
+                        if dh <= 160 and dh < bestD then
+                            bestD = dh
+                            best = { At = pos, Name = tostring(door.Name), Object = tostring(d.ObjectText or ""), prompt = d }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
 function FN.JTRoute.computePath(fromPos, goalPos)
     local ok, wps = pcall(function()
         local path = game:GetService("PathfindingService"):CreatePath({
@@ -8154,6 +8216,14 @@ local function jtPhoneThink(now, callState)
                 if fbP and fbPPos then
                     tracked = { kind = "jobcurse", name = fbPName or "job curse", at = fbPPos }
                     tpos = fbPPos
+                    -- v1.1.60: if the curse is on another layer (underground),
+                    -- route through the mission's entering door instead of
+                    -- CFrame-stepping against the zone rewind.
+                    local _, rV = getChar()
+                    if rV and (rV.Position.Y - fbPPos.Y) > 18 then
+                        local doorVia = FN.JTRoute.findDoorForCurse(fbPPos)
+                        if doorVia then via = doorVia end
+                    end
                 else
                     State.mission.jtPinHuntKey = nil
                 end
@@ -8174,8 +8244,14 @@ local function jtPhoneThink(now, callState)
                         State.mission.jtFbKey = pinKey
                         tracked = { kind = "jobcurse", name = fbPinName or "job curse", at = fbPinPos }
                         tpos = fbPinPos
-                        log("Jujutsu Tech job %s: stuck at pin %s for 6s — going for the job's own curse %s at (%.0f,%.0f,%.0f)",
-                            id, pinName, tostring(fbPinName or "?"), fbPinPos.X, fbPinPos.Y, fbPinPos.Z)
+                        local _, rV = getChar()
+                        if rV and (rV.Position.Y - fbPinPos.Y) > 18 then
+                            local doorVia = FN.JTRoute.findDoorForCurse(fbPinPos)
+                            if doorVia then via = doorVia end
+                        end
+                        log("Jujutsu Tech job %s: stuck at pin %s for 6s — going for the job's own curse %s at (%.0f,%.0f,%.0f)%s",
+                            id, pinName, tostring(fbPinName or "?"), fbPinPos.X, fbPinPos.Y, fbPinPos.Z,
+                            via and string.format(" — via door %s → %s", tostring(via.Name), tostring(via.Object)) or "")
                     end
                 end
             elseif not tpos then
@@ -8189,11 +8265,17 @@ local function jtPhoneThink(now, callState)
                 if fb and fbPos then
                     tracked = { kind = "jobcurse", name = fbName or "job curse", at = fbPos }
                     tpos = fbPos
+                    local _, rV = getChar()
+                    if rV and (rV.Position.Y - fbPos.Y) > 18 then
+                        local doorVia = FN.JTRoute.findDoorForCurse(fbPos)
+                        if doorVia then via = doorVia end
+                    end
                     local fbKey = id .. "|" .. tostring(fbName) .. "|" .. tostring(mm.stage)
                     if State.mission.jtFbKey ~= fbKey then
                         State.mission.jtFbKey = fbKey
-                        log("Jujutsu Tech job %s: no pin — hunting the job's own curse %s at (%.0f,%.0f,%.0f)",
-                            id, tostring(fbName or "?"), fbPos.X, fbPos.Y, fbPos.Z)
+                        log("Jujutsu Tech job %s: no pin — hunting the job's own curse %s at (%.0f,%.0f,%.0f)%s",
+                            id, tostring(fbName or "?"), fbPos.X, fbPos.Y, fbPos.Z,
+                            via and string.format(" — via door %s → %s", tostring(via.Name), tostring(via.Object)) or "")
                     end
                 end
             end
