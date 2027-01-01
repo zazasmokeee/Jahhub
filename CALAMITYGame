@@ -1546,6 +1546,41 @@
 --     accept max(11, AboveAttachDistance + 2.5) (ritual Critical: max(12, up+2.5)).
 --   * farmLoop/ritual approach steps are tweened (tweenSpeed 170) when the attach
 --     worker is not handling the target, and skipped while it is.
+--
+-- v1.2.21 (2027-01-01 ~18:12 ET) — Auto Crucible: get out of Tengen's Domain
+--   (limbo) automatically. User: "add auto kill stronggest people you faughr" /
+--   "no i emant auto fight the strongest as in talking to the guy and getting out
+--   of limbo" / "i meant in tengen's domain" / "talk to tengen and do the Crucible
+--   and then fight the 5 strongest there" / "add that to the ui where it does that
+--   automatically".
+--   The character lost its last life at ~18:00 (Lives 0) and woke in Tengen's
+--   Domain (InTengen=true, InCrucible=nil); the old hub only paused (jt_tengen)
+--   and the Zen'in ritual loop held Charge for 0/239 CE and timed out every 12 s.
+--   Live-verified game flow (18:06-18:07):
+--     * Tengen is Workspace.TengenDomain.Tengen (0,6003,-30015); his prompt
+--       Workspace.TengenDomain.Tengen.HumanoidRootPart.PromptAt.Speak ("Speak",
+--       E, hold 0) opens PlayerGui.TengenTalk;
+--     * the TengenTalk choices are ImageButtons built by the game's UIKit:
+--       "The Crucible" (pos 1360,490) → confirm page "Face the Crucible?" with
+--       ImageButton "Yes" ("Face it") / "No" ("Not yet"); firesignal(button.Activated)
+--       works for both; clicking Yes set InCrucible=true and teleported to
+--       (-28,5994,-37985);
+--     * CrucibleHUD: "There are five of them, the strongest you ever put down" /
+--       "ROUND 1 OF 5 — Rei Kanzaki, Corrupted curse user, Grade 3"; the enemies
+--       spawn as World.Entities models with Faction="Ritual" (520 HP).
+--   New toggle "Auto Crucible — get out of Tengen's Domain (limbo) by fighting
+--   the 5 strongest" (CONFIG.AutoCrucible, default ON) + new worker crucibleLoop:
+--     * In Tengen's Domain: walks to Tengen, fires the Speak prompt, drives the
+--       TengenTalk dialogue — clicks "The Crucible" then "Face it" (never
+--       "Reincarnate" / "Put your soul to rest"); advances intro pages with E.
+--     * In The Crucible: enables Auto-Farm combat by itself (farmLoop offensiveOn,
+--       attachLoop farmOn, downedExecuteLoop) and farmTargetAllowed accepts the
+--       Faction="Ritual" enemies regardless of FarmTargets/FarmPick; the attach
+--       glue (v1.2.20) fights the 5 rounds; the game sends the char back with one
+--       life.
+--     * Pauses that made the limbo noisy: Zen'in ritual loop now pauses while
+--       InTengen; bossHuntLoop pauses while InTengen or InCrucible; the mission
+--       worker keeps its existing jt_tengen pause (InTengen or Lives <= 0).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1558,7 +1593,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.20"
+local APP_VERSION = "1.2.21"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1832,6 +1867,7 @@ local DEFAULT_CONFIG = {
     BossHuntWaitSec = 180, -- keep circling/waiting for the natural spawn (re-checks forever while picked)
     BossRotate = true, -- v1.1.22: try other natural bosses when the picked one is on cooldown / not spawning
     BossTrySeconds = 40, -- seconds to circle one natural spawn place before rotating on
+    AutoCrucible = true, -- v1.2.21: auto Tengen's Domain (limbo): talk to Tengen → The Crucible → fight the 5 strongest → back with one life
 
     -- Automation
     AutoPickup = true,
@@ -4578,6 +4614,17 @@ local function buildUI()
         Value = CONFIG.BossRotate ~= false,
         Callback = function(v) if not State.uiSyncing then setOption("BossRotate", v == true) end end,
     })
+    registerToggle("AutoCrucible", Combat, {
+        Title = "Auto Crucible — get out of Tengen's Domain (limbo) by fighting the 5 strongest",
+        Desc = "v1.2.21 ON by default. When the character wakes in Tengen's Domain (lost the last life / Lives 0): walks to Tengen, fires his 'Speak' prompt, drives the TengenTalk dialogue automatically — picks 'The Crucible' and confirms 'Face it' — then fights the five strongest things you put down (CrucibleHUD: ROUND 1 OF 5 … 5 OF 5, the 'strongest you ever put down' round) with Auto-Farm's attach (above/behind) and attacks. Beating all five sends you back to the world with one life. It enables Auto-Farm combat by itself while in The Crucible (no need to turn Auto-Farm on), and the boss hunt, mission clock-in and Zen'in ritual stay paused while you are in Tengen's Domain. It never clicks 'Reincarnate' or 'Put your soul to rest'.",
+        Value = CONFIG.AutoCrucible ~= false,
+        Callback = function(v)
+            if not State.uiSyncing then
+                setOption("AutoCrucible", v == true)
+                if State.crucible then State.crucible.phase = "idle" end
+            end
+        end,
+    })
     Combat:Slider({
         Title = "Boss hunt: circle time per place (seconds)",
         Desc = "How long to circle one READY natural spawn place before trying the next boss. Default 40s. Skipped (cooldown) places take 0s.",
@@ -6951,6 +6998,18 @@ local function farmTargetAllowed(model, job, rootPos)
     -- "undercity": Kohei Kondo, HP 320). FarmTargets="both" made Auto-Farm
     -- glue behind and attack him; he stayed 320/320 only because we stopped.
     if model:GetAttribute("Assessor") ~= nil then return false, curse end
+    -- v1.2.21: in The Crucible (Auto-Crucible, Tengen's Domain limbo escape) the five
+    -- strongest things you put down spawn as faction "Ritual" entities (live 18:07:
+    -- ROUND 1 OF 5 — Rei Kanzaki, entity 4defbe62… faction=Ritual 520 HP). Let
+    -- Auto-Farm fight them regardless of FarmTargets/FarmPick while InCrucible.
+    if LocalPlayer:GetAttribute("InCrucible") == true then
+        if model == LocalPlayer.Character or Players:GetPlayerFromCharacter(model) then return false, curse end
+        local f = tostring(model:GetAttribute("Faction") or "")
+        if f == "Ritual" or f == "Curse" or f == "CurseUser" or curse or isKaisen(model) then
+            return true, curse
+        end
+        return false, curse
+    end
     -- v1.1.21: an explicit target pick restricts Auto-Farm to that exact
     -- target by display name — including CurseUser bosses (Maki / Choso /
     -- Mei Mei / challenge bosses) that normal Auto-Farm never attacks.
@@ -7226,7 +7285,9 @@ local function attachLoop()
         end
         local D, R = State.dodge, State.ritual
         local target, tpos = nil, nil
+        -- v1.2.21: Auto-Crucible enables Auto-Farm combat/attach while in The Crucible.
         local farmOn = CONFIG.AutoFarm == true or (CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true)
+            or (CONFIG.AutoCrucible == true and LocalPlayer:GetAttribute("InCrucible") == true)
         if farmOn and not (R and R.active and CONFIG.AutoZeninRitual == true) then
             local t = State.farm.target
             if t and t.Parent then
@@ -7447,7 +7508,11 @@ local function farmLoop()
         local playerDowned = phum0 ~= nil and (phum0:GetState() == Enum.HumanoidStateType.PlatformStanding or phum0.Health <= 0)
         local healPause = now < (State.farm.healPauseUntil or 0)
         local missionAuto = CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true
+        -- v1.2.21: Auto-Crucible enables Auto-Farm combat while in The Crucible
+        -- (Tengen's Domain limbo escape: the five strongest things you put down).
+        local inCrucibleNow = LocalPlayer:GetAttribute("InCrucible") == true
         local offensiveOn = CONFIG.AutoFarm == true or missionAuto
+            or (CONFIG.AutoCrucible == true and inCrucibleNow)
         local active = offensiveOn and not lastLife
         local ritualPause = State.ritual.active and CONFIG.AutoZeninRitual == true
         -- v1.1.54: let the Auto-Vouch errand run without Auto-Farm chasing
@@ -13890,6 +13955,21 @@ function FN.ritualLoop()
         local held = ch:GetAttribute("RitualHeld")
         local tamed = tostring(lp:GetAttribute("TamedShadows") or "")
 
+        -- v1.2.21: pause the Zen'in ritual while in Tengen's Domain (limbo) — the
+        -- ritual loop used to hold Charge for 10-12 s and time out every cycle
+        -- ("Ritual pre-charge timed out: CE 0/239" repeated for minutes) because CE
+        -- cannot charge there. Auto-Crucible handles Tengen's Domain instead.
+        if lp:GetAttribute("InTengen") == true then
+            if R.phase == "charging" then
+                FN.setChargeKey(false)
+                R.chargeStartedAt = nil
+                R.phase = "idle"
+            end
+            R.status = "In Tengen's Domain — ritual paused (Auto-Crucible handles the limbo)"
+            task.wait(0.5)
+            continue
+        end
+
         if CONFIG.FarmLowHPStop and hum.Health > 0 and hum.Health <= CONFIG.FarmLowHP then
             R.status = string.format("Low HP (%d/%d) — auto ritual stopped", math.floor(hum.Health), math.floor(hum.MaxHealth or 100))
             log("Auto ritual stopped: %s", R.status)
@@ -15888,7 +15968,9 @@ end
 function FN.downedExecuteLoop()
     while State.running do
         task.wait(0.2)
-        if (CONFIG.AutoFarm == true or CONFIG.AutoMission == true) and not (State.ritual.active and CONFIG.AutoZeninRitual == true) then
+        if (CONFIG.AutoFarm == true or CONFIG.AutoMission == true
+            or (CONFIG.AutoCrucible == true and LocalPlayer:GetAttribute("InCrucible") == true))
+            and not (State.ritual.active and CONFIG.AutoZeninRitual == true) then
             local t = State.farm and State.farm.target
             if t and t.Parent then
                 local th = t:FindFirstChildOfClass("Humanoid")
@@ -17860,6 +17942,13 @@ local function bossHuntLoop()
         task.wait(0.35)
         FN.refreshFarmPickList(false)
         local B = State.boss
+        -- v1.2.21: no boss hunting while in Tengen's Domain (limbo) or The Crucible —
+        -- Auto-Crucible owns that flow.
+        if LocalPlayer:GetAttribute("InTengen") == true or LocalPlayer:GetAttribute("InCrucible") == true then
+            B.hunting = false
+            B.status = "Paused: Tengen's Domain / The Crucible (Auto-Crucible)"
+            continue
+        end
         local pick = (CONFIG.AutoFarm == true and not lastLifeActive()) and FN.activeFarmPick() or nil
         if not pick then
             B.hunting = false
@@ -18555,6 +18644,156 @@ local function setupPromptCache()
     State.conns.promptAdd = addConn
 end
 
+-- ────────────────────────────────────────────────────────────────────────────
+-- v1.2.21: Auto Crucible — escape Tengen's Domain (limbo)
+-- When the last life is lost the character wakes in Tengen's Domain (InTengen,
+-- Lives 0). The way out is The Crucible: talk to Tengen → choose "The Crucible"
+-- → confirm "Face it" → beat the five strongest things you put down (ROUND 1..5)
+-- → the game sends you back with one life.
+-- Live-verified flow (18:06-18:07 ET):
+--   * Speak prompt: Workspace.TengenDomain.Tengen.HumanoidRootPart.PromptAt.Speak
+--     (fireproximityprompt works; hold 0);
+--   * the TengenTalk choices are ImageButtons created by the game's UIKit —
+--     firesignal(button.Activated) works: "The Crucible" → confirm screen
+--     "Face the Crucible?" with ImageButton "Yes" ("Face it") → InCrucible=true;
+--   * in The Crucible the HUD shows "ROUND 1 OF 5 — Rei Kanzaki / Corrupted curse
+--     user / Grade 3" and the enemies spawn as faction "Ritual" entities (520 HP);
+--     Auto-Farm (enabled by Auto-Crucible while InCrucible) attaches and fights.
+-- The loop never clicks "Reincarnate" or "Put your soul to rest".
+function FN.crucibleLoop()
+    while State.running do
+        task.wait(0.35)
+        local C = State.crucible
+        if type(C) ~= "table" then
+            C = { phase = "idle", status = "Idle" }
+            State.crucible = C
+        end
+        if CONFIG.AutoCrucible ~= true then
+            C.status = "Off"
+            if C.phase ~= "idle" then C.phase = "idle" end
+            continue
+        end
+        local lp = LocalPlayer
+        local inTengen = lp:GetAttribute("InTengen") == true
+        local inCrucible = lp:GetAttribute("InCrucible") == true
+        if not inTengen and not inCrucible then
+            if C.phase ~= "idle" then
+                C.phase = "idle"
+                C.status = "Idle"
+                C.speakAt, C.clickAt, C.advanceAt = 0, 0, 0
+                log("Auto Crucible: left Tengen's Domain / The Crucible (Lives %s) — done", tostring(lp:GetAttribute("Lives")))
+            end
+            continue
+        end
+        local ch, root, hum = getChar()
+        if not (root and hum) or hum.Health <= 0 then
+            C.status = "Waiting for character"
+            continue
+        end
+        local now = os.clock()
+        local pg = lp:FindFirstChild("PlayerGui")
+        if inCrucible then
+            C.phase = "crucible"
+            local round = "?"
+            local hud = pg and pg:FindFirstChild("CrucibleHUD")
+            if hud then
+                for _, d in ipairs(hud:GetDescendants()) do
+                    if d:IsA("TextLabel") then
+                        local tx = tostring(d.Text or "")
+                        if string.upper(tx):find("ROUND", 1, true) then round = tx break end
+                    end
+                end
+            end
+            C.status = string.format("In The Crucible — %s (Auto-Farm fighting the strongest; HP %d/%d)",
+                tostring(round), math.floor(hum.Health), math.floor(hum.MaxHealth or 100))
+            continue
+        end
+        -- In Tengen's Domain: talk to Tengen, pick The Crucible, confirm Face it
+        C.phase = "tengen"
+        local talk = pg and pg:FindFirstChild("TengenTalk")
+        local function visBtn(name)
+            if not (talk and talk.Enabled) then return nil end
+            for _, d in ipairs(talk:GetDescendants()) do
+                if (d:IsA("ImageButton") or d:IsA("TextButton")) and string.lower(tostring(d.Name)) == name then
+                    local v = true
+                    local p = d
+                    while p and p ~= talk do
+                        if p:IsA("GuiObject") and p.Visible ~= true then v = false break end
+                        p = p.Parent
+                    end
+                    if v then return d end
+                end
+            end
+            return nil
+        end
+        if talk and talk.Enabled then
+            local crucibleBtn = visBtn("the crucible")
+            local yesBtn = visBtn("yes")
+            if crucibleBtn then
+                if now >= (C.clickAt or 0) then
+                    C.clickAt = now + 2.0
+                    local ok = pcall(function() firesignal(crucibleBtn.Activated) end)
+                    log("Auto Crucible: chose 'The Crucible' in Tengen's dialogue (ok=%s)", tostring(ok))
+                    C.status = "Chose The Crucible — confirming 'Face it'"
+                end
+                continue
+            end
+            if yesBtn then
+                if now >= (C.clickAt or 0) then
+                    C.clickAt = now + 2.0
+                    local ok = pcall(function() firesignal(yesBtn.Activated) end)
+                    log("Auto Crucible: confirmed 'Face it' (ok=%s) — entering The Crucible", tostring(ok))
+                    C.status = "Confirmed 'Face it' — entering The Crucible"
+                end
+                continue
+            end
+            -- an earlier page (intro/review): advance it with E / the next control
+            if now >= (C.advanceAt or 0) then
+                C.advanceAt = now + 1.1
+                local adv = visBtn("button") or visBtn("continue")
+                if adv then pcall(function() firesignal(adv.Activated) end) end
+                if FN.tapKeyCode then pcall(FN.tapKeyCode, Enum.KeyCode.E, 0.08) end
+            end
+            C.status = "Tengen dialogue open — advancing to the choices"
+            continue
+        end
+        -- no dialogue: walk up to Tengen and press his Speak prompt
+        local td = workspace:FindFirstChild("TengenDomain")
+        local tengen = td and td:FindFirstChild("Tengen")
+        local th = tengen and tengen:FindFirstChild("HumanoidRootPart")
+        local tpos = th and th.Position
+        if not tpos then
+            C.status = "In Tengen's Domain — waiting for Tengen"
+            continue
+        end
+        local d = (tpos - root.Position).Magnitude
+        if d > 6.0 then
+            local dir = tpos - root.Position
+            root.Anchored = false
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = root.CFrame + dir.Unit * math.min(dir.Magnitude - 4.5, 4.0)
+            C.status = string.format("Walking to Tengen (%.0f studs)", d)
+            continue
+        end
+        if now >= (C.speakAt or 0) then
+            C.speakAt = now + 2.5
+            local prompt = nil
+            for _, x in ipairs(tengen:GetDescendants()) do
+                if x:IsA("ProximityPrompt") and x.Enabled then prompt = x break end
+            end
+            local ok = false
+            if prompt then
+                ok = pcall(function() return fireproximityprompt(prompt) end)
+                if not ok then
+                    ok = pcall(function() prompt:InputHoldBegin(); task.wait(0.15); prompt:InputHoldEnd() end)
+                end
+            end
+            log("Auto Crucible: pressed Tengen's 'Speak' prompt (ok=%s)", tostring(ok))
+            C.status = "Talking to Tengen"
+        end
+    end
+end
+
 local okInit, initErr = pcall(function()
     loadConfig()
     -- v1.1.49: LastLifeGuard retired — saved toggles are restored exactly as
@@ -18606,6 +18845,7 @@ local okInit, initErr = pcall(function()
     launch("parry", parryLoop)
     launch("farm", farmLoop)
     launch("bossHunt", bossHuntLoop)
+    launch("crucible", FN.crucibleLoop)
     launch("attach", attachLoop)
     launch("pickup", pickupLoop)
     launch("mission", missionLoop)
