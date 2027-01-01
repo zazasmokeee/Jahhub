@@ -684,6 +684,28 @@
 --     does not auto-stop at 40 HP either; the optional stop is still available
 --     if the user enables it.
 --   * No other behaviour changed from v1.1.48.
+--
+-- v1.1.50 (2027-01-01 ~11:30 ET) — route-aware quest walking for the
+--   Jujutsu Tech sewer jobs (fixes the "it keeps tping me" ping-pong on
+--   cu_sewer "The Deep Drain"):
+--   * Live finding: MissionMarkers.State().route.via points at the next
+--     "Go through" door (HallDoor → "The pump gallery" at (-3185, 2, 2924)).
+--     The old follower ignored route.via and CFrame-stepped straight at the
+--     tracked canal 327 studs away; the sewer zone teleport rewound the
+--     character every ~0.5 s and eventually pushed it through the east wall
+--     (outside the map). Firing the HallDoor prompt teleports to The Pump
+--     Gallery at (-2821.5, 4.4, 2983), after which route.via is nil and the
+--     canal pin is ~122 studs away.
+--   * v1.1.50 walks route missions with PathfindingService +
+--     Humanoid:MoveTo while holding the "jtphone" move lock: walk to the
+--     route door, fire its ProximityPrompt ("Go through"), then walk to the
+--     tracked pin. Auto-Farm is handed control only within ~6.5 studs of the
+--     pin. Non-route missions keep the old CFrame stepping.
+--   * Out-of-map guard: if the sewer character sits outside every
+--     Locations.Sewer.MissionKit.Areas box for >1.2 s, v1.1.50 teleports it
+--     to clear floor inside the nearest room (the condition the user saw as
+--     "he's outside the map / in the wall").
+--   * jtTravelSegment now detects CFrame rewinds and switches to walk mode.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -696,7 +718,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.49"
+local APP_VERSION = "1.1.50"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1585,6 +1607,16 @@ local State = {
         jtFarmPrev = nil,
         nextPhoneNudgeAt = 0,
         nextCallEAt = 0,
+        -- v1.1.50: route / door walking (cu_sewer) and out-of-map recovery
+        jtPath = nil,
+        jtWalkMode = nil,
+        jtDoorAt = 0,
+        jtDoorKey = "",
+        jtOutsideSince = nil,
+        jtInsidePos = nil,
+        jtRecoverAt = 0,
+        jtRecoverCount = 0,
+        jtNoPathAt = 0,
     },
     hover = {
         active = false,
@@ -7133,20 +7165,434 @@ local function jtTracked(mm)
     for _, t in ipairs(targets) do if t.tracked then return t end end
     return targets[1]
 end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- v1.1.50 — route / door aware mission walking (cu_sewer "The Deep Drain").
+-- Live 2027-01-01 11:11-11:17 ET:
+--   MissionMarkers.State().route = { ok=true, key="pin:area4", points=20,
+--     walk=327, via = { At=(-3185,2,2924), Kind="door", Name="HallDoor",
+--     Object="The pump gallery" } }.
+--   route.via is the next "Go through" ProximityPrompt door on the intended
+--   path. The doors live in World.Missions.<job>_<id>.Doors.<Name> (the
+--   prompt is a descendant of the door Part; ActionText "Go through", key E,
+--   hold 0). Firing HallDoor teleports the player from The Settling Hall
+--   (-3185, 2924) to The Pump Gallery (-2821.5, 4.4, 2983); route.via is then
+--   nil and the tracked canal pin is ~122 studs away.
+--   PathfindingService with AgentRadius 2.5 / AgentHeight 5.5 /
+--   AgentCanJump / WaypointSpacing 4 returns a Success path through the
+--   sewer corridors; Humanoid:MoveTo followed it (live: 90 studs in 6 s, then
+--   the HallDoor prompt fired and the teleport landed in the pump gallery).
+--   The old CFrame-step follower ignored route.via, warped straight at the
+--   canal and was rewound every ~0.5 s by the sewer zone teleport (the
+--   ping-pong the user reported); it also pushed the character through the
+--   east wall onto the exterior ledge ("he's outside the map / in the wall").
+-- ────────────────────────────────────────────────────────────────────────────
+FN.JTRoute = {}
+function FN.JTRoute.flatDist(a, b)
+    if typeof(a) ~= "Vector3" or typeof(b) ~= "Vector3" then return math.huge end
+    local dx, dz = a.X - b.X, a.Z - b.Z
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+function FN.JTRoute.via(mm)
+    if type(mm) ~= "table" then return nil, nil end
+    local route = mm.route
+    if type(route) ~= "table" or route.ok ~= true then return nil, route end
+    local via = route.via
+    if type(via) == "table" and typeof(via.At) == "Vector3" then
+        return via, route
+    end
+    return nil, route
+end
+
+function FN.JTRoute.isSewerJob(id)
+    local s = tostring(id or "")
+    if s:sub(1, 3) == "cu_" then return true end
+    local a = tostring(LocalPlayer:GetAttribute("Area") or "")
+    return a:find("Settling Hall", 1, true) ~= nil or a:find("Pump Gallery", 1, true) ~= nil
+        or a:find("Deep Drain", 1, true) ~= nil or a:find("Canal", 1, true) ~= nil
+end
+
+-- Find the enabled ProximityPrompt for the route's door: by door name in the
+-- active mission's Doors folder, or the closest mission door within 16 studs.
+function FN.JTRoute.viaPrompt(via)
+    if type(via) ~= "table" or typeof(via.At) ~= "Vector3" then return nil, nil end
+    local at = via.At
+    local world = workspace:FindFirstChild("World")
+    local missions = world and world:FindFirstChild("Missions")
+    local bestPrompt, bestPart, bestD, bestNamed = nil, nil, math.huge, false
+    if missions then
+        for _, folder in ipairs(missions:GetChildren()) do
+            local doors = folder:FindFirstChild("Doors")
+            if doors then
+                for _, door in ipairs(doors:GetChildren()) do
+                    local part = door:IsA("BasePart") and door or door:FindFirstChildWhichIsA("BasePart", true)
+                    local pos = part and part.Position
+                    if pos then
+                        local nameMatch = via.Name ~= nil and tostring(door.Name) == tostring(via.Name)
+                        local dist = (pos - at).Magnitude
+                        if nameMatch or dist <= 16 then
+                            local prompt = nil
+                            for _, d in ipairs(door:GetDescendants()) do
+                                if d:IsA("ProximityPrompt") then prompt = d; break end
+                            end
+                            if prompt then
+                                local take = false
+                                if nameMatch and not bestNamed then take = true
+                                elseif (nameMatch == bestNamed) and dist < bestD then take = true end
+                                if take then bestPrompt, bestPart, bestD, bestNamed = prompt, part, dist, nameMatch end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestPrompt, bestPart
+end
+
+-- Playable sewer rooms: Workspace.Locations.Sewer.MissionKit.Areas (Zone 1 =
+-- settling hall walkways/rooms, Zone 2 = canal/banks/outfall).
+function FN.JTRoute.sewerAreas()
+    local locs = workspace:FindFirstChild("Locations")
+    local sewer = locs and locs:FindFirstChild("Sewer")
+    local mk = sewer and sewer:FindFirstChild("MissionKit")
+    return mk and mk:FindFirstChild("Areas") or nil
+end
+
+function FN.JTRoute.inSewerAreas(pos)
+    local areas = FN.JTRoute.sewerAreas()
+    if not areas then return nil end
+    for _, a in ipairs(areas:GetChildren()) do
+        if a:IsA("BasePart") then
+            local rel = a.CFrame:PointToObjectSpace(pos)
+            if math.abs(rel.X) <= a.Size.X * 0.5 + 1.0 and math.abs(rel.Z) <= a.Size.Z * 0.5 + 1.0
+                and math.abs(rel.Y) <= a.Size.Y * 0.5 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- Find clear floor inside an area box near pos. Candidate points are probed
+-- with a downward raycast (real floor) and an overlap box (no colliding wall
+-- or prop around the character).
+function FN.JTRoute.safeInteriorSpot(pos, area, root)
+    if not (area and area:IsA("BasePart") and root and root.Parent) then return nil end
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = { root.Parent }
+    local op = OverlapParams.new()
+    op.FilterType = Enum.RaycastFilterType.Exclude
+    op.FilterDescendantsInstances = { root.Parent }
+    local hx = math.max(1, area.Size.X * 0.5 - 2.0)
+    local hz = math.max(1, area.Size.Z * 0.5 - 2.0)
+    local rel = area.CFrame:PointToObjectSpace(pos)
+    local cx = math.clamp(rel.X, -hx, hx)
+    local cz = math.clamp(rel.Z, -hz, hz)
+    local offsets = {
+        { 0, 0 }, { 3, 0 }, { -3, 0 }, { 0, 3 }, { 0, -3 }, { 5, 4 }, { -5, 4 }, { 5, -4 }, { -5, -4 },
+        { 8, 0 }, { -8, 0 }, { 0, 8 }, { 0, -8 }, { 11, 5 }, { -11, 5 }, { 11, -5 }, { -11, -5 },
+        { 14, 0 }, { -14, 0 }, { 0, 14 }, { 0, -14 },
+    }
+    for _, off in ipairs(offsets) do
+        local lx = math.clamp(cx + off[1], -hx, hx)
+        local lz = math.clamp(cz + off[2], -hz, hz)
+        local w = area.CFrame:PointToWorldSpace(Vector3.new(lx, 0, lz))
+        local hit = workspace:Raycast(Vector3.new(w.X, 65, w.Z), Vector3.new(0, -90, 0), rp)
+        if hit and hit.Instance.CanCollide and hit.Position.Y > -8 and hit.Position.Y < 22 then
+            local p = Vector3.new(w.X, hit.Position.Y + 3.3, w.Z)
+            local overlaps = workspace:GetPartBoundsInBox(CFrame.new(p), Vector3.new(2.2, 4.2, 2.2), op)
+            local blocked = false
+            for _, o in ipairs(overlaps) do
+                if o.CanCollide then
+                    local top = o.Position.Y + math.abs(o.CFrame.RightVector.Y) * o.Size.X * 0.5
+                        + math.abs(o.CFrame.UpVector.Y) * o.Size.Y * 0.5 + math.abs(o.CFrame.LookVector.Y) * o.Size.Z * 0.5
+                    if top > hit.Position.Y + 1.2 then blocked = true; break end
+                end
+            end
+            if not blocked then return p end
+        end
+    end
+    return nil
+end
+
+-- Put the character back inside the nearest sewer room (used when it ended up
+-- outside the map, e.g. through the east wall from the old CFrame stepping).
+function FN.JTRoute.recoverInside(root, hum)
+    local areas = FN.JTRoute.sewerAreas()
+    if not areas or not root or not hum then return false end
+    local pos = root.Position
+    local best, bestD = nil, math.huge
+    for _, a in ipairs(areas:GetChildren()) do
+        if a:IsA("BasePart") then
+            local rel = a.CFrame:PointToObjectSpace(pos)
+            local dx = math.max(0, math.abs(rel.X) - a.Size.X * 0.5)
+            local dz = math.max(0, math.abs(rel.Z) - a.Size.Z * 0.5)
+            local d = math.sqrt(dx * dx + dz * dz)
+            if d < bestD then best, bestD = a, d end
+        end
+    end
+    if not best then return false end
+    local spot = FN.JTRoute.safeInteriorSpot(pos, best, root)
+    if not spot then return false end
+    local ok = pcall(function()
+        hum:MoveTo(spot)
+        task.wait(0.03)
+        root.Anchored = false
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.CFrame = CFrame.new(spot)
+    end)
+    if ok then
+        log("OUT OF MAP: character was outside every sewer area — moved back inside the map at (%.0f,%.0f,%.0f) in %s",
+            spot.X, spot.Y, spot.Z, tostring(best.Name))
+    end
+    return ok
+end
+
+function FN.JTRoute.computePath(fromPos, goalPos)
+    local ok, wps = pcall(function()
+        local path = game:GetService("PathfindingService"):CreatePath({
+            AgentRadius = 2.5, AgentHeight = 5.5, AgentCanJump = true, WaypointSpacing = 4,
+        })
+        path:ComputeAsync(fromPos, goalPos)
+        if path.Status ~= Enum.PathStatus.Success then return nil end
+        local list = path:GetWaypoints()
+        if type(list) ~= "table" or #list < 2 then return nil end
+        return list
+    end)
+    if ok and type(wps) == "table" then return wps end
+    return nil
+end
+
+-- One walking tick: PathfindingService path + Humanoid:MoveTo, cached in
+-- State.mission.jtPath. Holds the "jtphone" move lock so Auto-Farm yields
+-- while we walk. Returns "arrived" | "walking" | "no-path" | "no-character".
+function FN.JTRoute.walkLeg(goal, stopDist)
+    if typeof(goal) ~= "Vector3" then return "no-path" end
+    local _, root, hum = getChar()
+    if not (root and hum) or hum.Health <= 0 then return "no-character" end
+    stopDist = stopDist or 5.0
+    local cur = root.Position
+    if FN.JTRoute.flatDist(cur, goal) <= stopDist then
+        State.mission.jtPath = nil
+        if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
+        return "arrived"
+    end
+    local now = os.clock()
+    local M = State.mission
+    local P = M.jtPath
+    local needNew = true
+    if type(P) == "table" and type(P.wps) == "table" and (P.index or 1) <= #P.wps then
+        needNew = false
+        if P.goal and FN.JTRoute.flatDist(P.goal, goal) > 4.0 then needNew = true end
+        if now - (P.computedAt or 0) > 3.5 then needNew = true end
+        if (P.stuck or 0) >= 10 then needNew = true end
+        if not needNew then
+            if P.lastPos and FN.JTRoute.flatDist(cur, P.lastPos) < 0.55 then
+                P.stuck = (P.stuck or 0) + 1
+            else
+                P.stuck = 0
+            end
+            P.lastPos = cur
+            if (P.stuck or 0) >= 10 then
+                P.repaths = (P.repaths or 0) + 1
+                needNew = true
+            end
+        end
+    end
+    if needNew then
+        local repaths = (type(P) == "table" and P.repaths or 0)
+        if repaths >= 7 then
+            M.jtPath = nil
+            return "no-path"
+        end
+        local wps = FN.JTRoute.computePath(cur, goal)
+        if not wps then
+            M.jtPath = nil
+            return "no-path"
+        end
+        P = { wps = wps, index = 2, goal = goal, computedAt = now, lastPos = cur, stuck = 0, repaths = repaths }
+        M.jtPath = P
+    end
+    P = M.jtPath
+    if not P or not P.wps then return "no-path" end
+    local wp = P.wps[P.index]
+    while wp and P.index < #P.wps and FN.JTRoute.flatDist(cur, wp.Position) <= 3.0 do
+        P.index = P.index + 1
+        wp = P.wps[P.index]
+    end
+    if not wp then wp = P.wps[#P.wps]; P.index = #P.wps end
+    if P.index >= #P.wps and FN.JTRoute.flatDist(cur, wp.Position) <= 2.5 then
+        M.jtPath = nil
+        if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
+        return "arrived"
+    end
+    State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+    if wp then
+        if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+        hum:MoveTo(wp.Position)
+    end
+    return "walking"
+end
+
+-- Route/sewer movement handler used by jtPhoneThink before the legacy
+-- Auto-Farm yield. Returns true when it handled this tick.
+function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting, now)
+    local M = State.mission
+    local sewerJob = FN.JTRoute.isSewerJob(id)
+    if not (type(route) == "table" or sewerJob or M.jtWalkMode == id) then return false end
+    if not (root and hum) then return false end
+    M.jtWalkMode = id
+    local phase = tostring(mm.phase or "job")
+    -- Out-of-map guard: sewer rooms are the MissionKit.Areas boxes.
+    if sewerJob then
+        local inside = FN.JTRoute.inSewerAreas(root.Position)
+        if inside == true then
+            M.jtOutsideSince = nil
+            M.jtInsidePos = root.Position
+        elseif inside == false then
+            M.jtOutsideSince = M.jtOutsideSince or now
+            if now - M.jtOutsideSince > 1.2 and now >= (M.jtRecoverAt or 0) then
+                M.jtRecoverAt = now + 2.5
+                M.jtRecoverCount = (M.jtRecoverCount or 0) + 1
+                M.jtPath = nil
+                local ok = FN.JTRoute.recoverInside(root, hum)
+                if not ok and M.jtInsidePos then
+                    pcall(function()
+                        root.Anchored = false
+                        root.CFrame = CFrame.new(M.jtInsidePos + Vector3.new(0, 1.0, 0))
+                    end)
+                end
+                return true
+            end
+        end
+    end
+    -- (1) follow the route's next door: walk to it, fire "Go through".
+    if via then
+        local doorKey = string.format("%s|%s|%s|%s|%s", tostring(id), tostring(mm.stage), tostring(mm.phase),
+            tostring(tracked and (tracked.name or tracked.kind) or "none"), tostring(via.Name or ""))
+        local justFired = (M.jtDoorKey == doorKey) and (now - (M.jtDoorAt or 0) < 5.0)
+        if justFired then
+            M.status = string.format("Jujutsu Tech job %s — %s: went through %s → %s, waiting for the next marker",
+                id, phase, tostring(via.Name), tostring(via.Object))
+            State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+            return true
+        end
+        local prompt, part = FN.JTRoute.viaPrompt(via)
+        local pFlat = FN.JTRoute.flatDist(root.Position, via.At)
+        M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (%.0f studs)",
+            id, phase, tostring(via.Name), tostring(via.Object), pFlat)
+        local w = FN.JTRoute.walkLeg(via.At, 3.2)
+        if w == "arrived" then
+            prompt, part = FN.JTRoute.viaPrompt(via)
+            local pd = part and FN.JTRoute.flatDist(root.Position, part.Position) or math.huge
+            local maxD = prompt and tonumber(prompt.MaxActivationDistance) or 10
+            local reach = math.min(maxD or 10, 9.5)
+            if prompt and prompt.Enabled and pd <= reach then
+                M.jtDoorAt = now
+                M.jtDoorKey = doorKey
+                M.jtPath = nil
+                local okf, ferr = firePromptHelper(prompt)
+                log("Jujutsu Tech route: door %s → %s — fired '%s' (%.1f studs, ok=%s%s)",
+                    tostring(via.Name), tostring(via.Object), tostring(prompt.ActionText), pd, tostring(okf),
+                    okf and "" or (" err=" .. tostring(ferr)))
+                M.status = string.format("Jujutsu Tech job %s — %s: going through %s → %s",
+                    id, phase, tostring(via.Name), tostring(via.Object))
+            else
+                M.status = string.format("Jujutsu Tech job %s — %s: at door %s but prompt not reachable (%.1f studs) — stepping closer",
+                    id, phase, tostring(via.Name), pd)
+                if part then
+                    stepToward(part.Position, 2.0, "jtphone", { face = false, step = 5, delay = 0.1 })
+                end
+            end
+            State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+            return true
+        elseif w == "no-path" or w == "no-character" then
+            if now - (M.jtNoPathAt or 0) > 2.5 then
+                M.jtNoPathAt = now
+                log("Jujutsu Tech route: no path to door %s (%s) — trying to recover", tostring(via.Name), tostring(w))
+            end
+            M.jtPath = nil
+            if sewerJob then FN.JTRoute.recoverInside(root, hum) end
+            State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+            return true
+        end
+        State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+        return true
+    end
+    -- (2) no door left: walk to the tracked pin itself.
+    if dFlat > 6.5 then
+        local w = FN.JTRoute.walkLeg(tracked.at, 4.2)
+        if w == "no-path" or w == "no-character" then
+            if now - (M.jtNoPathAt or 0) > 2.5 then
+                M.jtNoPathAt = now
+                log("Jujutsu Tech route: no path to %s (%s) — trying to recover",
+                    tostring(tracked and tracked.name or "target"), tostring(w))
+            end
+            M.jtPath = nil
+            if sewerJob then FN.JTRoute.recoverInside(root, hum) end
+            State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+            return true
+        end
+        M.status = string.format("Jujutsu Tech job %s — %s: walking to %s (%s) %.0f studs",
+            id, phase, tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"), dFlat)
+        State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+        return true
+    end
+    -- On the pin: walking is done; hand movement to Auto-Farm if it has a
+    -- target, otherwise return false so the legacy near-target ring runs.
+    M.jtWalkMode = nil
+    M.jtPath = nil
+    releaseMove("jtphone")
+    if fighting then
+        M.status = string.format("Jujutsu Tech job %s — %s: fighting %s while %s (%s) is tracked",
+            id, phase, tostring(State.farm.targetName or "mission target"),
+            tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"))
+        return true
+    end
+    return false
+end
+
 -- Short CFrame-step travel segment (max ~1 s) so Auto-Farm can interleave and
 -- take over the moment a mission curse/curse user comes into range.
 local function jtTravelSegment(goalFn, stopDist, budget)
     local t0 = os.clock()
     local last = "moving"
+    local startPos, maxD = nil, 0
     while State.running and os.clock() - t0 < (budget or 0.9) do
         if CONFIG.AutoFarm == true and State.farm.target ~= nil then return "yield" end
         local goal = type(goalFn) == "function" and goalFn() or goalFn
         if not goal then return "lost" end
+        if not startPos then
+            local _, r0 = getChar()
+            startPos = r0 and r0.Position or nil
+        end
         local d, reason = stepToward(goal, stopDist or 4.5, "jtphone", { face = false, step = 24, delay = 0.06 })
         last = tostring(reason or last)
         if not d then return last end
         if d <= (stopDist or 4.5) then return "arrived" end
         if reason == "busy" then task.wait(0.07) else task.wait(0.06) end
+        if startPos then
+            local _, r1 = getChar()
+            if r1 then maxD = math.max(maxD, (r1.Position - startPos).Magnitude) end
+        end
+    end
+    -- v1.1.50: CFrame stepping inside the sewer is rewound by the zone
+    -- teleport. If we went far and ended back at the start, stop warping and
+    -- switch this job to PathfindingService walking from the next tick on.
+    if startPos then
+        local _, r2, h2 = getChar()
+        if r2 and h2 and h2.Health > 0 then
+            local back = (r2.Position - startPos).Magnitude
+            if maxD >= 10 and back <= 3 then
+                State.mission.jtWalkMode = State.mission.jt and State.mission.jt.id or true
+                State.mission.jtPath = nil
+                log("Jujutsu Tech travel: CFrame stepping was rewound (went %.0f studs, back to %.1f) — switching to PathfindingService walking", maxD, back)
+                return "rewound"
+            end
+        end
     end
     return last
 end
@@ -7187,13 +7633,22 @@ local function jtPhoneThink(now, callState)
         end
         if mm and mm.on then
             local tracked = jtTracked(mm)
-            local key = string.format("%s|%s|%s|%s", id, tostring(mm.stage), tostring(mm.phase), tostring(tracked and (tracked.name or tracked.kind) or "none"))
+            local via, route = FN.JTRoute.via(mm)
+            local key = string.format("%s|%s|%s|%s|%s", id, tostring(mm.stage), tostring(mm.phase),
+                tostring(tracked and (tracked.name or tracked.kind) or "none"), tostring(via and via.Name or ""))
             if State.mission.jtKey ~= key then
                 State.mission.jtKey = key
                 State.mission.jtRing = 0
-                log("Jujutsu Tech job %s: stage %s phase %s — target %s (%s)%s", id, tostring(mm.stage), tostring(mm.phase),
+                State.mission.jtPath = nil
+                if via then
+                    State.mission.jtWalkMode = id
+                    State.mission.jtDoorAt = 0
+                    State.mission.jtDoorKey = ""
+                end
+                log("Jujutsu Tech job %s: stage %s phase %s — target %s (%s)%s%s", id, tostring(mm.stage), tostring(mm.phase),
                     tostring(tracked and tracked.name or "none"), tostring(tracked and tracked.kind or "?"),
-                    tracked and tracked.at and string.format(" at (%.0f,%.0f,%.0f)", tracked.at.X, tracked.at.Y, tracked.at.Z) or "")
+                    tracked and tracked.at and string.format(" at (%.0f,%.0f,%.0f)", tracked.at.X, tracked.at.Y, tracked.at.Z) or "",
+                    via and string.format(" — route via door %s → %s", tostring(via.Name), tostring(via.Object)) or "")
             end
             local tpos = tracked and tracked.at
             if not tpos then
@@ -7201,10 +7656,17 @@ local function jtPhoneThink(now, callState)
                 State.mission.status = string.format("Jujutsu Tech job %s — %s: waiting for the next marker", id, tostring(mm.phase or "job"))
                 return true
             end
-            local _, root = getChar()
+            local _, root, hum = getChar()
             local d = root and (tpos - root.Position).Magnitude or math.huge
+            local dFlat = root and FN.JTRoute.flatDist(root.Position, tpos) or math.huge
             local fighting = State.farm and (State.farm.missionFighting or (CONFIG.AutoFarm == true and State.farm.target ~= nil))
             State.mission.phase = "jt_" .. tostring(mm.phase or "job")
+            -- v1.1.50: route/sewer missions walk the route (doors + tracked pin)
+            -- with PathfindingService while holding the move lock, so Auto-Farm
+            -- cannot CFrame-chase from across the map and get rewound.
+            local handled = FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting, now)
+            if handled then return true end
+            local routeMode = type(route) == "table" or FN.JTRoute.isSewerJob(id)
             if fighting then
                 State.mission.status = string.format("Jujutsu Tech job %s — %s: fighting %s while %s (%s) is tracked",
                     id, tostring(mm.phase or "job"), tostring(State.farm.targetName or "mission target"),
@@ -7213,7 +7675,7 @@ local function jtPhoneThink(now, callState)
             end
             State.mission.status = string.format("Jujutsu Tech job %s — %s: %s (%s) %.0f studs", id, tostring(mm.phase or "job"),
                 tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"), d)
-            if d > 6 then
+            if d > 6 and not routeMode then
                 local goalFn = function()
                     local st2 = jtMissionState()
                     if not (st2 and st2.on) then return nil end
@@ -7244,6 +7706,16 @@ local function jtPhoneThink(now, callState)
         local done = State.mission.jt
         State.mission.jt = nil
         State.mission.jtKey = ""
+        State.mission.jtPath = nil
+        State.mission.jtWalkMode = nil
+        State.mission.jtDoorKey = ""
+        State.mission.jtDoorAt = 0
+        State.mission.jtOutsideSince = nil
+        State.mission.jtInsidePos = nil
+        State.mission.jtRecoverAt = 0
+        State.mission.jtRecoverCount = 0
+        State.mission.jtNoPathAt = 0
+        releaseMove("jtphone")
         State.mission.jtDoneAt = now
         log("Jujutsu Tech job ended: %s (%.0fs) — Lv %s exp %s/%s CP %s Yen %s", tostring(done.id), now - (done.startedAt or now),
             tostring(LocalPlayer:GetAttribute("Level")), tostring(LocalPlayer:GetAttribute("Exp")), tostring(LocalPlayer:GetAttribute("ExpNext")),
