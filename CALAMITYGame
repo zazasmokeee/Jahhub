@@ -1514,6 +1514,38 @@
 --   (above/behind) and attack as soon as the pause ends; it only logs/status why
 --   it is holding (healing pause, downed, or both attack toggles OFF). The ring
 --   remains only for non-enemy targets (search pins/onward markers).
+--
+-- v1.2.20 (2027-01-01 ~17:38 ET) — user: "fix back attach and top attach dropping
+--   you down make sure you facing down glued please" / "back attach isnt glued it
+--   just tps you every few make it so your glued there please".
+--   Attach glue rework:
+--   * SMOOTH capped chase instead of snap/release: attachLoop moves at most 4
+--     studs per 30 ms tick toward the attach point (above: target.Y +
+--     AboveAttachDistance; behind: BackAttachDistance behind) and re-seats the
+--     exact goal every tick once close. The old code snapped the whole delta (up
+--     to 18-26 studs = a teleport) and released when the target moved past the
+--     limit, letting gravity drop the char; farmLoop/ritual then CFrame-stepped
+--     24 studs at a time ("it just tps you every few"). The 18/26-stud distance
+--     release is gone (only > 46 studs hands over to mission travel/approach).
+--   * Facing: above → facePositionPitched(target) EVERY tick while glued/chasing;
+--     behind → facePosition(target) (M1s land on its back).
+--   * Red-zone dodge pauses: no more dropping — the escape point keeps the
+--     char's height (dangerEscapePoint returns root.Position.Y) and the attach
+--     now pins the glued ALTITUDE during the pause (XZ stays free for the
+--     dodge), instead of clearing holdPos and letting gravity pull the char from
+--     11.5 studs up to the ground on every red zone.
+--   * Auto-Heal pauses: hold the glued spot for BEHIND too (was above-only).
+--   * Downed target (Grip/Execute): stay GLUED at the attach height — above:
+--     hover at AboveAttachDistance facing down; behind: stay at the last glued
+--     spot — instead of gliding down to 3 above at every kill. Only if the target
+--     is still downed after 2 grip attempts does the hover lower to ~3.5 above
+--     (Grip/Execute range is 12 studs; AboveAttachDistance 11.5 is in range).
+--   * Attack range: farmLoop and the ritual loop accepted an above attack only
+--     when dist <= 11, so with AboveAttachDistance = 11.5 a properly glued char
+--     reported "Hovering above …" and did not M1 until it fell lower. Both now
+--     accept max(11, AboveAttachDistance + 2.5) (ritual Critical: max(12, up+2.5)).
+--   * farmLoop/ritual approach steps are tweened (tweenSpeed 170) when the attach
+--     worker is not handling the target, and skipped while it is.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1526,7 +1558,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.19"
+local APP_VERSION = "1.2.20"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7170,10 +7202,13 @@ local function attachLoop()
             -- v1.2.7: while channelling a heal, hover at the last glued spot so the
             -- character doesn't fall off its overhead position and interrupt the
             -- channel (the old code released the hold and let gravity take over).
-            if not playerDowned and mode == "above" and A.holdPos then
+            -- v1.2.20: hold the glued spot for BEHIND as well (the behind glue used
+            -- to drop the char off the target's back whenever Auto-Heal paused).
+            if not playerDowned and A.holdPos then
                 root.Anchored = false
                 root.AssemblyLinearVelocity = Vector3.zero
                 root.CFrame = root.CFrame - root.CFrame.Position + A.holdPos
+                if mode == "above" and A.lastTpos then facePositionPitched(A.lastTpos) end
                 A.holdUntil = now + 2.5
             else
                 A.holdPos = nil
@@ -7220,19 +7255,36 @@ local function attachLoop()
             A.active = false
             A.paused = playerGripped and "gripped" or "downed"
             A.target = nil
-            -- v1.2.7: user: "it keeps falling taking damage then attacking the next
-            -- one — make it so when it kills one it goes right to the next". Do not
-            -- free-fall off the target when it goes down: glide the character down to
-            -- ~3 studs above the downed curse and hover there while the Grip/Execute
-            -- loop works. Once the game's own grip runs (Gripped=true) leave the
-            -- character to the animation.
-            if mode == "above" and not playerGripped and tpos then
-                local hy = math.max(tpos.Y + 3.0, root.Position.Y - 3.0)
+            -- v1.2.20 (user: "fix back attach and top attach dropping you down make
+            -- sure you facing down glued"): stay GLUED at the attach height while the
+            -- target is downed — above: hover at AboveAttachDistance facing down at
+            -- it; behind: stay at the last glued spot behind it. The v1.2.7 code
+            -- glided the char straight down to 3 studs above every downed curse (a
+            -- visible drop at every kill), and behind mode let it fall off the back.
+            -- The Grip/Execute loop's range is 12 studs and AboveAttachDistance is
+            -- 11.5, so the grip still runs while hovering. Only if the target is
+            -- still downed after 2 grip attempts do we lower the hover to ~3.5 above
+            -- the downed curse so the E interaction is comfortably in range.
+            if playerGripped then
+                A.holdPos = nil
+            elseif mode == "above" and tpos then
+                local up = clampf(tonumber(CONFIG.AboveAttachDistance) or 8.0, 5.0, 16.0)
+                local attempts = (State.farm and (State.farm.executeAttempts or 0)) or 0
+                local hoverUp = (attempts >= 2) and 3.5 or up
+                local gy = tpos.Y + hoverUp
+                local ny = root.Position.Y + clampf(gy - root.Position.Y, -3.0, 3.0)
                 root.Anchored = false
                 root.AssemblyLinearVelocity = Vector3.zero
-                root.CFrame = root.CFrame - root.CFrame.Position + Vector3.new(root.Position.X, hy, root.Position.Z)
-            elseif playerGripped then
-                A.holdPos = nil
+                root.CFrame = root.CFrame - root.CFrame.Position + Vector3.new(root.Position.X, ny, root.Position.Z)
+                facePositionPitched(tpos)
+                A.holdPos = root.Position
+                A.lastTpos = tpos
+                A.holdUntil = now + 2.0
+            elseif A.holdPos then
+                root.Anchored = false
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = root.CFrame - root.CFrame.Position + A.holdPos
+                A.holdUntil = now + 2.0
             end
             continue
         end
@@ -7261,9 +7313,33 @@ local function attachLoop()
             -- character's facing was reverting to flat/forward during these
             -- pauses (20 Hz trace 20:30:10-26: rootLookY 0.0 while 8 studs
             -- above Nue), making the still-running M1 stream hit forward.
-            if mode == "above" and tpos then facePositionPitched(tpos) end
+            -- v1.2.20: hold the glued ALTITUDE while the dodge moves us out of the
+            -- red zone. dangerEscapePoint returns Vector3.new(px, root.Position.Y,
+            -- pz) — the escape step keeps the current height. The old code cleared
+            -- A.target/A.holdPos and stopped holding, so gravity pulled the char
+            -- from 11.5 studs above the target down to the ground on every red zone
+            -- (live ritual logs: constant "Red-zone escape ... moved 3 studs out"
+            -- with the char dropping off the attach each time). XZ stays free for
+            -- the dodge; the normal glue resumes right after.
+            if target and tpos then
+                local g = attachGoal(mode, target, tpos)
+                local holdY = g and g.Y or nil
+                if mode == "above" and tpos then facePositionPitched(tpos) end
+                if holdY and root.Position.Y < holdY - 0.05 then
+                    root.Anchored = false
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.CFrame = root.CFrame - root.CFrame.Position
+                        + Vector3.new(root.Position.X, holdY, root.Position.Z)
+                end
+                if holdY then
+                    A.holdPos = Vector3.new(root.Position.X, holdY, root.Position.Z)
+                    A.lastTpos = tpos
+                    A.holdUntil = now + 0.6
+                end
+            elseif mode == "above" and tpos then
+                facePositionPitched(tpos)
+            end
             A.target = nil
-            A.holdPos = nil
             continue
         end
         A.paused = ""
@@ -7302,18 +7378,28 @@ local function attachLoop()
         if not goal then A.active = false; continue end
         local delta = goal - root.Position
         local d = delta.Magnitude
-        local engaged = (A.target == target)
-        -- v1.1.89: "back attach" was taking too long to engage — the first-time
-        -- limit for behind was 8 studs, so the character walked around the
-        -- target before the sticky hold began. Snap behind from up to 18 studs
-        -- away (an already-engaged hold still re-applies from 26).
-        local limit = engaged and 26.0 or (mode == "above" and 8.5 or 18.0)
-        if d <= limit then
+        -- v1.2.20 (user: "back attach isnt glued it just tps you every few make it
+        -- so your glued there please" / "fix back attach and top attach dropping
+        -- you down make sure you facing down glued"): SMOOTH follow, no teleports
+        -- and no distance-release drops.
+        --  * chase the attach point with a capped per-tick step (4 studs / 30 ms ≈
+        --    130 studs/s) instead of snapping the whole delta (up to 18-26 studs =
+        --    a teleport) or releasing when the target moved past the old 18/26-stud
+        --    limit — the release let gravity drop the char and farmLoop then
+        --    CFrame-stepped 24 studs at a time ("it just tps you every few");
+        --  * within 0.6 studs the exact goal is re-applied every tick (the glue);
+        --  * keep facing: above → pitch DOWN at the target every tick; behind →
+        --    face the target so the M1s land on its back;
+        --  * only give up when the target is far away (> 46 studs; mission travel /
+        --    farmLoop's tweened approach takes over).
+        local MAX_STEP = 4.0
+        if d <= 46.0 then
             root.Anchored = false
             root.AssemblyLinearVelocity = Vector3.zero
-            root.CFrame = root.CFrame + delta
-            -- v1.1.13: while glued overhead, keep facing down at the target.
-            if mode == "above" then facePositionPitched(tpos) end
+            if d > 0.02 then
+                root.CFrame = root.CFrame + delta.Unit * math.min(d, MAX_STEP)
+            end
+            if mode == "above" then facePositionPitched(tpos) else facePosition(tpos) end
             if not A.active or A.target ~= target or A.mode ~= mode then
                 A.count = (A.count or 0) + 1
                 local nm = tostring(target:GetAttribute("CurseName") or target:GetAttribute("KaisenName") or target.Name)
@@ -7326,11 +7412,11 @@ local function attachLoop()
             -- v1.2.7: remember the glued spot so a release (kill / downed / heal)
             -- can hold or glide down from here instead of free-falling.
             A.holdPos = root.Position
+            A.lastTpos = tpos
             A.holdUntil = now + 0.9
         else
             A.active = false
             A.target = nil
-            A.holdPos = nil
         end
     end
 end
@@ -7499,7 +7585,13 @@ local function farmLoop()
             goal = Vector3.new(pos.X, pos.Y + up, pos.Z)
             goalStop = 1.5
             local horiz = math.sqrt((root.Position.X - pos.X) ^ 2 + (root.Position.Z - pos.Z) ^ 2)
-            attackOK = (root.Position.Y - pos.Y) >= 4.5 and horiz <= 4.5 and (dist or 99) <= 11
+            -- v1.2.20: allow the attack from the configured hover height. With
+            -- AboveAttachDistance = 11.5 the old "dist <= 11" test failed while the
+            -- char was properly glued above the target (dist = 11.5), so Auto-Farm
+            -- said "Hovering above …" and never M1'd until the char fell lower —
+            -- part of the drop/attack oscillation. Accept up + 2.5 studs.
+            attackOK = (root.Position.Y - pos.Y) >= 4.5 and horiz <= 4.5
+                and (dist or 99) <= math.max(11.0, up + 2.5)
                     end
                     -- Default: approach from the camera's forward side (camera read only)
                     -- so the target is in the existing view and M1s actually land.
@@ -7526,10 +7618,22 @@ local function farmLoop()
                             -- target flagged so the in-flight runTo yields immediately.
                             State.farm.reason = "Waiting for mission travel"
                         elseif now >= State.farm.nextMoveAt then
-                            local _, reason = stepToward(goal, goalStop, "farm", { face = posMode ~= "above", step = CONFIG.FarmStepSize, delay = CONFIG.FarmStepDelay })
-                            State.farm.nextMoveAt = now + (posMode == "above" and 0.05 or clampf(CONFIG.FarmStepDelay, 0.12, 0.4))
-                            if reason == "blocked" or reason == "busy" then
-                                State.farm.reason = "Waiting for movement lock"
+                            -- v1.2.20: when the attach worker is already gluing us to
+                            -- this target (smooth capped chase above/behind), do NOT
+                            -- CFrame-snap 24 studs here — that was the "it tps you
+                            -- every few" behaviour. Otherwise approach with a tween
+                            -- instead of an instant step.
+                            local Att = State.attach
+                            local attachHandles = (posMode == "above" or posMode == "behind")
+                                and Att and Att.active and Att.target == target
+                            if attachHandles then
+                                State.farm.nextMoveAt = now + 0.05
+                            else
+                                local _, reason = stepToward(goal, goalStop, "farm", { face = posMode ~= "above", step = CONFIG.FarmStepSize, delay = CONFIG.FarmStepDelay, tween = true, tweenSpeed = 170 })
+                                State.farm.nextMoveAt = now + (posMode == "above" and 0.05 or clampf(CONFIG.FarmStepDelay, 0.12, 0.4))
+                                if reason == "blocked" or reason == "busy" then
+                                    State.farm.reason = "Waiting for movement lock"
+                                end
                             end
                         end
                     elseif not downedTgt then
@@ -13959,7 +14063,10 @@ function FN.ritualLoop()
             goal = Vector3.new(aimPos.X, aimPos.Y + up, aimPos.Z)
             goalStop = 1.5
             local horiz = math.sqrt((root.Position.X - aimPos.X) ^ 2 + (root.Position.Z - aimPos.Z) ^ 2)
-            attackOK = (root.Position.Y - aimPos.Y) >= 4.5 and horiz <= 4.5 and tdist <= 11
+            -- v1.2.20: allow the ritual attacks from the configured hover height
+            -- (AboveAttachDistance 11.5 > the old tdist <= 11 test).
+            attackOK = (root.Position.Y - aimPos.Y) >= 4.5 and horiz <= 4.5
+                and tdist <= math.max(11.0, up + 2.5)
                     end
                     -- Default: move to the camera-facing side of the prime (camera read
                     -- only) so its M1s travel toward the target without aiming the camera.
@@ -13987,8 +14094,19 @@ function FN.ritualLoop()
                             R.status = string.format("Ritual %s — approaching %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
                         end
                         if not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
-                            stepToward(goal, goalStop, "ritual", { face = posMode ~= "above", step = CONFIG.FarmStepSize, delay = CONFIG.FarmStepDelay })
-                            R.nextMoveAt = now + (posMode == "above" and 0.05 or clampf(CONFIG.FarmStepDelay, 0.12, 0.4))
+                            -- v1.2.20: the attach worker glues us (smooth capped chase);
+                            -- do not CFrame-snap 24 studs while it is handling the same
+                            -- target ("it just tps you every few"). Approach with a
+                            -- tween when the attach worker is not engaged.
+                            local Att = State.attach
+                            local attachHandles = (posMode == "above" or posMode == "behind")
+                                and Att and Att.active and Att.target == target
+                            if attachHandles then
+                                R.nextMoveAt = now + 0.05
+                            else
+                                stepToward(goal, goalStop, "ritual", { face = posMode ~= "above", step = CONFIG.FarmStepSize, delay = CONFIG.FarmStepDelay, tween = true, tweenSpeed = 170 })
+                                R.nextMoveAt = now + (posMode == "above" and 0.05 or clampf(CONFIG.FarmStepDelay, 0.12, 0.4))
+                            end
                         end
                     else
                         releaseMove("ritual")
@@ -14007,7 +14125,8 @@ function FN.ritualLoop()
                     -- 0.46 plus network latency).
                     local critSoon = CONFIG.FarmUseCritical == true and (
                         (R.critUntil and now < R.critUntil)
-                        or (now >= (R.nextCritAt or 0) - 0.55 and tdist <= 12)
+                        or (now >= (R.nextCritAt or 0) - 0.55
+                            and tdist <= math.max(12.0, clampf(tonumber(CONFIG.AboveAttachDistance) or 8.0, 5.0, 16.0) + 2.5))
                     )
                     if weaponReady then
                         if posMode == "above" then facePositionPitched(aimPos) else facePosition(aimPos) end
