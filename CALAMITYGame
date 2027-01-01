@@ -863,6 +863,16 @@
 --   2) → zone rewind loop. findDoorForCurse now caches known door prompts in
 --   FN.JTRoute._doorMem across calls (reset per mission id) and matches exits
 --   from that cache; entry doors still fire through their live prompt.
+--
+-- v1.1.65 (2027-01-01 ~12:20 ET) — live 12:13: undercity stage 3 "boss": the
+--   game emptied World.Entities and removed VaultDoor (Doors now only holds
+--   LiftPlaza + FreightLift), so stageCurse returned nil and the follower idled
+--   at "waiting for the next marker" 50 studs from the freight lift. Now the
+--   last live job-curse position is remembered per stage; when the boss phase
+--   has no entity yet, the follower targets that remembered spot (or the
+--   nearest area in the next allowed stage zone — undercity → the vault), and
+--   findDoorForCurse(nil) selects an allowed-zone entry even when its twin exit
+--   door has been streamed out (FreightLift → "The freight lift").
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -875,7 +885,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.64"
+local APP_VERSION = "1.1.65"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1790,6 +1800,11 @@ local State = {
         jtLootSince = 0,
         jtLootFireAt = 0,
         jtLootSkip = nil,
+        -- v1.1.65: last live job-curse position (remembered across pin → boss
+        -- phase when the game empties World.Entities) and allowed-zone target
+        jtLastCursePos = nil,
+        jtLastCurseName = nil,
+        jtLastCurseStage = nil,
     },
     hover = {
         active = false,
@@ -7782,7 +7797,97 @@ function FN.JTRoute.stageCurse(job, stage)
             end
         end
     end
+    -- v1.1.65: remember the last live stage-curse position/name for the current
+    -- job stage. The boss phase empties World.Entities; the follower still needs
+    -- a destination inside the vault.
+    if bestPos then
+        State.mission.jtLastCursePos = bestPos
+        State.mission.jtLastCurseName = bestName
+        State.mission.jtLastCurseStage = tonumber(stage) or 0
+    end
     return best, bestPos, bestName
+end
+
+-- v1.1.65: nearest mission area in an allowed stage zone that is NOT the
+-- character's current zone (undercity stage 3 Zones {3,4}: character in
+-- District 1 / zone 3 → "the vault" / zone 4). Used when the boss phase has no
+-- live curse entity and no pin yet.
+function FN.JTRoute.allowedAreaTarget(job, stage)
+    job = tostring(job or "")
+    stage = tonumber(stage) or 0
+    if job == "" or stage <= 0 then return nil end
+    local allowed = {}
+    local okM, Missions = pcall(function()
+        local titan = ReplicatedStorage:FindFirstChild("Titan")
+        local m = titan and titan:FindFirstChild("Missions")
+        return m and require(m) or nil
+    end)
+    local jobDef = okM and type(Missions) == "table" and Missions.Jobs and Missions.Jobs[job]
+    local st = jobDef and jobDef.Stages and jobDef.Stages[stage]
+    if type(st) == "table" and type(st.Zones) == "table" then
+        for _, zv in pairs(st.Zones) do
+            local zn = tonumber(zv)
+            if zn then allowed[zn] = true end
+        end
+    end
+    if next(allowed) == nil then return nil end
+    local areas = {}
+    local locs = workspace:FindFirstChild("Locations")
+    if locs then
+        for _, loc in ipairs(locs:GetChildren()) do
+            local mk = loc:FindFirstChild("MissionKit")
+            local ar = mk and mk:FindFirstChild("Areas")
+            if ar and #ar:GetChildren() > 0 then
+                for _, a in ipairs(ar:GetChildren()) do
+                    if a:IsA("BasePart") then
+                        local zn = tonumber(a:GetAttribute("Zone")) or 0
+                        if allowed[zn] then
+                            areas[#areas + 1] = {
+                                part = a, zone = zn,
+                                name = tostring(a:GetAttribute("Name") or a.Name),
+                            }
+                        end
+                    end
+                end
+                if #areas > 0 then break end
+            end
+        end
+    end
+    if #areas == 0 then return nil end
+    local _, root = getChar()
+    if not root then return nil end
+    local pos = root.Position
+    local function inside(a)
+        local rel = a.part.CFrame:PointToObjectSpace(pos)
+        return math.abs(rel.X) <= a.part.Size.X * 0.5 + 2.0
+            and math.abs(rel.Z) <= a.part.Size.Z * 0.5 + 2.0
+            and math.abs(rel.Y) <= a.part.Size.Y * 0.5 + 6.0
+    end
+    local curZone = nil
+    for _, a in ipairs(areas) do
+        if inside(a) then curZone = a.zone; break end
+    end
+    if not curZone then
+        local areaName = string.lower(tostring(LocalPlayer:GetAttribute("Area") or ""))
+        if areaName:find("main city", 1, true) then curZone = 2
+        elseif areaName:find("vault", 1, true) then curZone = 4
+        elseif areaName:find("districts 3", 1, true) or areaName:find("districts 4", 1, true)
+            or areaName:find("district 3", 1, true) or areaName:find("district 4", 1, true) then curZone = 1
+        elseif areaName:find("districts 1", 1, true) or areaName:find("districts 2", 1, true)
+            or areaName:find("district 1", 1, true) or areaName:find("district 2", 1, true) then curZone = 3
+        end
+    end
+    local best, bestD = nil, math.huge
+    for _, a in ipairs(areas) do
+        if curZone == nil or a.zone ~= curZone then
+            local dx = a.part.Position.X - pos.X
+            local dz = a.part.Position.Z - pos.Z
+            local d = math.sqrt(dx * dx + dz * dz)
+            if d < bestD then best, bestD = a, d end
+        end
+    end
+    if not best then return nil end
+    return best.part.Position, best.name, best.zone
 end
 
 -- v1.1.60: pick the mission door that leads into the layer where a job curse
@@ -7794,7 +7899,9 @@ end
 -- entering door ("Go in" / "Enter" / "Go down" / "Descend") that sits above the
 -- curse and within 160 studs horizontally of it.
 function FN.JTRoute.findDoorForCurse(cursePos)
-    if typeof(cursePos) ~= "Vector3" then return nil end
+    -- v1.1.65: cursePos may be nil ("pick any allowed-zone entry nearest the
+    -- character") when the boss phase has already removed its exit doors.
+    local pickAny = typeof(cursePos) ~= "Vector3"
     local world = workspace:FindFirstChild("World")
     local missions = world and world:FindFirstChild("Missions")
     if not missions then return nil end
@@ -7903,6 +8010,7 @@ function FN.JTRoute.findDoorForCurse(cursePos)
         end
     end
     local function exitNearCurse(obj)
+        if pickAny then return false end
         for _, e in ipairs(exits) do
             if e.Object == obj then
                 local dx, dz = e.At.X - cursePos.X, e.At.Z - cursePos.Z
@@ -7942,21 +8050,23 @@ function FN.JTRoute.findDoorForCurse(cursePos)
     local dbg = { "area=" .. areaName, "charZone=" .. tostring(charZone), "allowed=" .. table.concat(alist, ",") }
     local best, bestScore = nil, math.huge
     for _, e in ipairs(entries) do
-        local near = exitNearCurse(e.Object)
-        if near then
-            local zoneOK
-            if haveAllowed then
-                zoneOK = e.zone ~= nil and allowed[e.zone] == true
-            else
-                zoneOK = (charZone ~= nil and e.zone == charZone)
-            end
+        local near = (not pickAny) and exitNearCurse(e.Object)
+        local zoneOK
+        if haveAllowed then
+            zoneOK = e.zone ~= nil and allowed[e.zone] == true
+        else
+            zoneOK = (charZone ~= nil and e.zone == charZone)
+        end
+        -- v1.1.65: pickAny admits entries even when their twin exit prompt is
+        -- not visible, but still strongly prefers a stage-allowed zone.
+        if pickAny or near then
             local d = 1e6
             if charPos then
                 local dx, dz = e.At.X - charPos.X, e.At.Z - charPos.Z
                 d = math.sqrt(dx * dx + dz * dz)
             end
             local score = d + (zoneOK and 0 or 1e5)
-            dbg[#dbg + 1] = string.format("%s(z=%s,ok=%s,d=%.0f)", tostring(e.Name), tostring(e.zone), tostring(zoneOK), d)
+            dbg[#dbg + 1] = string.format("%s(z=%s,ok=%s,%s,d=%.0f)", tostring(e.Name), tostring(e.zone), tostring(zoneOK), pickAny and "any" or "near", d)
             if score < bestScore then best, bestScore = e, score end
         else
             dbg[#dbg + 1] = string.format("%s(skip:noExitNear)", tostring(e.Name))
@@ -7965,6 +8075,7 @@ function FN.JTRoute.findDoorForCurse(cursePos)
     dbg[#dbg + 1] = "chosen=" .. (best and tostring(best.Name) or "nil")
     FN.JTRoute._doorDebug = table.concat(dbg, " ")
     if best then return best end
+    if pickAny then return nil end
     -- fallback: nearest entering door above the curse within 160 studs
     local bestOld, bestOldD = nil, math.huge
     for _, e in ipairs(entries) do
@@ -8329,6 +8440,9 @@ local function jtPhoneThink(now, callState)
             State.mission.jtLootSince = 0
             State.mission.jtLootFireAt = 0
             State.mission.jtLootSkip = {}
+            State.mission.jtLastCursePos = nil
+            State.mission.jtLastCurseName = nil
+            State.mission.jtLastCurseStage = nil
             State.farm.target = nil
             State.farm.missionFighting = false
             log("Jujutsu Tech job active: %s (PhoneState=%s MissionWith=%s)", id, phoneState, tostring(missionWith))
@@ -8429,13 +8543,34 @@ local function jtPhoneThink(now, callState)
                 -- v1.1.56: no marker pin (phase "hunt"/"waiting") — fall back to
                 -- the job's own current-stage curse (Mission=<job> + MissionStage)
                 -- so the character goes and kills it instead of idling forever.
-                local fb, fbPos, fbName = FN.JTRoute.stageCurse(id, tonumber(mm.stage) or 0)
-                if fb and fbPos then
+                local stageNum = tonumber(mm.stage) or 0
+                local fb, fbPos, fbName = FN.JTRoute.stageCurse(id, stageNum)
+                local bossPhase = phaseLow == "boss" or phaseLow == "hunt" or phaseLow == "investigate"
+                if not (fb and fbPos) and bossPhase then
+                    -- v1.1.65: at boss phase the game emptied World.Entities and
+                    -- removed VaultDoor; aim for the remembered stage-curse spot,
+                    -- else the nearest area in the next allowed stage zone (the
+                    -- vault) and enter via the allowed-zone lift.
+                    local lastPos = State.mission.jtLastCursePos
+                    local lastStage = tonumber(State.mission.jtLastCurseStage) or 0
+                    if typeof(lastPos) == "Vector3" and lastStage == stageNum then
+                        fbPos = lastPos
+                        fbName = State.mission.jtLastCurseName or "sealed boss"
+                    else
+                        local zonePos, zoneName = FN.JTRoute.allowedAreaTarget(id, stageNum)
+                        if typeof(zonePos) == "Vector3" then
+                            fbPos = zonePos
+                            fbName = "the sealed boss in " .. tostring(zoneName or "the next area")
+                        end
+                    end
+                end
+                if fbPos then
                     tracked = { kind = "jobcurse", name = fbName or "job curse", at = fbPos }
                     tpos = fbPos
                     local _, rV = getChar()
                     if rV and (rV.Position.Y - fbPos.Y) > 18 then
                         local doorVia = FN.JTRoute.findDoorForCurse(fbPos)
+                        if not doorVia and bossPhase then doorVia = FN.JTRoute.findDoorForCurse(nil) end
                         if doorVia then via = doorVia end
                     end
                     if (via and via.Name or "") ~= tostring(State.mission.jtViaName or "") then
@@ -8580,6 +8715,9 @@ local function jtPhoneThink(now, callState)
         State.mission.jtLootSince = 0
         State.mission.jtLootFireAt = 0
         State.mission.jtLootSkip = nil
+        State.mission.jtLastCursePos = nil
+        State.mission.jtLastCurseName = nil
+        State.mission.jtLastCurseStage = nil
         State.farm.target = nil
         State.farm.missionFighting = false
         releaseMove("jtphone")
