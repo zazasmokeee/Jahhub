@@ -588,6 +588,23 @@
 --   * New downedExecuteLoop: when an Auto-Farm target is KnockedDown / Limp /
 --     FistDown at <=3 HP and within 12 studs, tap Execute (B) and E
 --     alternately every 0.55 s so curse-user bosses actually get put down.
+--
+-- v1.1.45 (2027-01-01 ~03:08 ET) — live fixes from the school JT job:
+--   * Ijichi call handling: the call only advances while the phone UI is open
+--     and its lines need E presses (live 03:03:52-03:04:01: five E presses
+--     turned the re-ringing calls tundra/esc_hospital/school into
+--     PhoneState=job, MissionCallId=school). jtPhoneThink now opens the phone
+--     with N while waiting/calling and taps E every 0.38 s while talking.
+--   * JT-mission FarmTargets scoping: Auto-Farm with FarmTargets=both outside
+--     a mission attacked Kagenuma NPCs and dropped the rebuilt character to
+--     0.04 HP at 03:00 (it survived by stepping into The Teahouse safe zone,
+--     HP back to 111/111, Lives 3/3). The JT worker now sets FarmTargets=both
+--     only while a JT mission world is active and restores the previous value
+--     when the job ends.
+--   * Ability false cost raises reduced: the cast verification moved from
+--     1.0 s to 1.6 s (Call→Cooldown can straddle 1.0 s) and the per-tool cast
+--     guard is 2.0 s. Costs stay at the safe base (Divine Dogs 18, others 20)
+--     and are only raised after a verified no-cast.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -600,7 +617,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.44"
+local APP_VERSION = "1.1.45"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1476,6 +1493,9 @@ local State = {
         jtKey = "",
         jtRing = 0,
         jtDoneAt = 0,
+        jtFarmPrev = nil,
+        nextPhoneNudgeAt = 0,
+        nextCallEAt = 0,
     },
     hover = {
         active = false,
@@ -7029,6 +7049,15 @@ local function jtPhoneThink(now, callState)
     if active then
         local jt = State.mission.jt
         local id = tostring((mm and mm.job) or callId)
+        -- v1.1.45: only target CurseUsers while actually inside a JT mission
+        -- world (cu_* bosses are CurseUsers). Outside missions Auto-Farm must
+        -- keep its normal FarmTargets (curses) — live 03:00 Auto-Farm with
+        -- FarmTargets=both brawled Kagenuma NPCs and dropped the character to
+        -- 0.04 HP (saved only by reaching The Teahouse safe zone).
+        if CONFIG.AutoFarm == true and ((mm and mm.on == true) or missionWith ~= nil) then
+            if State.mission.jtFarmPrev == nil then State.mission.jtFarmPrev = tostring(CONFIG.FarmTargets or "curses") end
+            if CONFIG.FarmTargets ~= "both" then CONFIG.FarmTargets = "both" end
+        end
         if not jt or jt.id ~= id then
             State.mission.jt = { id = id, startedAt = now }
             State.mission.jtKey = ""
@@ -7115,8 +7144,23 @@ local function jtPhoneThink(now, callState)
         State.mission.status = string.format("Jujutsu Tech job ended: %s — next Clock In in 8s", tostring(done.id))
         return true
     end
+    if State.mission.jtFarmPrev ~= nil then
+        CONFIG.FarmTargets = State.mission.jtFarmPrev
+        State.mission.jtFarmPrev = nil
+    end
     if phoneState == "waiting" or phoneState == "call" or callState == "ringing" or callState == "talking" then
         State.mission.phase = "jt_call"
+        -- v1.1.45: the Ijichi call only advances while the phone UI is open,
+        -- and its lines need E presses (live 03:03:52-03:04:01: 5 E presses
+        -- turned the re-ringing calls into PhoneState=job, MissionCallId=school).
+        if LocalPlayer:GetAttribute("PhoneOpen") ~= true and now >= (State.mission.nextPhoneNudgeAt or 0) then
+            State.mission.nextPhoneNudgeAt = now + 1.6
+            if FN.tapKeyCode then pcall(FN.tapKeyCode, Enum.KeyCode.N, 0.08) end
+        end
+        if (phoneState == "call" or callState == "talking") and now >= (State.mission.nextCallEAt or 0) then
+            State.mission.nextCallEAt = now + 0.38
+            if FN.tapKeyCode then pcall(FN.tapKeyCode, Enum.KeyCode.E, 0.07) end
+        end
         State.mission.status = string.format("Jujutsu Tech phone: %s%s", phoneState, callState and (" / call " .. tostring(callState)) or "")
         return true
     end
@@ -10515,7 +10559,9 @@ function FN.abilityLoop()
             local inMenu = LocalPlayer:GetAttribute("InMenu") == true or LocalPlayer:GetAttribute("InDialogue") == true
             local ritual = State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true
             local fighting = State.farm.target ~= nil and (CONFIG.AutoFarm == true or (CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true))
-            -- v1.1.44: verify the cast 1.0 s after the key tap. If a Ten
+            -- v1.1.44/45: verify the cast 1.6 s after the key tap (the game can
+            -- take ~0.5-1.2 s to move from Call into Cooldown; a 1.0 s check
+            -- sometimes hit the gap and falsely raised the cost). If a Ten
             -- Shadows tool produced no Call/Cooldown behavior, the cast never
             -- started (CE was short): raise its CE estimate instead of
             -- trusting a noisy CE delta (CE regen in combat made the old
@@ -10609,8 +10655,8 @@ function FN.abilityLoop()
                                 A.lastName = pick.tool.Name
                                 A.lastAt = now
                                 A.nextAt = now + 0.22
-                                if A.nextAtBySlot then A.nextAtBySlot[pick.tool.Name] = now + 1.35 end
-                                A.pending = { name = pick.tool.Name, before = before, at = now + 1.0, slot = pick.slot }
+                                if A.nextAtBySlot then A.nextAtBySlot[pick.tool.Name] = now + 2.0 end
+                                A.pending = { name = pick.tool.Name, before = before, at = now + 1.6, slot = pick.slot }
                                 A.status = string.format("Cast %s (slot %d) — cooldown-driven", pick.tool.Name, pick.slot)
                                 log("Auto-ability: %s (slot %d, CD ready, CE %.0f)", pick.tool.Name, pick.slot, ce)
                             else
