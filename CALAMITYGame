@@ -946,6 +946,12 @@
 --   attacking. Auto-Abilities are skipped while an assessor, ally, civilian or
 --   Kaisen NPC is within 22 studs of the player or farm target, to avoid the
 --   friendly fire that fails assessments / triggers the Watch.
+--
+-- v1.1.73 (2027-01-01 ~13:22 ET) — live 13:12: safe-gap radius 26 missed
+--   Root-Mouth at ~36 studs who was hitting with ranged attacks; Auto-Heal
+--   paused Auto-Farm at 68 HP and the resulting channel was interrupted, HP
+--   fell to 1 and a life was lost. The safe-gap radius is now 45 studs so the
+--   character keeps fighting while any live curse is anywhere near.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -958,7 +964,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.72"
+local APP_VERSION = "1.1.73"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -13225,7 +13231,7 @@ function FN.healLoop()
                                         or m:GetAttribute("FistDown") == true
                                         or m:GetAttribute("Ragdolled") == true
                                         or m:GetAttribute("Gripped") == true
-                                    if mh and mh.Health > 0 and mp and not md and (mp - root.Position).Magnitude <= 26 then
+                                    if mh and mh.Health > 0 and mp and not md and (mp - root.Position).Magnitude <= 45 then
                                         fightThreat = true
                                         threatName = tostring(m:GetAttribute("CurseName") or m.Name)
                                         break
