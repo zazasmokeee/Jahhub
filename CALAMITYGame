@@ -1058,6 +1058,13 @@
 --   (MissionBody == MissionWith, within 6 studs, FallingDown/Ragdoll). While
 --   carrying: Auto-Farm and the sticky attack-position hold pause, and mission
 --   travel runs to the exit past nearby hostiles.
+--
+-- v1.1.86 (2027-01-01 ~14:43 ET) — live 14:40, regular cu_forest job (curse-user
+--   boss in the forest, Area="The Hollow"): isSewerJob() treated every cu_* id
+--   as a sewer job, so the no-path branch looped recoverInside ("no path ...
+--   trying to recover") instead of using the non-sewer legacy travel follower.
+--   isSewerJob now checks an explicit sewer id or the live Area (sewer rooms)
+--   and no longer assumes all cu_* jobs are in the sewers.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1070,7 +1077,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.85"
+local APP_VERSION = "1.1.86"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7880,8 +7887,13 @@ function FN.JTRoute.via(mm)
 end
 
 function FN.JTRoute.isSewerJob(id)
-    local s = tostring(id or "")
-    if s:sub(1, 3) == "cu_" then return true end
+    -- v1.1.86: cu_* was blanket-treated as sewer, but cu_forest ("The Hollow",
+    -- y≈425) is an outdoor forest boss. It looped recoverInside ("no path ...
+    -- trying to recover") instead of handing back to the non-sewer legacy
+    -- travel follower. Decide from an explicit sewer id or the live Area (all
+    -- sewer rooms); don't assume every cu_* job is in the sewers.
+    local s = string.lower(tostring(id or ""))
+    if s:find("sewer", 1, true) ~= nil then return true end
     local a = tostring(LocalPlayer:GetAttribute("Area") or "")
     return a:find("Settling Hall", 1, true) ~= nil or a:find("Pump Gallery", 1, true) ~= nil
         or a:find("Deep Drain", 1, true) ~= nil or a:find("Canal", 1, true) ~= nil
