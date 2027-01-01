@@ -1352,6 +1352,42 @@
 --   mission travel yields to the fight (missionFighting=true) until they are dead.
 --   (esc_undercity itself completed 16:23:11 — Lv14, CP36, ¥5910 — with the ally
 --   alive at 17 HP; the vouch/shrine step followed.)
+--
+-- v1.2.10 (2027-01-01 ~16:32 ET) — esc_forest stuck at the cliff edge. Live
+--   16:24-16:30: the char was on the ruins level at (-286,435,6851) half-buried
+--   in the cliff ("Climbing", ground part 0.6 studs above its root) while the
+--   tracked search pin "The east terrace" was in the Hollow at (740,266,6310)
+--   (1176 studs). PathfindingService gave NoPath both ways (cur→goal AND
+--   goal→cur, because cur is embedded in the terrain), so walkLeg returned
+--   "no-path" and the legacy follower tweened straight into the cliff forever.
+--   The forest's own navmesh route DOWN the cliff to CliffFoot (the "Climb up →
+--   The old ruins" door at the cliff bottom, y≈270) DID compute: 161 waypoints,
+--   max upward jump +1, drops of -14/-15/-19/-50/-33. From CliffFoot the reversed
+--   goal→CliffFoot route is 293 waypoints (max upward jump +18 — a real forest
+--   terrain climb). Fixes:
+--   * new FN.JTRoute.levelAnchorFor(cur, goal): when the target is on another
+--     level (|ΔY| > 18) and no direct navmesh path exists, pick an anchor on the
+--     TARGET's level — first a mission door there (all World.Missions.*.Doors and
+--     Locations.*.MissionKit.Doors; forest CliffFoot), then ring points 70-210
+--     studs around the target — and walk the navmesh path to it;
+--   * walkLeg records P.anchor; once the char reaches the anchor the path is
+--     dropped and the target is repathed from that level (the tween chain no
+--     longer aims at the far goal when the anchor's final waypoint is blocked);
+--   * the v1.2.8 reversed-route rejection threshold is raised from 10 to 30
+--     studs: the real undercity one-way drop reversed jumped +47 (still
+--     rejected), while the forest's legit reversed routes climb +13/+18 (and
+--     the ring-anchor reversed route +29) and are now usable;
+--   * walk() retries the navmesh after jtNoNav when the tracked target is on
+--     another level (≤ once per 2.5 s) instead of staying on the legacy follower
+--     forever.
+--   * new FN.JTRoute.trySurfaceRecover(target): when the target is on another
+--     level, no path exists and the char is under a walkable surface (up-ray hit
+--     with normal.y < -0.7 within 10 studs; verified live: root y=435.4 under
+--     Surface.Baseplate268 top y=438.9, 24 of 25 sampled surface points were on
+--     the non-navmesh rim) — sample surfaces ≤ 44 studs around the char, prefer
+--     the higher inland ground, pick the first that paths to the target or a
+--     level anchor (live: (-272,450,6853) → CliffFoot 161 wps), tween the char
+--     onto it and reset jtNoNav/jtPath so walkLeg repaths from the navmesh.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1364,7 +1400,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.9"
+local APP_VERSION = "1.2.10"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -9399,6 +9435,202 @@ function FN.JTRoute.computePath(fromPos, goalPos)
     return nil
 end
 
+-- v1.2.10: the target is on ANOTHER level and PathfindingService cannot connect
+-- char → target directly (live 16:24 esc_forest: char half-buried at the ruins
+-- cliff (-286,435,6851), target "The east terrace" at (740,266,6310); both
+-- cur→goal and goal→cur were NoPath). Find an anchor on the TARGET's level that
+-- the char CAN path to: first a mission door on that level (forest CliffFoot at
+-- the cliff bottom (-220,270,6440) — cur→CliffFoot was Success with 161 waypoints
+-- descending the cliff, max upward jump +1), then ring points around the target.
+-- walkLeg walks to the anchor and then repaths to the real target from there.
+function FN.JTRoute.levelAnchorCandidates(goal, cur)
+    local doors, rings = {}, {}
+    if typeof(goal) ~= "Vector3" or typeof(cur) ~= "Vector3" then return doors, rings end
+    local seen = {}
+    local function addDoors(doorsF)
+        if not doorsF or typeof(doorsF) ~= "Instance" then return end
+        for _, d in ipairs(doorsF:GetChildren()) do
+            local part = d:IsA("BasePart") and d or d:FindFirstChildWhichIsA("BasePart", true)
+            local pos = part and part.Position or nil
+            if pos and math.abs(pos.Y - goal.Y) <= 26 and FN.JTRoute.flatDist(cur, pos) >= 20 then
+                local key = string.format("%.0f,%.0f,%.0f", pos.X, pos.Y, pos.Z)
+                if not seen[key] then
+                    seen[key] = true
+                    doors[#doors + 1] = { at = pos, name = tostring(d.Name), kind = "door", dGoal = FN.JTRoute.flatDist(pos, goal) }
+                end
+            end
+        end
+    end
+    local world = workspace:FindFirstChild("World")
+    local missions = world and world:FindFirstChild("Missions")
+    if missions then
+        for _, f in ipairs(missions:GetChildren()) do addDoors(f:FindFirstChild("Doors")) end
+    end
+    local locs = workspace:FindFirstChild("Locations")
+    if locs then
+        for _, loc in ipairs(locs:GetChildren()) do
+            local kit = loc:FindFirstChild("MissionKit")
+            addDoors(kit and kit:FindFirstChild("Doors"))
+        end
+    end
+    table.sort(doors, function(a, b) return a.dGoal < b.dGoal end)
+    for _, rad in ipairs({ 70, 100, 130, 170, 210, 260 }) do
+        for i = 0, 7 do
+            local ang = i * math.pi / 4
+            local p = Vector3.new(goal.X + math.cos(ang) * rad, goal.Y, goal.Z + math.sin(ang) * rad)
+            if FN.JTRoute.flatDist(cur, p) >= 25 then
+                rings[#rings + 1] = { at = p, name = string.format("ring r=%d", rad), kind = "ring", dGoal = rad }
+            end
+        end
+    end
+    return doors, rings
+end
+
+function FN.JTRoute.levelAnchorFor(cur, goal)
+    if typeof(cur) ~= "Vector3" or typeof(goal) ~= "Vector3" then return nil end
+    if math.abs(cur.Y - goal.Y) <= 18 then return nil end
+    local doors, rings = FN.JTRoute.levelAnchorCandidates(goal, cur)
+    -- A path is acceptable as a level anchor when it does not climb up more than
+    -- 24 studs (a climb-up route is the wrong way when the target is below).
+    local function okPath(wps)
+        if type(wps) ~= "table" or #wps < 2 then return false end
+        for i = 2, #wps do
+            if (wps[i].Position.Y - wps[i - 1].Position.Y) > 24 then return false end
+        end
+        return true
+    end
+    for _, c in ipairs(doors) do
+        local wps = FN.JTRoute.computePath(cur, c.at)
+        if okPath(wps) then
+            return { at = c.at, wps = wps, name = c.name, kind = c.kind }
+        end
+    end
+    local best, bestN = nil, math.huge
+    for ci, c in ipairs(rings) do
+        if ci > 12 then break end
+        local wps = FN.JTRoute.computePath(cur, c.at)
+        if okPath(wps) and #wps < bestN then
+            best = { at = c.at, wps = wps, name = c.name, kind = c.kind }
+            bestN = #wps
+        end
+    end
+    return best
+end
+
+-- v1.2.10: the char is stuck UNDER a walkable surface (live 16:31 esc_forest:
+-- root at (-252,435,6873) under Surface.Baseplate268 whose top is y=438.9; it
+-- fell through the cliff rim and the legacy follower dragged it along the cliff
+-- face, "Climbing"). From there PathfindingService returns NoPath to everything
+-- because the navmesh is on top of the baseplate / inland on the higher ground
+-- (live 16:31: (-272,450,6853) — y=446.8 surface, 28 studs inland — → CliffFoot
+-- was Success 161 wps, and from there → target via the reversed route). Sample
+-- walkable surfaces around the char (up to 44 studs, raycast down), prefer the
+-- higher inland ground, and pick the first one that can path to the target or
+-- to a level anchor; then tween the char onto it (CFrame tween crosses the slab
+-- it is stuck under) and reset the no-nav flags so walkLeg repaths from there.
+function FN.JTRoute.trySurfaceRecover(target)
+    local ch, root, hum = getChar()
+    if not (ch and root and hum) or hum.Health <= 0 then return false end
+    if typeof(target) ~= "Vector3" then return false end
+    if math.abs(root.Position.Y - target.Y) <= 18 then return false end
+    local M = State.mission
+    local now = os.clock()
+    if now - (M.jtSurfRecoverAt or 0) < 3.0 then return false end
+    local cur = root.Position
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = { ch }
+    local up = workspace:Raycast(cur, Vector3.new(0, 14, 0), rp)
+    local under = up and up.Instance and up.Instance.CanCollide and up.Normal.Y < -0.7 and up.Distance <= 10
+    if not under and not FN.JTRoute.spotBlocked(cur, ch, 0.45) then return false end
+    M.jtSurfRecoverAt = now
+    local cands, seen = {}, {}
+    for _, R in ipairs({ 14, 20, 26, 32, 38, 44 }) do
+        for i = 0, 11 do
+            local ang = i * math.pi / 6
+            local probe = cur + Vector3.new(math.cos(ang) * R, 0, math.sin(ang) * R)
+            local hit = workspace:Raycast(probe + Vector3.new(0, 36, 0), Vector3.new(0, -72, 0), rp)
+            if hit and hit.Instance and hit.Instance.CanCollide and hit.Normal.Y > 0.7 then
+                local y = hit.Position.Y + 3.2
+                if y >= cur.Y - 4 and y <= cur.Y + 36 then
+                    local key = string.format("%.0f,%.0f,%.0f", hit.Position.X, hit.Position.Y, hit.Position.Z)
+                    if not seen[key] then
+                        seen[key] = true
+                        cands[#cands + 1] = { at = Vector3.new(hit.Position.X, y, hit.Position.Z), d = R }
+                    end
+                end
+            end
+        end
+    end
+    if #cands == 0 then return false end
+    -- higher ground first (inland = on the navmesh), then the nearest
+    table.sort(cands, function(a, b)
+        if math.abs(a.at.Y - b.at.Y) > 0.8 then return a.at.Y > b.at.Y end
+        return a.d < b.d
+    end)
+    local doors, rings = FN.JTRoute.levelAnchorCandidates(target, cur)
+    local pick, pickName = nil, nil
+    for ci, c in ipairs(cands) do
+        if ci > 6 then break end
+        if FN.JTRoute.computePath(c.at, target) then
+            pick, pickName = c, "direct"
+            break
+        end
+        for di, d in ipairs(doors) do
+            if di > 3 then break end
+            if FN.JTRoute.computePath(c.at, d.at) then
+                pick, pickName = c, "door " .. tostring(d.name)
+                break
+            end
+        end
+        if pick then break end
+        for ri, rg in ipairs(rings) do
+            if ri > 3 then break end
+            if FN.JTRoute.computePath(c.at, rg.at) then
+                pick, pickName = c, "ring"
+                break
+            end
+        end
+        if pick then break end
+    end
+    if not pick then return false end
+    local at = pick.at
+    if M.jtTween then FN.JTRoute.cancelPathTween() end
+    M.jtPath = nil
+    local okw = pcall(function()
+        local n = math.clamp(math.ceil((at - cur).Magnitude / 16.0), 1, 6)
+        for i = 1, n do
+            local r2 = ch:FindFirstChild("HumanoidRootPart")
+            if not r2 then break end
+            local seg = at - r2.Position
+            local step = math.min(seg.Magnitude, 16.0)
+            if step < 0.6 then break end
+            local np = r2.Position + seg.Unit * step
+            local tw = TweenService:Create(r2,
+                TweenInfo.new(math.clamp(step / 90.0, 0.12, 0.45), Enum.EasingStyle.Linear),
+                { CFrame = CFrame.new(np) * (r2.CFrame - r2.CFrame.Position) })
+            r2.Anchored = false
+            r2.AssemblyLinearVelocity = Vector3.zero
+            tw:Play()
+            tw.Completed:Wait()
+        end
+        local r3 = ch:FindFirstChild("HumanoidRootPart")
+        if r3 then
+            r3.Anchored = false
+            r3.AssemblyLinearVelocity = Vector3.zero
+            r3.CFrame = CFrame.new(at) * (r3.CFrame - r3.CFrame.Position)
+        end
+    end)
+    if not okw then return false end
+    M.jtNoNav = nil
+    M.jtNoPathAt = 0
+    M.jtNoNavRetryAt = nil
+    log("Jujutsu Tech route: character was stuck under the surface — lifted %.0f studs onto the navmesh at (%.0f,%.0f,%.0f) (paths %s)",
+        (at - cur).Magnitude, at.X, at.Y, at.Z, tostring(pickName))
+    State.moveLock = { owner = "jtphone", expires = os.clock() + 1.0 }
+    return true
+end
+
 -- One walking tick: PathfindingService path + Humanoid:MoveTo, cached in
 -- State.mission.jtPath. Holds the "jtphone" move lock so Auto-Farm yields
 -- while we walk. Returns "arrived" | "walking" | "no-path" | "no-character".
@@ -9416,6 +9648,15 @@ function FN.JTRoute.walkLeg(goal, stopDist)
     local now = os.clock()
     local M = State.mission
     local P = M.jtPath
+    -- v1.2.10: a level-anchor path only walks to the anchor on the target's
+    -- level. Once the char is there, drop the path so the target is repathed
+    -- from the new level (must run before the "arrived" check below).
+    if type(P) == "table" and P.anchor and FN.JTRoute.flatDist(cur, P.anchor) <= 5.0
+        and FN.JTRoute.flatDist(cur, goal) > 6.0 then
+        if M.jtTween then FN.JTRoute.cancelPathTween() end
+        M.jtPath = nil
+        P = nil
+    end
     -- v1.1.97: the background tween chain finished the route — report arrival.
     if type(P) == "table" and P.arrived and P.goal and FN.JTRoute.flatDist(P.goal, goal) <= 4.0 then
         M.jtPath = nil
@@ -9495,6 +9736,7 @@ function FN.JTRoute.walkLeg(goal, stopDist)
             return "no-path"
         end
         local wps = FN.JTRoute.computePath(cur, goal)
+        local anchorAt, anchorName = nil, nil
         if not wps then
             -- v1.1.68: some maps only compute one direction (forest: ruins →
             -- hollow succeeds, hollow → ruins fails). Compute the reverse route
@@ -9511,9 +9753,13 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                 -- follower moves the char off the navmesh dead-spot (verified 16:20:
                 -- from the Main City floor at (4042,5.5,3857) the forward path to the
                 -- ally's pin was 220 waypoints, PathStatus.Success).
+                -- v1.2.10: threshold raised 10 → 30. The real one-way drop that
+                -- broke undercity jumped +47 (still rejected); the forest's
+                -- legit reversed routes climb +13/+18 (and ring-anchor routes
+                -- +29) and must stay usable.
                 local badRev = false
                 for ri = 2, #wps do
-                    if (wps[ri].Position.Y - wps[ri - 1].Position.Y) > 10 then badRev = true break end
+                    if (wps[ri].Position.Y - wps[ri - 1].Position.Y) > 30 then badRev = true break end
                 end
                 if badRev then
                     wps = nil
@@ -9529,10 +9775,27 @@ function FN.JTRoute.walkLeg(goal, stopDist)
             end
         end
         if not wps then
+            -- v1.2.10: target on another level and no direct navmesh route either
+            -- way (forest: ruins cliff → Hollow, both NoPath from the buried spot).
+            -- Walk to a level anchor on the target's level first (CliffFoot at the
+            -- cliff bottom); from there the target is repathed.
+            local anchor = FN.JTRoute.levelAnchorFor(cur, goal)
+            if anchor then
+                wps = anchor.wps
+                anchorAt = anchor.at
+                anchorName = anchor.name
+                if now - (M.jtAnchorLogAt or 0) > 4 then
+                    M.jtAnchorLogAt = now
+                    log("Jujutsu Tech route: no navmesh route to (%.0f,%.0f,%.0f) — target is on another level; walking to level anchor %s at (%.0f,%.0f,%.0f) first",
+                        goal.X, goal.Y, goal.Z, tostring(anchorName), anchorAt.X, anchorAt.Y, anchorAt.Z)
+                end
+            end
+        end
+        if not wps then
             M.jtPath = nil
             return "no-path"
         end
-        P = { wps = wps, index = 2, goal = goal, computedAt = now, lastPos = cur, stuck = 0, repaths = repaths }
+        P = { wps = wps, index = 2, goal = goal, computedAt = now, lastPos = cur, stuck = 0, repaths = repaths, anchor = anchorAt }
         -- v1.1.95: after repeated rewinds, keep new paths on Humanoid walking for
         -- a short cool-down instead of immediately tweening again.
         if now < (M.jtTweenBlockedUntil or 0) then P.cfWalk = false end
@@ -9663,7 +9926,7 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                 P.safePos = r0.Position
                 -- aim point: next waypoint (or the goal if the final waypoint is blocked)
                 local aimPos = goal
-                if not lastBlocked then aimPos = w.Position end
+                if P.anchor or not lastBlocked then aimPos = w.Position end
                 local target = aimPos + Vector3.new(0, 2.8, 0)
                 local delta = target - r0.Position
                 local d = delta.Magnitude
@@ -9823,7 +10086,19 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
     -- the follower on CFrame stepping that the game rewound every tick. Maps
     -- without a usable navmesh return no-path immediately; walk() then sets
     -- jtNoNav and hands movement back to the legacy CFrame follower.
-    if M.jtNoNav == true and via == nil and not sewerJob then return false end
+    if M.jtNoNav == true and via == nil and not sewerJob then
+        -- v1.2.10: retry the navmesh when the tracked target is on ANOTHER level —
+        -- the char may have moved since, and the level-anchor route kicks in
+        -- (before this, jtNoNav stayed true and the legacy follower tweened into
+        -- the cliff forever). At most once per 2.5 s so failed path computes are
+        -- not run every tick.
+        local ty = tracked and tracked.at and tracked.at.Y or nil
+        if not (ty and root and math.abs(root.Position.Y - ty) > 18 and now - (M.jtNoNavRetryAt or 0) > 2.5) then
+            return false
+        end
+        M.jtNoNavRetryAt = now
+        M.jtNoNav = nil
+    end
     if not (root and hum) then return false end
     M.jtWalkMode = id
     local phase = tostring(mm.phase or "job")
@@ -9986,6 +10261,13 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
         if w == "no-path" or w == "no-character" then
             M.jtPath = nil
             if not sewerJob then
+                -- v1.2.10: no path at all while the target is on another level —
+                -- the char may be stuck under the terrain surface (esc_forest
+                -- cliff rim). Lift it onto the nearby navmesh first.
+                local ty = tracked and tracked.at
+                if ty and FN.JTRoute.trySurfaceRecover(ty) then
+                    return true
+                end
                 -- Non-sewer map with no navmesh: hand movement back to the
                 -- legacy CFrame travelling (jtTravelSegment) instead of
                 -- holding the lock forever.
