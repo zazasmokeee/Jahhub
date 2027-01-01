@@ -911,6 +911,21 @@
 --   LocalPlayer "Channel", holds Auto-Farm/attach still until the channel ends,
 --   then counts the item as used only if the bag count fell or HP rose. Server
 --   refusals (down/fight/cooldown) are handled as not applied and rate-limited.
+--
+-- v1.1.70 (2027-01-01 ~13:05 ET) — live 12:52-12:55: (1) the Grade 3 assessment
+--   step appeared ~45 s AFTER the job ended ("Clock in for your assessment"),
+--   but the hub clocked in again after only 8 s and started an ordinary job,
+--   so the assessment never ran. While a grade trial is pending and the guide
+--   is not yet showing assess/vouch, Clock In now waits up to 55 s; `assess`
+--   clocks in immediately and `assesswait` holds. (2) Apartment escort: the
+--   mission's LootBag "Leather pouch" sat 3 studs away behind a wall and the
+--   loot detour retried it forever (skip only applied when >8 studs). Mission
+--   loot now times out after 5 s when in range / 12 s when approaching and is
+--   skipped for 60 s; generic AutoPickup only fires prompts inside their
+--   activation range, ignores mission LootBags (missionLoot owns those), and
+--   never treats an escort "Get up / Help up" prompt as loot. Escort context is
+--   now detected even before ally/exit targets appear, targets a wounded ally
+--   (enabled Get up prompt) and leads to the exit once he is up.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -923,7 +938,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.69"
+local APP_VERSION = "1.1.70"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2184,6 +2199,15 @@ local function isPromptWhitelisted(prompt)
     if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then return false end
     if prompt.Enabled ~= true then return false end
     local path = prompt:GetFullName()
+    -- v1.1.70: escort allies expose an enabled "Get up"/"Help up" prompt with
+    -- ObjectText <name>. It is not loot; AutoPickup used to spam it from across
+    -- the apartment and it belongs to the escort handler (tryAllyRevive).
+    local actLower = string.lower(trim(tostring(prompt.ActionText or "")))
+    if string.lower(path):find("escortprompt", 1, true)
+        or actLower:find("get up", 1, true) or actLower:find("help up", 1, true)
+        or actLower:find("revive", 1, true) then
+        return false
+    end
     -- The live game flags many ordinary world prompts (stalls, NPC talk, ice
     -- gathering) with LootPrompt=true. Never treat LootPrompt alone as loot.
     if prompt:GetAttribute("BankPrompt") ~= nil then return false end
@@ -5381,7 +5405,14 @@ local function pickupSweep(radius, includeMission)
     local best, bestDist = nil, math.huge
     for prompt in pairs(getPromptCache()) do
         if prompt.Parent and prompt.Enabled and (State.promptCooldown[prompt] or 0) <= now then
-            local ok = isPromptWhitelisted(prompt) or (includeMission and missionPromptAllowed(prompt))
+            -- v1.1.70: mission LootBags are handled by JTRoute.missionLoot (which
+            -- walks to them and has a timeout/skip). Do not fire them from generic
+            -- auto-pickup: it was selecting Backpacks 40+ studs away and logging
+            -- "Pickup" without ever looting them.
+            local path = prompt:GetFullName()
+            local isMissionBag = path:find("^Workspace%.World%.Missions%.") ~= nil
+                and (path:find("%.Loot%.") ~= nil or string.lower(tostring(prompt.Name)):find("loot", 1, true) ~= nil)
+            local ok = (not isMissionBag) and (isPromptWhitelisted(prompt) or (includeMission and missionPromptAllowed(prompt)))
             if ok and not includeMission then
                 local blocked, why = FN.pickupFilterBlocked(prompt)
                 if blocked then
@@ -5401,7 +5432,10 @@ local function pickupSweep(radius, includeMission)
                 local pos = promptPos(prompt)
                 if pos then
                     local d = (pos - root.Position).Magnitude
-                    if d <= radius and d < bestDist then
+                    -- v1.1.70: only fire prompts actually inside their activation
+                    -- radius; firing a prompt 40 studs away did nothing but spam.
+                    local reach = math.min(radius, (tonumber(prompt.MaxActivationDistance) or 10) + 0.5)
+                    if d <= reach and d < bestDist then
                         best, bestDist = prompt, d
                     end
                 end
@@ -7990,7 +8024,9 @@ function FN.JTRoute.escortContext(mm)
         if k == "ally" then allyT = t
         elseif k == "exit" then exitT = t end
     end
-    if not (allyT and exitT) then return nil end
+    -- v1.1.70: apartment escorts start with only a search target and a WOUNDED
+    -- ally carrying an enabled "Get up" prompt. Keep the escort context alive
+    -- whenever an escort entity exists, even before ally/exit targets appear.
     local ally = nil
     local world = workspace:FindFirstChild("World")
     local ents = world and world:FindFirstChild("Entities")
@@ -8010,16 +8046,29 @@ function FN.JTRoute.escortContext(mm)
     if not ally then return nil end
     local allyPos = entityPos(ally)
     local allyHum = ally:FindFirstChildOfClass("Humanoid")
+    local helpPrompt = nil
+    for _, d in ipairs(ally:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled then
+            local act = string.lower(tostring(d.ActionText or ""))
+            if act:find("get up", 1, true) or act:find("help up", 1, true)
+                or act:find("revive", 1, true) then
+                helpPrompt = d
+                break
+            end
+        end
+    end
     local _, root = getChar()
     local dist = (allyPos and root) and (allyPos - root.Position).Magnitude or nil
     return {
         ally = ally,
         allyPos = allyPos,
-        allyName = tostring(allyT.name or ally:GetAttribute("CivilianName") or ally.Name),
-        allyDowned = allyHum ~= nil and (allyHum:GetState() == Enum.HumanoidStateType.PlatformStanding or allyHum.Health <= 0),
+        allyName = tostring((allyT and allyT.name) or (helpPrompt and helpPrompt.ObjectText)
+            or ally:GetAttribute("KaisenName") or ally:GetAttribute("CivilianName") or ally.Name),
+        allyDowned = helpPrompt ~= nil or (allyHum ~= nil and (allyHum:GetState() == Enum.HumanoidStateType.PlatformStanding or allyHum.Health <= 0)),
+        allyHelpPrompt = helpPrompt,
         allyDist = dist,
-        exitPos = typeof(exitT.at) == "Vector3" and exitT.at or nil,
-        exitName = tostring(exitT.name or "the exit"),
+        exitPos = (exitT and typeof(exitT.at) == "Vector3") and exitT.at or nil,
+        exitName = tostring((exitT and exitT.name) or "the exit"),
         allyTarget = allyT,
         exitTarget = exitT,
     }
@@ -8029,21 +8078,27 @@ function FN.JTRoute.tryAllyRevive(ctx, now)
     if not (ctx and ctx.ally and ctx.allyDowned) then return false end
     if not (ctx.allyDist and ctx.allyDist <= 12) then return false end
     if now < (State.mission.jtAllyPromptAt or 0) then return false end
-    local prompt = nil
-    for _, d in ipairs(ctx.ally:GetDescendants()) do
-        if d:IsA("ProximityPrompt") and d.Enabled then
-            local act = string.lower(tostring(d.ActionText or ""))
-            if act:find("get up", 1, true) or act:find("revive", 1, true)
-                or act:find("help", 1, true) or act:find("stand", 1, true) then
-                prompt = d
-                break
+    local prompt = ctx.allyHelpPrompt
+    if not (prompt and prompt.Enabled) then
+        prompt = nil
+        for _, d in ipairs(ctx.ally:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then
+                local act = string.lower(tostring(d.ActionText or ""))
+                if act:find("get up", 1, true) or act:find("help up", 1, true)
+                    or act:find("revive", 1, true) then
+                    prompt = d
+                    break
+                end
             end
         end
     end
     if not prompt then return false end
     State.mission.jtAllyPromptAt = now + 2.2
+    -- Hold Auto-Farm still briefly so the helping interaction is not interrupted.
+    State.farm.healPauseUntil = os.clock() + 1.7
+    pressVirtual("M1", false)
     local ok = firePromptHelper(prompt)
-    log("Jujutsu Tech escort: %s is downed — fired '%s' (%.1f studs, ok=%s)",
+    log("Jujutsu Tech escort: %s needs help — fired '%s' (%.1f studs, ok=%s)",
         tostring(ctx.allyName), tostring(prompt.ActionText), ctx.allyDist, tostring(ok))
     return ok
 end
@@ -8646,9 +8701,13 @@ local function jtPhoneThink(now, callState)
             -- instead of orbiting the ally; regroup if it lags and fire its
             -- "Get up" prompt if it is downed.
             local escortCtx = FN.JTRoute.escortContext(mm)
-            if escortCtx and escortCtx.exitPos then
+            if escortCtx then
                 local mode = State.mission.jtEscortMode
                 if escortCtx.allyDowned then
+                    mode = "ally"
+                elseif not escortCtx.exitPos then
+                    -- v1.1.70: no exit target yet (wounded ally in the apartment,
+                    -- or the search hasn't resolved) — go to/help the ally first.
                     mode = "ally"
                 elseif mode == "ally" then
                     if escortCtx.allyDist and escortCtx.allyDist <= 24 then mode = "exit" end
@@ -8658,15 +8717,15 @@ local function jtPhoneThink(now, callState)
                 State.mission.jtEscortMode = mode
                 if mode == "ally" and escortCtx.allyPos then
                     tracked = { kind = "ally", name = escortCtx.allyName, at = escortCtx.allyPos }
-                else
+                elseif escortCtx.exitPos then
                     tracked = { kind = "exit", name = escortCtx.exitName, at = escortCtx.exitPos }
                 end
                 FN.JTRoute.tryAllyRevive(escortCtx, now)
                 if State.mission.jtEscortLogMode ~= mode then
                     State.mission.jtEscortLogMode = mode
                     if mode == "ally" then
-                        log("Jujutsu Tech escort: regrouping with %s (%.0f studs%s)", escortCtx.allyName,
-                            escortCtx.allyDist or -1, escortCtx.allyDowned and ", downed" or "")
+                        log("Jujutsu Tech escort: %s %s (%.0f studs%s)", escortCtx.allyDowned and "helping up" or "regrouping with",
+                            escortCtx.allyName, escortCtx.allyDist or -1, escortCtx.allyDowned and ", wounded/downed" or "")
                     else
                         log("Jujutsu Tech escort: leading %s to %s (ally %.0f studs away)", escortCtx.allyName,
                             escortCtx.exitName, escortCtx.allyDist or -1)
@@ -8833,11 +8892,16 @@ local function jtPhoneThink(now, callState)
                         M.jtLootFireAt = 0
                     end
                     local label = tostring(lpPrompt.ObjectText ~= "" and lpPrompt.ObjectText or lpPrompt.ActionText or lpPrompt.Name)
-                    if (now - (M.jtLootSince or now)) > 16 and (lpDist or 99) > 8 then
+                    -- v1.1.70: a bag 3 studs away behind a wall never loots; the old
+                    -- skip required dist > 8, so the follower looped on it forever.
+                    -- Time out in-range bags after 5 s and approaching bags after 12 s.
+                    local lootAge = now - (M.jtLootSince or now)
+                    local lootTimeout = ((lpDist or 99) > 8) and 12 or 5
+                    if lootAge > lootTimeout then
                         if not M.jtLootSkip then M.jtLootSkip = {} end
                         M.jtLootSkip[lpPrompt] = now + 60
                         M.jtLootPrompt = nil
-                        log("Mission loot: %s unreachable (%.0f studs) — skipping for 60s", label, lpDist or 0)
+                        log("Mission loot: %s not looted after %.0fs at %.0f studs — skipping for 60s", label, lootAge, lpDist or 0)
                     else
                         State.mission.status = string.format("Jujutsu Tech job %s — %s: %s mission loot %s (%.0f studs)",
                             id, tostring(mm.phase or "job"), ((lpDist or 99) <= 8) and "looting" or "detouring to", label, lpDist or 0)
@@ -8966,6 +9030,15 @@ local function jtPhoneThink(now, callState)
         return true
     end
     if CONFIG.MissionAutoStart and callState == nil and phoneState == "off" and missionWith == nil and not (mm and mm.on) then
+        -- v1.1.70: the game posts "Clock in for your assessment" (or a vouch
+        -- step) roughly 45 s AFTER the previous job ends. Do not clock in early.
+        local guideEntry = FN.guideCurrentEntry()
+        local guideId = guideEntry and string.lower(tostring(guideEntry.Id or "")) or ""
+        local assessReady = guideId == "assess"
+        if guideId == "assesswait" then
+            State.mission.status = "Jujutsu Tech phone: assessment in progress — waiting for the evaluator"
+            return true
+        end
         -- v1.1.54: if the game is asking for a grade vouch, get the vouch first
         -- (Auto-Vouch) instead of clocking in for another job. Once the guide
         -- advances to "Clock in for your assessment" (assess), this hold ends
@@ -8974,7 +9047,16 @@ local function jtPhoneThink(now, callState)
             State.mission.status = "Jujutsu Tech phone: holding Clock In — Auto-Vouch is getting a grade vouch first"
             return true
         end
-        if now >= (State.mission.nextJtClockAt or 0) then
+        if not assessReady and guideId ~= "vouch" and guideId ~= "vouchwho" and FN.gradeTrialPending() then
+            local sinceDone = now - (State.mission.jtDoneAt or 0)
+            if sinceDone < 55 then
+                State.mission.status = string.format("Jujutsu Tech phone: grade assessment pending — waiting %.0fs for the guide's assessment/vouch step",
+                    math.max(0, 55 - sinceDone))
+                return true
+            end
+        end
+        if assessReady or now >= (State.mission.nextJtClockAt or 0) then
+            if assessReady then log("Jujutsu Tech phone: guide offers the assessment — Clock In now") end
             local phone = jtPhoneRemote()
             if phone then
                 local ok = pcall(function() phone:FireServer("In") end)
@@ -11708,6 +11790,34 @@ function FN.vouchStepActive()
     local _, root = getChar()
     if not root then return false end
     return FN.findGradeVoucher(root.Position) ~= nil
+end
+
+-- v1.1.70: true when the character has met the level + Grade EXP requirement
+-- for the next grade (or the server already published a GradeTrial pin). The
+-- game takes ~45 s after a job ends to update GuideNext to the assessment / vouch
+-- step; Clock In must wait that out instead of starting an ordinary job.
+function FN.gradeTrialPending()
+    if LocalPlayer:GetAttribute("GradeTrial") ~= nil then return true end
+    local lvl = tonumber(LocalPlayer:GetAttribute("Level")) or 0
+    local gexp = tonumber(LocalPlayer:GetAttribute("GradeExp")) or 0
+    local gnext = tonumber(LocalPlayer:GetAttribute("GradeExpNext")) or 0
+    if gnext <= 0 or gexp < gnext then return false end
+    local gradeName = tostring(LocalPlayer:GetAttribute("Grade") or "")
+    local okC, Cfg = pcall(function()
+        local titan = ReplicatedStorage:FindFirstChild("Titan")
+        local m = titan and titan:FindFirstChild("Config")
+        return m and require(m) or nil
+    end)
+    local S = okC and type(Cfg) == "table" and Cfg.Sorcerer or nil
+    if type(S) ~= "table" then return lvl >= 10 end
+    local idx = nil
+    for i, name in pairs(S.Grades or {}) do
+        if tostring(name) == gradeName then idx = tonumber(i); break end
+    end
+    if not idx then return false end
+    local needLvl = tonumber((S.GradeAt or {})[idx]) or 0
+    local needExp = tonumber((S.GradeExp or {})[idx]) or 0
+    return lvl >= needLvl and gexp >= math.max(needExp, gnext)
 end
 
 function FN.tapKeyCode(key, hold)
