@@ -1073,6 +1073,14 @@
 --   JTRoute.via now prefers a mission door whose prompt Object names the
 --   tracked room on the character's own floor (PlazaGuild → The guild room),
 --   so the hub takes the direct door instead of ping-ponging.
+--
+-- v1.1.88 (2027-01-01 ~14:53 ET) — user request: "why doesn't it just cframe
+--   the walkable path / or at least tween it so it goes faster". walkLeg now
+--   follows PathfindingService waypoints with unanchored CFrame steps (up to
+--   8 studs per tick along the waypoint polyline, in order) instead of
+--   Humanoid:MoveTo walking. If the game rewinds the CFrame steps (stuck
+--   climbs while a path is active), that path falls back to Humanoid walking.
+--   Maps with no navmesh keep using the legacy CFrame travel follower.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1085,7 +1093,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.87"
+local APP_VERSION = "1.1.88"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8629,6 +8637,12 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                 P.stuck = 0
             end
             P.lastPos = cur
+            -- v1.1.88: if CFrame-following the path gets rewound by the game,
+            -- fall back to Humanoid walking for the rest of this path.
+            if P.cfWalk ~= false and (P.stuck or 0) >= 3 then
+                P.cfWalk = false
+                log("Jujutsu Tech route: CFrame path-follow was rewound — walking the rest with the Humanoid")
+            end
             if (P.stuck or 0) >= 10 then
                 P.repaths = (P.repaths or 0) + 1
                 needNew = true
@@ -8678,6 +8692,45 @@ function FN.JTRoute.walkLeg(goal, stopDist)
         return "arrived"
     end
     State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+    -- v1.1.88: follow the navmesh waypoints with unanchored CFrame steps instead
+    -- of slow Humanoid:MoveTo walking (user request: "why doesn't it just cframe
+    -- the walkable path / tween it so it goes faster"). Each tick advances up to
+    -- 8 studs along the waypoint polyline, through the waypoints in order (no
+    -- corner cutting). If the game rewinds the steps (stuck climbs while the
+    -- path is active), cfWalk becomes false and the Humanoid walks the rest.
+    if wp and P.cfWalk ~= false then
+        local np = cur
+        local budget = 8.0
+        local i = P.index
+        local moved = 0
+        while i <= #P.wps and budget > 0.05 do
+            local w = P.wps[i]
+            local target = w.Position + Vector3.new(0, 2.8, 0)
+            local seg = target - np
+            local d = seg.Magnitude
+            if d <= budget then
+                np = target
+                budget = budget - d
+                moved = moved + d
+                i = i + 1
+            else
+                if d > 0.01 then
+                    np = np + seg.Unit * budget
+                    moved = moved + budget
+                end
+                budget = 0
+                break
+            end
+        end
+        if moved > 0.05 then
+            P.index = math.min(i, #P.wps)
+            root.Anchored = false
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = CFrame.new(np)
+            if P.index >= #P.wps and wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+            return "walking"
+        end
+    end
     if wp then
         if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
         hum:MoveTo(wp.Position)
