@@ -1489,6 +1489,31 @@
 --   wounded ally waits at the search pin — 444 studs from the player, 20 from
 --   "The east terrace" in esc_forest). Non-escort missions (school, sewer, …)
 --   therefore never pick up a stale ally.
+--
+-- v1.2.18 (2027-01-01 ~17:12 ET) — low-HP disengage. Live 17:09 item_hospital:
+--   the char died at 28 HP (LIFE LOST 3→2): Bandage roll channel interrupted by a
+--   hit (28→27), then the game refused the retry twice ("not applied
+--   (say:Not right now)") while HP fell to 1. Auto-Heal now tracks recent damage
+--   (HP drop in the last 3.5 s); when HP ≤ 35% and taking hits and no instant
+--   heal (Onigiri etc.) is available, it backs ~14 studs away from the nearest
+--   live hostile (Auto-Farm paused via healPauseUntil) to break the attack chain
+--   and make a heal gap instead of retrying refused channeled items.
+--
+-- v1.2.19 (2027-01-01 ~17:13 ET) — user: "please make it so it doesnt circle
+--   around enemys and just attacks them with attach" / "it keeps doing that".
+--   Root cause found live 17:11:41 tundra: the mission worker's "small ring"
+--   around the tracked spot ran whenever `fighting` was false — which includes
+--   every Auto-Heal pause (farmLoop clears farm.target and missionFighting while
+--   healPauseUntil is active), the downed pause and the both-toggles-off case.
+--   Probe: "farm: tgt=Fire Watch d=3.9 missionFighting=false reason=Paused: using
+--   a healing item | mission: ring=1 | moveLock=jtphone" — the char stepped
+--   around Fire Watch on a 5-stud circle exactly while healing (channel
+--   interrupted, HP 63→56→49) and between kills. Now, when the tracked target is
+--   an ENEMY (jobcurse/curse/curseuser/boss/seen), the mission worker never
+--   rings: it cancels the path tween, holds still and lets Auto-Farm attach
+--   (above/behind) and attack as soon as the pause ends; it only logs/status why
+--   it is holding (healing pause, downed, or both attack toggles OFF). The ring
+--   remains only for non-enemy targets (search pins/onward markers).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1501,7 +1526,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.17"
+local APP_VERSION = "1.2.19"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -11251,6 +11276,40 @@ local function jtPhoneThink(now, callState)
             -- switched off, so the character circled Akane Kirishima without a
             -- single swing and took hits until downed). Hold still and say why.
             local kindLow = string.lower(tostring(tracked and tracked.kind or ""))
+            local enemyKind = (kindLow == "jobcurse" or kindLow == "curse" or kindLow == "curseuser"
+                or kindLow == "boss" or kindLow == "seen")
+            -- v1.2.19 (user: "please make it so it doesnt circle around enemys and
+            -- just attacks them with attach" / "it keeps doing that"): NEVER orbit
+            -- an enemy. The ring used to run whenever `fighting` was false — which
+            -- includes every Auto-Heal pause (farmLoop clears farm.target and
+            -- missionFighting while healPauseUntil is active), the downed pause and
+            -- the both-toggles-off case — so the char circled the curse at 5 studs
+            -- exactly when it should stand still and heal or attach. Live 17:11:41
+            -- tundra: heal pause → farm.missionFighting=false → "mission: ring=1" →
+            -- stepToward around Fire Watch at 5 studs with moveLock=jtphone → the
+            -- heal channel got interrupted (HP 63→56→49). Now, for an enemy target
+            -- the mission worker holds still (no ring step, path tween cancelled) and
+            -- lets Auto-Farm attach/attack as soon as the pause ends.
+            if enemyKind then
+                if State.mission.jtPath then
+                    if FN.JTRoute.cancelPathTween then FN.JTRoute.cancelPathTween() end
+                    State.mission.jtPath = nil
+                end
+                State.mission.jtRing = 0
+                local bothOff = (not CONFIG.AutoFarm) and (not CONFIG.MissionAutoFight)
+                if not fighting and bothOff then
+                    if not State.mission.jtNoFightWarnAt or now - State.mission.jtNoFightWarnAt > 15 then
+                        State.mission.jtNoFightWarnAt = now
+                        log("Auto-Mission: Auto-Farm and Mission-Auto-Fight are both OFF — holding at %s without attacking (enable Mission-Auto-Fight or Auto-Farm to attack/attach)", tostring(tracked and tracked.name or "the curse"))
+                    end
+                    State.mission.status = string.format("Jujutsu Tech job %s — %s: at %s (%.0f studs) — Auto-Farm and Mission-Auto-Fight are OFF, so it won't be attacked", id, tostring(mm.phase or "job"), tostring(tracked and tracked.name or "the curse"), d)
+                elseif not fighting then
+                    local why = (State.farm and State.farm.reason) or "waiting for Auto-Farm"
+                    State.mission.status = string.format("Jujutsu Tech job %s — %s: at %s (%.0f studs) — holding still for Auto-Farm (%s)",
+                        id, tostring(mm.phase or "job"), tostring(tracked and tracked.name or "the curse"), d, tostring(why))
+                end
+                return true
+            end
             if not fighting and not CONFIG.AutoFarm and not CONFIG.MissionAutoFight
                 and (kindLow == "jobcurse" or kindLow == "curse" or kindLow == "curseuser" or kindLow == "boss") then
                 if not State.mission.jtNoFightWarnAt or now - State.mission.jtNoFightWarnAt > 15 then
@@ -15932,6 +15991,13 @@ function FN.healLoop()
             local ch, root, hum = getChar()
             local hp = hum and hum.Health or 0
             local maxHP = hum and hum.MaxHealth or 100
+            -- v1.2.18: remember recent damage. Live 17:09 (item_hospital) the char
+            -- died at 28 HP: bandage channel interrupted by a hit, then the game
+            -- refused the retry twice ("not applied (say:Not right now)") and the
+            -- char dropped 27 → 1 → LIFE LOST 3→2. A hit within the last 3.5 s now
+            -- counts as "taking hits" for the low-HP disengage below.
+            if hp > 0 and H.lastHp and hp < H.lastHp - 0.5 then H.lastHitAt = os.clock() end
+            if hp > 0 then H.lastHp = hp end
             -- v1.1.69: healing consumables run a server CHANNEL
             -- (LocalPlayer.Channel = "kind|elapsed|total"); the item is consumed
             -- only when that channel finishes. Track it so we never restart the
@@ -16000,6 +16066,58 @@ function FN.healLoop()
             elseif os.clock() - (H.lastAt or 0) < clampf(CONFIG.AutoHealInterval, 1, 15) then
                 -- cooldown between attempts
             else
+                -- v1.2.18: low HP + taking hits + NO instant heal (Onigiri etc.):
+                -- the channeled heal keeps getting interrupted and the game refuses
+                -- retries ("say:Not right now"), so back away from the nearest live
+                -- hostile for ~14 studs to break the attack chain and make a heal
+                -- gap. Auto-Farm is paused via healPauseUntil while we step back.
+                local lowFrac = maxHP > 0 and (hp / maxHP) <= EMERGENCY_HEAL_FRAC
+                local recentHit = (os.clock() - (H.lastHitAt or -99)) <= 3.5
+                if lowFrac and recentHit and not bestInstantHeal() then
+                    local ep, ename = nil, nil
+                    do
+                        local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+                        local bestD = 40
+                        if ents then
+                            for _, m in ipairs(ents:GetChildren()) do
+                                if m:IsA("Model") and m ~= LocalPlayer.Character then
+                                    local mh = m:FindFirstChildOfClass("Humanoid")
+                                    local mp = entityPos(m)
+                                    if mh and mh.Health > 0 and mp and not entityDowned(m)
+                                        and (isCurse(m) or isMissionEnemy(m, LocalPlayer:GetAttribute("MissionWith")))
+                                        and m:GetAttribute("EscortKind") == nil
+                                        and m:GetAttribute("MissionEscort") == nil then
+                                        local d = (mp - root.Position).Magnitude
+                                        if d < bestD then
+                                            bestD = d
+                                            ep = mp
+                                            ename = tostring(m:GetAttribute("CurseName") or m:GetAttribute("KaisenName") or m.Name)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if ep then
+                        local away = root.Position - ep
+                        away = Vector3.new(away.X, 0, away.Z)
+                        if away.Magnitude < 0.5 then away = Vector3.new(1, 0, 0) end
+                        local dest = root.Position + away.Unit * 14
+                        State.farm.healPauseUntil = os.clock() + 0.8
+                        stepToward(dest, 2.0, "jtphone", { face = false, step = 10, delay = 0.1, tween = true, tweenSpeed = 130 })
+                        State.farm.healPauseUntil = os.clock() + 0.8
+                        H.status = string.format("HP %d/%d — taking hits from %s; backing away to make a heal gap",
+                            math.floor(hp), math.floor(maxHP), tostring(ename))
+                        if os.clock() - (H.disengageLogAt or 0) > 5 then
+                            H.disengageLogAt = os.clock()
+                            log("Auto-heal: low HP %d/%d and taking hits — backing away from %s to make a heal gap",
+                                math.floor(hp), math.floor(maxHP), tostring(ename))
+                        end
+                        H.lastAt = os.clock() - 0.6
+                        task.wait(0.18)
+                        continue
+                    end
+                end
                 -- v1.1.72: a channeled heal takes 3-5 s and any hit interrupts it.
                 -- Starting one while a live curse is on us pauses Auto-Farm and
                 -- gets interrupted repeatedly (the 13:05 death spiral). Fight
