@@ -1322,6 +1322,36 @@
 --   * while channelling a heal, hovers at the last glued spot so the fall can't
 --     interrupt the channel;
 --   * clears the hold on dodge / carry / far-target / player-downed.
+--
+-- v1.2.8 (2027-01-01 ~16:24 ET) — esc_undercity (escort). 
+--   * Reversed-route validation: live 16:17-16:19 the char spawned at (3856,16.5,
+--     3866) in the Main City where forward pathfinding failed; the "reversed"
+--     route jumped from Y=14 up to Y=61 in one step (a one-way drop reversed), so
+--     the hub skipped 8 waypoints at a time forever ("skipped 8 navmesh
+--     waypoint(s) inside trees/props" every tick, P.idx 37→144→… without moving)
+--     and never reached the ally. walkLeg now rejects reversed routes with an
+--     upward jump > 10 studs → "no-path" → legacy travel follower moves the char
+--     off the dead-spot; forward path then succeeds (test: from (4042,5.5,3857)
+--     the forward path to the ally pin was 220 waypoints, Success).
+--   * Escort pacing: "leading" ↔ "regrouping" flip-flopped every second (Ryo
+--     Saito 55-63 studs behind; the hub ran to the far exit, turned back, ran
+--     ahead). In exit mode the hub now aims ~14 studs ahead of the ally toward
+--     the exit (the game's ally follows the player) instead of the distant exit,
+--     so the pair advances together; it aims at the real exit once the ally is
+--     within 34 studs of it.
+--
+-- v1.2.9 (2027-01-01 ~16:26 ET) — user: "its supposed to escort it without him
+--   dying kill the curses in this mission thats what ur supposed to do". Live
+--   esc_undercity 16:22: Ryo Saito fell to 17 HP while the hub led him along and
+--   fought only the sticky stage curse (chosen nearest to the PLAYER; Auto-Farm
+--   OFF meant no other curse was selected). selectMissionAutoTarget now, for JT
+--   jobs with an escort ally present (MissionEscort == MissionWith or EscortKind
+--   ~= nil), targets the hostile curse nearest to the ALLY (within 40 studs)
+--   first, then a hostile curse within 34 studs of the player, before the sticky
+--   stage curse — so the curses chasing the companion are killed first and the
+--   mission travel yields to the fight (missionFighting=true) until they are dead.
+--   (esc_undercity itself completed 16:23:11 — Lv14, CP36, ¥5910 — with the ally
+--   alive at 17 HP; the vouch/shrine step followed.)
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1334,7 +1364,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.7"
+local APP_VERSION = "1.2.9"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7536,6 +7566,58 @@ selectMissionAutoTarget = function(rootPos, job, now)
     -- Fight the mission worker's current stage curse instead.
     if not job then
         local jtId = State.mission.jt and tostring(State.mission.jt.id) or nil
+        -- v1.2.9: escort missions (esc_undercity / esc_*): "Once he starts moving,
+        -- everything in there will come for him." The companion dies unless the
+        -- curses chasing HIM are killed — but the sticky stage curse is chosen
+        -- nearest to the PLAYER and, with Auto-Farm OFF, no other curse was fought.
+        -- Live 16:22 esc_undercity: Ryo Saito fell to 17 HP while the hub led him
+        -- along (user: "its supposed to escort it without him dying kill the curses
+        -- in this mission"). When an escort ally exists, target the hostile curse
+        -- nearest to the ALLY (within 40 studs) first, then a curse near the player
+        -- (within 34), before the sticky stage curse.
+        local ents0 = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+        local mwNow = LocalPlayer:GetAttribute("MissionWith")
+        if ents0 and jtId and mwNow ~= nil then
+            local ally, allyPos = nil, nil
+            for _, m in ipairs(ents0:GetChildren()) do
+                if m:IsA("Model") and m ~= LocalPlayer.Character then
+                    local esc = m:GetAttribute("MissionEscort")
+                    if m:GetAttribute("EscortKind") ~= nil or (esc ~= nil and tostring(esc) == tostring(mwNow)) then
+                        ally = m
+                        allyPos = entityPos(m)
+                        break
+                    end
+                end
+            end
+            if ally and allyPos then
+                local best, bestPos, bestHum, bestName, bestScore = nil, nil, nil, "", math.huge
+                for _, m in ipairs(ents0:GetChildren()) do
+                    if m:IsA("Model") and m ~= LocalPlayer.Character and m ~= ally then
+                        local hum = m:FindFirstChildOfClass("Humanoid")
+                        local pos = entityPos(m)
+                        local isFolk = m:GetAttribute("CivilianName") ~= nil or tostring(m:GetAttribute("Faction") or "") == "Civilian"
+                        local hostile = isCurse(m) or isMissionEnemy(m) or m:GetAttribute("Faction") == "CurseUser"
+                            or m:GetAttribute("CurseUser") == true or isKaisenHostile(m)
+                        if hum and hum.Health > 0 and pos and hostile and not isFolk
+                            and m:GetAttribute("Assessor") == nil and not safeZoneAt(pos) then
+                            local da = (pos - allyPos).Magnitude
+                            local dp = (pos - rootPos).Magnitude
+                            local score = nil
+                            if da <= 40 then score = da end
+                            if dp <= 34 then
+                                local s2 = dp + 6
+                                if not score or s2 < score then score = s2 end
+                            end
+                            if score and score < bestScore then
+                                best, bestPos, bestHum, bestScore = m, pos, hum, score
+                                bestName = tostring(m:GetAttribute("CurseName") or m:GetAttribute("CurseUserName") or m:GetAttribute("KaisenName") or m.Name)
+                            end
+                        end
+                    end
+                end
+                if best then return best, bestPos, bestHum, bestName, (bestPos - rootPos).Magnitude end
+            end
+        end
         local C = State.mission.jtStageCurse
         if jtId and C and C.target and C.target.Parent and tostring(C.job) == jtId then
             local hum = C.target:FindFirstChildOfClass("Humanoid")
@@ -9421,7 +9503,25 @@ function FN.JTRoute.walkLeg(goal, stopDist)
             if rev and #rev >= 2 then
                 wps = {}
                 for i = #rev, 1, -1 do wps[#wps + 1] = rev[i] end
-                if now - (M.jtRevLogAt or 0) > 8 then
+                -- v1.2.8: a reversed route cannot climb a one-way drop. Live 16:18
+                -- esc_undercity: the reversed 250-wp route jumped from Y=14 (Main
+                -- City, char stuck at Y=16) up to Y=61 in one step; the hub skipped
+                -- waypoints forever and never moved. Reject reversed routes with an
+                -- upward jump > 10 studs — return "no-path" so the legacy travel
+                -- follower moves the char off the navmesh dead-spot (verified 16:20:
+                -- from the Main City floor at (4042,5.5,3857) the forward path to the
+                -- ally's pin was 220 waypoints, PathStatus.Success).
+                local badRev = false
+                for ri = 2, #wps do
+                    if (wps[ri].Position.Y - wps[ri - 1].Position.Y) > 10 then badRev = true break end
+                end
+                if badRev then
+                    wps = nil
+                    if now - (M.jtRevBadLogAt or 0) > 6 then
+                        M.jtRevBadLogAt = now
+                        log("Jujutsu Tech route: reversed route has an upward jump (one-way drop reversed) — not usable; using the legacy travel follower")
+                    end
+                elseif now - (M.jtRevLogAt or 0) > 8 then
                     M.jtRevLogAt = now
                     log("Jujutsu Tech route: no forward navmesh path to (%.0f,%.0f,%.0f) — using the reversed %d-waypoint route",
                         goal.X, goal.Y, goal.Z, #wps)
@@ -10160,7 +10260,21 @@ local function jtPhoneThink(now, callState)
                 if mode == "ally" and escortCtx.allyPos then
                     tracked = { kind = "ally", name = escortCtx.allyName, at = escortCtx.allyPos }
                 elseif escortCtx.exitPos then
-                    tracked = { kind = "exit", name = escortCtx.exitName, at = escortCtx.exitPos }
+                    -- v1.2.8: lead at the ALLY's pace. Walking straight to the far
+                    -- exit left Ryo Saito 55-63 studs behind almost immediately
+                    -- (live undercity escort 16:20-16:21: "leading" ↔ "regrouping"
+                    -- flip-flop every second; the hub ran ahead, turned back, ran
+                    -- ahead). Aim ~14 studs ahead of the ally toward the exit so the
+                    -- game's follow logic keeps him with the player; only aim at the
+                    -- real exit once the ally is within ~34 studs of it.
+                    local leadAt = escortCtx.exitPos
+                    if escortCtx.allyPos then
+                        local ad = (escortCtx.allyPos - escortCtx.exitPos).Magnitude
+                        if ad > 34 then
+                            leadAt = escortCtx.allyPos + (escortCtx.exitPos - escortCtx.allyPos).Unit * 14
+                        end
+                    end
+                    tracked = { kind = "exit", name = escortCtx.exitName, at = leadAt }
                 end
                 FN.JTRoute.tryAllyRevive(escortCtx, now)
                 if State.mission.jtEscortLogMode ~= mode then
