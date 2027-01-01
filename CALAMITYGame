@@ -855,6 +855,14 @@
 --   the job definition (undercity stage 3 Zones={3,4}): FreightLift (zone 3) is
 --   chosen deterministically; the Area text is only a fallback when the job
 --   definition has no Zones.
+--
+-- v1.1.64 (2027-01-01 ~12:15 ET) — live 12:11: the game removed/re-added
+--   VaultDoor ("Go up" → "The freight lift") from the Doors folder for ~1.2 s
+--   every ~3 s. exitNearCurse("The freight lift") therefore failed on those
+--   ticks, FreightLift was skipped and the chooser flipped to LiftPlaza (zone
+--   2) → zone rewind loop. findDoorForCurse now caches known door prompts in
+--   FN.JTRoute._doorMem across calls (reset per mission id) and matches exits
+--   from that cache; entry doors still fire through their live prompt.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -867,7 +875,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.63"
+local APP_VERSION = "1.1.64"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7857,22 +7865,41 @@ function FN.JTRoute.findDoorForCurse(cursePos)
         or areaName:find("district 1", 1, true) or areaName:find("district 2", 1, true) then charZone = 3
     end
     if not charZone and charPos then charZone = zoneAt(charPos) end
-    local entries, exits = {}, {}
+    -- v1.1.64: the game periodically removes/re-adds some door prompts (live
+    -- 12:11: VaultDoor "Go up → The freight lift" vanished from the Doors folder
+    -- for ~1.2 s every ~3 s). exitNearCurse("The freight lift") then failed on
+    -- those ticks → FreightLift was skipped → LiftPlaza chosen → the char walked
+    -- back toward the zone-locked plaza and got rewound. Cache known door
+    -- prompts across calls in FN.JTRoute._doorMem (reset when the mission id
+    -- changes) and match exits from the cache; entry doors are still fired
+    -- through their live prompt (viaPrompt rescans by name).
+    local mem = FN.JTRoute._doorMem
+    if type(mem) ~= "table" or mem.mission ~= tostring(mw) then
+        mem = { mission = tostring(mw), doors = {} }
+        FN.JTRoute._doorMem = mem
+    end
     for _, door in ipairs(doors:GetChildren()) do
         for _, d in ipairs(door:GetDescendants()) do
-            if d:IsA("ProximityPrompt") and d.Enabled then
+            if d:IsA("ProximityPrompt") then
                 local pos = promptPos(d)
                 if pos then
                     local act = string.lower(tostring(d.ActionText or ""))
-                    local rec = { At = pos, Name = tostring(door.Name), Object = tostring(d.ObjectText or ""), prompt = d, zone = zoneAt(pos), act = act }
-                    if act:find("go in", 1, true) or act:find("enter", 1, true)
-                        or act:find("go down", 1, true) or act:find("descend", 1, true) then
-                        entries[#entries + 1] = rec
-                    else
-                        exits[#exits + 1] = rec
-                    end
+                    local nm = tostring(door.Name)
+                    mem.doors[nm] = {
+                        At = pos, Name = nm, Object = tostring(d.ObjectText or ""), prompt = d,
+                        zone = zoneAt(pos), act = act, enabled = d.Enabled == true,
+                    }
                 end
             end
+        end
+    end
+    local entries, exits = {}, {}
+    for _, rec in pairs(mem.doors) do
+        if rec.act:find("go in", 1, true) or rec.act:find("enter", 1, true)
+            or rec.act:find("go down", 1, true) or rec.act:find("descend", 1, true) then
+            entries[#entries + 1] = rec
+        else
+            exits[#exits + 1] = rec
         end
     end
     local function exitNearCurse(obj)
