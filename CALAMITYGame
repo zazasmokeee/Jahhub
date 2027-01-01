@@ -732,6 +732,21 @@
 --   * While InTengen == true (or Lives <= 0) the JT worker no longer clocks
 --     in or starts missions; it waits in "jt_tengen" until the character is
 --     back from the Tengen's Domain rebirth flow, and clears the stale pick.
+--
+-- v1.1.53 (2027-01-01 ~11:35 ET) — live 11:31:25 showed the ROOT CAUSE of the
+--   stale pick: WindUI's Dropdown:Refresh() re-fires the callback with a
+--   DIFFERENT item when the list grows ("Auto-kill target: Tatsuya Hayami ·
+--   alive" was logged right after the hub cleared it). The picker refresh is
+--   now wrapped in a callback guard (State.ui.farmPickGuardUntil) and always
+--   re-selects the real value (Auto (nearest) when FarmPick == "").
+--   * After the reincarnation (Lv 1, DisplayName Hayori Hino, Grade 4,
+--     Lives 3/3, Shimonuma) the hub auto-took a JT "forest" job. The Old Ruins
+--     map at y≈440 has no PathfindingService navmesh ("no path to The north
+--     terrace"), so v1.1.50's route walker stalled there. Pathfinding walking
+--     is now limited to sewer jobs (cu_*) and missions that explicitly give a
+--     route door (route.via); other maps keep the legacy CFrame travel, and a
+--     no-path result falls back to it (unless the map rewinds, which turns
+--     walk mode back on).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -744,7 +759,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.52"
+local APP_VERSION = "1.1.53"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -3541,6 +3556,13 @@ local function buildUI()
         Width = 480,
         MenuWidth = 680,
         Callback = function(v)
+            -- v1.1.53: WindUI Dropdown:Refresh()/Set() can fire this callback
+            -- with a DIFFERENT item when the list grows (live 11:31:25: after
+            -- cu_sewer, Refresh auto-fired "Tatsuya Hayami · alive", silently
+            -- overriding Auto (nearest) — that stale pick then blocked
+            -- Auto-Farm on the next job). Ignore callbacks while the hub is
+            -- programmatically refreshing or setting the dropdown itself.
+            if State.ui and State.ui.farmPickGuardUntil and os.clock() < State.ui.farmPickGuardUntil then return end
             local val = tostring(v or "Auto (nearest)")
             if val == "Auto (nearest)" then val = "" end
             -- v1.1.23: WindUI Refresh()/Set() re-fires the callback with the same
@@ -5852,10 +5874,14 @@ function FN.refreshFarmPickList(force)
     B.list = list
     local dd = State.ui and State.ui.farmPickDropdown
     if changed and dd then
+        -- v1.1.53: guard the callback against WindUI's Refresh/Set re-firing
+        -- with a newly added list item, then put the real selection back.
+        State.ui = State.ui or {}
+        State.ui.farmPickGuardUntil = os.clock() + 0.7
         pcall(function() dd:Refresh(list) end)
-        if wanted ~= "" and map[wanted] then
-            pcall(function() if dd.Set then dd:Set(wanted) elseif dd.SetValue then dd:SetValue(wanted) end end)
-        end
+        local target = (wanted ~= "" and map[wanted]) and wanted or "Auto (nearest)"
+        pcall(function() if dd.Set then dd:Set(target) elseif dd.SetValue then dd:SetValue(target) end end)
+        if trim(tostring(CONFIG.FarmPick or "")) ~= wanted then CONFIG.FarmPick = wanted end
     end
     return list
 end
@@ -7490,7 +7516,12 @@ end
 function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting, now)
     local M = State.mission
     local sewerJob = FN.JTRoute.isSewerJob(id)
-    if not (type(route) == "table" or sewerJob or M.jtWalkMode == id) then return false end
+    -- v1.1.53: PathfindingService walking is for the sewer jobs (cu_*) and
+    -- missions that explicitly give a route door (route.via). Other maps have
+    -- no usable navmesh (live 11:32: forest "The Old Ruins" at y≈440 returned
+    -- no path to The north terrace for 960 studs, stalling the follower); they
+    -- keep the legacy CFrame stepping unless that gets rewound (jtWalkMode).
+    if not (sewerJob or via ~= nil or M.jtWalkMode == id) then return false end
     if not (root and hum) then return false end
     M.jtWalkMode = id
     local phase = tostring(mm.phase or "job")
@@ -7574,13 +7605,26 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
     if dFlat > 6.5 then
         local w = FN.JTRoute.walkLeg(tracked.at, 4.2)
         if w == "no-path" or w == "no-character" then
+            M.jtPath = nil
+            if not sewerJob then
+                -- Non-sewer map with no navmesh: hand movement back to the
+                -- legacy CFrame travelling (jtTravelSegment) instead of
+                -- holding the lock forever.
+                if now - (M.jtNoPathAt or 0) > 4.0 then
+                    M.jtNoPathAt = now
+                    log("Jujutsu Tech route: no path to %s (%s) in this map — using the legacy travel follower",
+                        tostring(tracked and tracked.name or "target"), tostring(w))
+                end
+                M.jtWalkMode = nil
+                releaseMove("jtphone")
+                return false
+            end
             if now - (M.jtNoPathAt or 0) > 2.5 then
                 M.jtNoPathAt = now
                 log("Jujutsu Tech route: no path to %s (%s) — trying to recover",
                     tostring(tracked and tracked.name or "target"), tostring(w))
             end
-            M.jtPath = nil
-            if sewerJob then FN.JTRoute.recoverInside(root, hum) end
+            FN.JTRoute.recoverInside(root, hum)
             State.moveLock = { owner = "jtphone", expires = now + 1.2 }
             return true
         end
@@ -7628,7 +7672,11 @@ function FN.clearStaleLivingPick(why)
     if alive then return false end
     setOption("FarmPick", "")
     local dd = State.ui and State.ui.farmPickDropdown
-    if dd and dd.Set then pcall(function() dd:Set("Auto (nearest)") end) end
+    if dd and dd.Set then
+        State.ui = State.ui or {}
+        State.ui.farmPickGuardUntil = os.clock() + 0.7
+        pcall(function() dd:Set("Auto (nearest)") end)
+    end
     log("Auto-kill target: cleared stale '%s'%s — back to Auto (nearest)", raw, why and (" " .. tostring(why)) or "")
     return true
 end
@@ -7757,7 +7805,10 @@ local function jtPhoneThink(now, callState)
             -- cannot CFrame-chase from across the map and get rewound.
             local handled = FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting, now)
             if handled then return true end
-            local routeMode = type(route) == "table" or FN.JTRoute.isSewerJob(id)
+            -- v1.1.53: only sewer jobs must never fall back to CFrame stepping;
+            -- other maps keep the legacy travel follower (the walker hands back
+            -- to it when PathfindingService has no navmesh there).
+            local sewerMode = FN.JTRoute.isSewerJob(id)
             if fighting then
                 State.mission.status = string.format("Jujutsu Tech job %s — %s: fighting %s while %s (%s) is tracked",
                     id, tostring(mm.phase or "job"), tostring(State.farm.targetName or "mission target"),
@@ -7766,7 +7817,7 @@ local function jtPhoneThink(now, callState)
             end
             State.mission.status = string.format("Jujutsu Tech job %s — %s: %s (%s) %.0f studs", id, tostring(mm.phase or "job"),
                 tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"), d)
-            if d > 6 and not routeMode then
+            if d > 6 and not sewerMode then
                 local goalFn = function()
                     local st2 = jtMissionState()
                     if not (st2 and st2.on) then return nil end
