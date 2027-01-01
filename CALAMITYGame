@@ -1388,6 +1388,94 @@
 --     the higher inland ground, pick the first that paths to the target or a
 --     level anchor (live: (-272,450,6853) → CliffFoot 161 wps), tween the char
 --     onto it and reset jtNoNav/jtPath so walkLeg repaths from the navmesh.
+--
+-- v1.2.11 (2027-01-01 ~16:41 ET) — living with v1.2.10 on esc_forest.
+--   * spotBlocked terrain filter: GetPartBoundsInBox is AABB-based; the forest
+--     GroundMesh chunks (74×21×80), Rim parts (up to 125×233×378) and Surface
+--     Baseplates (523×1×391) made the char "inside geometry" almost everywhere
+--     on the forest floor, so every tween was abandoned for Humanoid walking
+--     ("character was inside geometry — tweening out of it" / "could not tween
+--     out of geometry" repeated for minutes). spotBlocked now ignores parts with
+--     a dimension > 90 studs and the walkable floor the point is standing on;
+--     tree parts (10-23 wide, ≤69 tall) are still detected.
+--   * Pin-stuck watchdog is skipped during escorts: the "pin" is the game's
+--     moving next-marker (The entrance) and the char legitimately waits there
+--     at the ally's pace. Live 16:38:33 esc_forest: "idle at pin The entrance
+--     for 22s — going for the job's own curse 20521890… at (424,257,6523)" (200
+--     studs back) would have abandoned Kaito Ueno at 15 HP mid-escort.
+--
+-- v1.2.12 (2027-01-01 ~16:43 ET) — esc_forest frozen 11 studs from the exit
+--   marker. Live 16:40-16:42: the char stood at (180,256,6500) with "walking to
+--   The entrance (exit) 11 studs"; the moving exit marker was at (172,256,6509).
+--   PathfindingService returned a Success 2-waypoint path that ENDED at
+--   (179,254,6501) — 11 studs short of the goal — and walkLeg's "reached the last
+--   waypoint" checks called that "arrived" (jtPath=nil, jtTween=nil, the char
+--   never moved; the ally waited 5 studs away at 15 HP). Fixes:
+--   * both walkLeg arrival checks now also require the char to be within
+--     stopDist+1 of the goal; a navmesh path that ends >4.5 studs short returns
+--     "no-path" (logged: "navmesh path ended N studs short of the target —
+--     walking the last stretch directly") so walk() hands the last stretch to
+--     the legacy travel follower / direct stepping;
+--   * the v1.2.10 navmesh retry after jtNoNav is no longer limited to another
+--     level: it also retries every 4 s on the same level, so once the follower
+--     has moved the char across the gap the navmesh walker resumes.
+--
+-- v1.2.13 (2027-01-01 ~16:46 ET) — escort lead point behind a rock. Live 16:43
+--   esc_forest: char at (180,257,6500), ally Kaito Ueno at (184,253,6501), exit
+--   (-540,439,6950); the v1.2.8 straight lead point (14 studs ahead of the ally
+--   toward the exit) was (172,256,6509) — 0.9 studs behind the rock wall
+--   Ground.Part546_Base. PathfindingService's path to it ended at the char itself
+--   ("navmesh path ended 11 studs short") and the legacy follower tweened into the
+--   rock ("wall/cliff beside the straight line") while the ally waited beside it.
+--   New FN.JTRoute.escortLeadPoint(ctx, now): validates the straight lead with a
+--   pathfind (the path must actually end at the lead point); when it is blocked,
+--   fans ±20°..±120° around the ally at 14 studs and picks the first reachable
+--   point that still heads toward the exit (cached 1.5 s / 3 studs of ally
+--   movement; logs "straight lead N studs ahead of <ally> is blocked — fanning
+--   +X° toward the exit").
+--
+-- v1.2.14 (2027-01-01 ~16:52 ET) — escort route up the cliff. Live 16:47-16:48
+--   esc_forest: the party oscillated at (-45,279,6541) ("regrouping" ↔ "leading"
+--   every ~11 s) because the exit "The entrance" is in the RUINS at
+--   (-540,439,6950) while they walk the Hollow (y≈270-280): the straight lead
+--   toward the exit pointed into the Court rim. The game's route hint for escort
+--   pins is {ok,key="pin:esc_ally",points=3,walk=10.2} — its tracked pin is the
+--   ally, there is no route.via, so the hub never fired the forest's climb
+--   prompt. Live 16:48: cur→CliffFoot ("Climb up → The old ruins" at
+--   (-220,270,6440)) was Success 57 wps; CliffTop (-420,456,6400) → exit was
+--   Success 166 wps.
+--   * new FN.JTRoute.levelViaFor(rootPos, targetPos): enabled prompt door on the
+--     char's level whose action goes up (climb up/go up/ascend/climb) or down
+--     (climb down/go down/descend) toward the target's level, nearest first;
+--   * jtPhoneThink sets via = that door for escorts when |char.Y - exit.Y| > 18
+--     and the ally is within 48 studs (climb only when the party is together);
+--   * the non-sewer via walk now tries the obstacle-aware walkLeg to the door
+--     first (was straight CFrame steps, which tween into rocks) and only falls
+--     back to CFrame stepping when there is no navmesh path; then the prompt is
+--     fired and the char climbs up.
+--
+-- v1.2.15 (2027-01-01 ~16:54 ET) — lead along the path after the climb. Live
+--   16:49:58 the hub fired CliffFoot "Climb up" (2.6 studs, ok=true) and BOTH the
+--   char and Kaito Ueno reached the ruins (ally at (-424,456,6405)). But the
+--   straight lead 14 studs ahead of the ally toward the exit (-540,439,6950)
+--   pointed off the cliff edge — char and ally fell back to the Hollow cliff
+--   face (y≈310-330; char HP stayed 133/133, ally 15/105). escortLeadPoint now
+--   FIRST computes a navmesh path from the ALLY to the exit; if it ends at the
+--   exit (ruins: CliffTop→exit Success 166 wps) it leads to the point ~14 studs
+--   along that path (cached 1.5 s), so the char stays on the walkable route and
+--   the ally keeps its pace. The straight+fan fallback remains for cross-level
+--   cases (the Court, where ally→exit is NoPath).
+--
+-- v1.2.16 (2027-01-01 ~16:56 ET) — stranded on the cliff face. Live 16:52:
+--   after the fall both are on a ledge at (-407,327,6510)/y≈327; the exit is
+--   still in the ruins (y≈439) and CliffFoot is 57 studs BELOW them, so
+--   levelViaFor's "door on the char's level (|ΔY| ≤ 30)" test skipped it and
+--   the hub only fanned the lead back and forth on the ledge. But from the ledge
+--   cur→CliffFoot was a valid 47-waypoint navmesh path down the cliff and firing
+--   "Climb up" puts both back in the ruins (verified: the ally followed the
+--   first climb too). levelViaFor now falls back to the current mission's
+--   matching level door (nearest) when no matching door is on the char's own
+--   level.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1400,7 +1488,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.10"
+local APP_VERSION = "1.2.16"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8619,6 +8707,77 @@ function FN.JTRoute.viaPrompt(via)
     return bestPrompt, bestPart
 end
 
+-- v1.2.14: level-change door prompt for a target on ANOTHER level when the game's
+-- route hint has no via (forest escorts: exit "The entrance" is at (-540,439,6950)
+-- in the ruins while the party walks the Hollow at y≈270-280; the way up is the
+-- CliffFoot prompt "Climb up → The old ruins" at (-220,270,6440)). The game's
+-- route = {ok,key="pin:esc_ally",points=3,walk=10.2} (its tracked pin is the ally,
+-- no route.via), so the hub never fired the climb prompt; the straight lead
+-- toward the exit pointed into the Court rim and the party oscillated at
+-- (-45,279,6541). Pick an enabled prompt door on the char's level whose action
+-- says it goes up (target above) or down (target below), nearest first.
+-- Verified live 16:48: cur→CliffFoot Success 57 wps, CliffTop→exit Success 166.
+function FN.JTRoute.levelViaFor(rootPos, targetPos)
+    if typeof(rootPos) ~= "Vector3" or typeof(targetPos) ~= "Vector3" then return nil end
+    local dy = targetPos.Y - rootPos.Y
+    if math.abs(dy) <= 18 then return nil end
+    local wantUp = dy > 0
+    local world = workspace:FindFirstChild("World")
+    local missions = world and world:FindFirstChild("Missions")
+    if not missions then return nil end
+    local mw = LocalPlayer:GetAttribute("MissionWith")
+    local best, bestD = nil, math.huge
+    local fallback, fallbackD = nil, math.huge
+    for _, folder in ipairs(missions:GetChildren()) do
+        local okF = true
+        if mw ~= nil then
+            local suffix = "_" .. tostring(mw)
+            okF = tostring(folder.Name):sub(-#suffix) == suffix
+        end
+        if okF then
+            local doors = folder:FindFirstChild("Doors")
+            if doors then
+                for _, d in ipairs(doors:GetChildren()) do
+                    local part = d:IsA("BasePart") and d or d:FindFirstChildWhichIsA("BasePart", true)
+                    local prompt = nil
+                    for _, x in ipairs(d:GetDescendants()) do
+                        if x:IsA("ProximityPrompt") and x.Enabled then prompt = x break end
+                    end
+                    if part and prompt then
+                        local act = string.lower(tostring(prompt.ActionText or ""))
+                        local match
+                        if wantUp then
+                            match = act:find("climb up", 1, true) or act:find("go up", 1, true)
+                                or act:find("ascend", 1, true) or act:find("climb", 1, true)
+                        else
+                            match = act:find("climb down", 1, true) or act:find("go down", 1, true)
+                                or act:find("descend", 1, true)
+                        end
+                        if match then
+                            local dist = (part.Position - rootPos).Magnitude
+                            local rec = { At = part.Position, Kind = "door", Name = tostring(d.Name),
+                                Object = tostring(prompt.ObjectText or ""), act = act, dy = part.Position.Y - rootPos.Y }
+                            if math.abs(rec.dy) <= 30 then
+                                if dist < bestD then best = rec; bestD = dist end
+                            elseif dist < fallbackD then
+                                fallback = rec; fallbackD = dist
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    -- v1.2.16: the char can be stranded on the cliff FACE between levels (live
+    -- 16:52 esc_forest: char+ally on a ledge at y≈327 after falling from the
+    -- ruins; CliffFoot door at y=270 is 57 studs BELOW them, so the "door on the
+    -- char's level" test skipped it; yet cur→CliffFoot was a valid 47-waypoint
+    -- navmesh path down the cliff and firing "Climb up" puts both back in the
+    -- ruins). Fall back to the mission's matching level door when none is on the
+    -- char's own level.
+    return best or fallback
+end
+
 -- Playable sewer rooms: Workspace.Locations.Sewer.MissionKit.Areas (Zone 1 =
 -- settling hall walkways/rooms, Zone 2 = canal/banks/outfall).
 function FN.JTRoute.sewerAreas()
@@ -9042,6 +9201,81 @@ function FN.JTRoute.tryAllyRevive(ctx, now)
     return ok
 end
 
+-- v1.2.13: lead point ~14 studs ahead of the ally toward the exit — but only if
+-- the char can actually walk there. Live 16:43 esc_forest: the straight lead
+-- point (172,256,6509) sat behind a rock wall (Ground.Part546_Base, 0.9 studs in
+-- front of the char at (180,257,6500)); PathfindingService's path to it ended at
+-- the char itself and the legacy follower tweened into the rock ("wall/cliff
+-- beside the straight line") while the ally waited 5 studs away at 15 HP. When
+-- the straight lead is not reachable (path ends short of it), fan around the
+-- ally in ±20°..±120° steps at 14 studs and pick the first reachable point that
+-- still heads toward the exit. Cached for 1.5 s / until the ally moves 3 studs so
+-- pathfinds are not run every tick.
+function FN.JTRoute.escortLeadPoint(ctx, now)
+    if not (ctx and ctx.allyPos and ctx.exitPos) then return ctx and ctx.exitPos or nil end
+    local allyPos, exitPos = ctx.allyPos, ctx.exitPos
+    if (allyPos - exitPos).Magnitude <= 34 then return exitPos end
+    local M = State.mission
+    local cache = M.jtEscortLead
+    if cache and cache.exitPos == exitPos and cache.allyPos
+        and (cache.allyPos - allyPos).Magnitude <= 3.0 and (now - (cache.at or 0)) < 1.5 then
+        return cache.point
+    end
+    local _, root = getChar()
+    local lead = nil
+    -- v1.2.15: when the ally can path to the exit on THIS level (e.g. after the
+    -- forest cliff climb: ally at the ruins cliff top (-424,456,6405), exit at
+    -- (-540,439,6950) — CliffTop→exit Success 166 wps), lead to the point ~14
+    -- studs along that navmesh path instead of 14 studs straight toward the exit.
+    -- Live 16:50: the straight lead pointed off the cliff edge; the char and the
+    -- ally both fell from the ruins (y≈456) to the Hollow cliff face (y≈310-330).
+    local wps = FN.JTRoute.computePath(allyPos, exitPos)
+    if wps and #wps >= 2 and FN.JTRoute.flatDist(wps[#wps].Position, exitPos) <= 6.0 then
+        local acc, prev = 0, allyPos
+        local pick = wps[#wps]
+        for i = 1, #wps do
+            local p = wps[i].Position
+            local seg = FN.JTRoute.flatDist(p, prev)
+            if acc + seg >= 14 then
+                pick = p
+                break
+            end
+            acc = acc + seg
+            prev = p
+        end
+        lead = Vector3.new(pick.X, pick.Y + 2.0, pick.Z)
+    end
+    if not lead then
+        local base = allyPos + (exitPos - allyPos).Unit * 14
+        lead = base
+        if root and FN.JTRoute.flatDist(root.Position, base) > 7 then
+            local function reachable(cand)
+                local w2 = FN.JTRoute.computePath(root.Position, cand)
+                return w2 and #w2 >= 2 and FN.JTRoute.flatDist(w2[#w2].Position, cand) <= 5.0
+            end
+            if not reachable(base) then
+                local d3 = exitPos - allyPos
+                local a0 = math.atan2(d3.Z, d3.X)
+                for _, off in ipairs({ 20, -20, 40, -40, 60, -60, 80, -80, 100, -100, 120, -120 }) do
+                    local a = a0 + math.rad(off)
+                    local cand = Vector3.new(allyPos.X + math.cos(a) * 14, base.Y, allyPos.Z + math.sin(a) * 14)
+                    if reachable(cand) then
+                        lead = cand
+                        if now - (M.jtEscortFanLogAt or 0) > 5 then
+                            M.jtEscortFanLogAt = now
+                            log("Jujutsu Tech escort: straight lead %.0f studs ahead of %s is blocked — fanning %+d° toward the exit",
+                                FN.JTRoute.flatDist(root.Position, base), tostring(ctx.allyName), off)
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end
+    M.jtEscortLead = { allyPos = allyPos, exitPos = exitPos, at = now, point = lead }
+    return lead
+end
+
 -- v1.1.60: pick the mission door that leads into the layer where a job curse
 -- waits. Live 12:00 undercity stage 3 "boss": "What They Sealed" is at
 -- (3990,-48,3792) in the guild room (Y≈-48), while the character on the
@@ -9267,8 +9501,29 @@ function FN.JTRoute.spotBlocked(pos, ch, half)
     op.FilterDescendantsInstances = { ch }
     local h = tonumber(half) or 0.45
     local box = CFrame.new(pos + Vector3.new(0, 1.0, 0))
+    -- v1.2.11: GetPartBoundsInBox is AABB-based and the forest terrain/cliff parts
+    -- are huge (GroundMesh chunks 74×21×80; Rim parts up to 125×233×378; Surface
+    -- Baseplates 523×1×391). Standing on the forest floor therefore flagged the
+    -- char "inside geometry" almost everywhere (live 16:33-16:38 esc_forest:
+    -- "character was inside geometry — tweening out of it" / "could not tween out
+    -- of geometry" every few seconds while the char walked normally on the
+    -- ground) and every tween was abandoned for slow Humanoid walking. Ignore:
+    --  * parts with a dimension > 90 studs (terrain chunks / cliff walls — walls
+    --    are detected by steerDir's chest rays anyway), and
+    --  * the part the point is actually standing on (walkable normal up, floor
+    --    right under the point). Tree parts (10-23 wide, ≤ 69 tall) are still
+    --    detected, so skipping waypoints inside trees keeps working.
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = { ch }
+    local floorHit = workspace:Raycast(pos + Vector3.new(0, 2.5, 0), Vector3.new(0, -8, 0), rp)
     for _, part in ipairs(workspace:GetPartBoundsInBox(box, Vector3.new(h * 2, 2.0, h * 2), op)) do
-        if part.CanCollide then return true, part end
+        if part.CanCollide then
+            local mx = math.max(part.Size.X, part.Size.Y, part.Size.Z)
+            local isFloor = floorHit and floorHit.Instance == part and floorHit.Normal.Y > 0.7
+                and floorHit.Position.Y <= pos.Y + 0.6
+            if mx <= 90 and not isFloor then return true, part end
+        end
     end
     return false
 end
@@ -9658,7 +9913,15 @@ function FN.JTRoute.walkLeg(goal, stopDist)
         P = nil
     end
     -- v1.1.97: the background tween chain finished the route — report arrival.
-    if type(P) == "table" and P.arrived and P.goal and FN.JTRoute.flatDist(P.goal, goal) <= 4.0 then
+    -- v1.2.12: also require the CHAR to be at the goal. PathfindingService
+    -- sometimes returns a Success path that stops short of the target (live
+    -- 16:41 esc_forest: the moving exit marker at (172,256,6509) got a 2-waypoint
+    -- path ending at (179,254,6501), 11 studs short); reaching the last waypoint
+    -- set P.arrived and the old check called it "arrived" although the char was
+    -- still 11 studs away — the hub idled at "walking to The entrance (exit)
+    -- 11 studs" while the ally waited beside it.
+    if type(P) == "table" and P.arrived and P.goal and FN.JTRoute.flatDist(P.goal, goal) <= 4.0
+        and FN.JTRoute.flatDist(cur, goal) <= stopDist + 1.0 then
         M.jtPath = nil
         if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
         return "arrived"
@@ -9817,6 +10080,20 @@ function FN.JTRoute.walkLeg(goal, stopDist)
     end
     if not wp then wp = P.wps[#P.wps]; P.index = #P.wps end
     if P.index >= #P.wps and FN.JTRoute.flatDist(cur, wp.Position) <= 2.5 then
+        -- v1.2.12: only "arrived" when the path actually ends at the goal (or the
+        -- char is already within the stop distance). A navmesh path that stops
+        -- short of the target must hand the last stretch to the caller (legacy
+        -- travel follower / direct stepping) instead of idling here.
+        if FN.JTRoute.flatDist(wp.Position, goal) > 4.5 and FN.JTRoute.flatDist(cur, goal) > stopDist + 1.0 then
+            M.jtPath = nil
+            M.jtShortPathAt = now
+            if now - (M.jtShortLogAt or 0) > 5 then
+                M.jtShortLogAt = now
+                log("Jujutsu Tech route: navmesh path ended %.0f studs short of the target — walking the last stretch directly",
+                    FN.JTRoute.flatDist(cur, goal))
+            end
+            return "no-path"
+        end
         M.jtPath = nil
         if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
         return "arrived"
@@ -10087,13 +10364,16 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
     -- without a usable navmesh return no-path immediately; walk() then sets
     -- jtNoNav and hands movement back to the legacy CFrame follower.
     if M.jtNoNav == true and via == nil and not sewerJob then
-        -- v1.2.10: retry the navmesh when the tracked target is on ANOTHER level —
-        -- the char may have moved since, and the level-anchor route kicks in
-        -- (before this, jtNoNav stayed true and the legacy follower tweened into
-        -- the cliff forever). At most once per 2.5 s so failed path computes are
-        -- not run every tick.
+        -- v1.2.10: retry the navmesh after jtNoNav instead of staying on the legacy
+        -- follower forever (before this, a single no-path left jtNoNav=true and the
+        -- follower tweened into the cliff). The char has usually moved by now — on
+        -- another level the level-anchor route kicks in; on the same level (v1.2.12)
+        -- a navmesh path that stopped short of the target is retried every 4 s so
+        -- the walker takes over again once the char is back on the navmesh.
         local ty = tracked and tracked.at and tracked.at.Y or nil
-        if not (ty and root and math.abs(root.Position.Y - ty) > 18 and now - (M.jtNoNavRetryAt or 0) > 2.5) then
+        local otherLevel = ty and root and math.abs(root.Position.Y - ty) > 18
+        local waited = now - (M.jtNoNavRetryAt or 0)
+        if not ((otherLevel and waited > 2.5) or waited > 4.0) then
             return false
         end
         M.jtNoNavRetryAt = now
@@ -10208,15 +10488,20 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
         elseif pFlat <= 3.2 then
             w = "arrived"
         else
-            -- v1.1.56: non-sewer maps have no usable navmesh (live 11:48
-            -- undercity "PlazaGuild" → PathfindingService no-path; the follower
-            -- held the lock logging "trying to recover" for minutes). CFrame-step
-            -- to the door like the legacy follower, then fire its prompt.
-            M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (CFrame, %.0f studs)",
+            -- v1.2.14: non-sewer doors can be on a navmesh map (forest CliffFoot:
+            -- 57 wps from the Court; live 16:48). Try the obstacle-aware walker
+            -- first; only fall back to the old straight CFrame steps when there
+            -- is no navmesh (undercity, live 11:48 "PlazaGuild" no-path).
+            M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (%.0f studs)",
                 id, phase, tostring(via.Name), tostring(via.Object), pFlat)
-                    stepToward(via.At, 2.6, "jtphone", { face = false, step = 24, delay = 0.06, tween = true, tweenSpeed = 170 })
-            State.moveLock = { owner = "jtphone", expires = now + 1.2 }
-            w = "walking"
+            w = FN.JTRoute.walkLeg(via.At, 3.2)
+            if w == "no-path" or w == "no-character" then
+                M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (CFrame, %.0f studs)",
+                    id, phase, tostring(via.Name), tostring(via.Object), pFlat)
+                stepToward(via.At, 2.6, "jtphone", { face = false, step = 24, delay = 0.06, tween = true, tweenSpeed = 170 })
+                State.moveLock = { owner = "jtphone", expires = now + 1.2 }
+                w = "walking"
+            end
         end
         if w == "arrived" then
             prompt, part = FN.JTRoute.viaPrompt(via)
@@ -10553,7 +10838,11 @@ local function jtPhoneThink(now, callState)
                     if escortCtx.allyPos then
                         local ad = (escortCtx.allyPos - escortCtx.exitPos).Magnitude
                         if ad > 34 then
-                            leadAt = escortCtx.allyPos + (escortCtx.exitPos - escortCtx.allyPos).Unit * 14
+                            -- v1.2.13: only lead to a point the char can actually
+                            -- reach (fans around the ally when the straight lead
+                            -- is behind a rock — live 16:43 esc_forest).
+                            leadAt = FN.JTRoute.escortLeadPoint(escortCtx, now)
+                                or (escortCtx.allyPos + (escortCtx.exitPos - escortCtx.allyPos).Unit * 14)
                         end
                     end
                     tracked = { kind = "exit", name = escortCtx.exitName, at = leadAt }
@@ -10571,6 +10860,21 @@ local function jtPhoneThink(now, callState)
                 end
             end
             local via, route = FN.JTRoute.via(mm)
+            -- v1.2.14: escorts whose exit is on ANOTHER level (forest: "The entrance"
+            -- at (-540,439,6950) in the ruins while the party walks the Hollow at
+            -- y≈270-280). The game's route hint has no via for escort pins (tracked
+            -- pin is the ally), so pick the level-change door prompt ourselves —
+            -- only when the party is together (ally within 48 studs) so the climb
+            -- does not abandon the ally. Forest: CliffFoot "Climb up → The old
+            -- ruins" at (-220,270,6440), 57-waypoint navmesh walk from the Court.
+            if via == nil and escortCtx and escortCtx.exitPos then
+                local _, rLv = getChar()
+                if rLv and escortCtx.allyDist and escortCtx.allyDist <= 48
+                    and math.abs(rLv.Position.Y - escortCtx.exitPos.Y) > 18 then
+                    local lv = FN.JTRoute.levelViaFor(rLv.Position, escortCtx.exitPos)
+                    if lv then via = lv end
+                end
+            end
             local key = string.format("%s|%s|%s|%s|%s", id, tostring(mm.stage), tostring(mm.phase),
                 tostring(tracked and (tracked.name or tracked.kind) or "none"), tostring(via and via.Name or ""))
             if State.mission.jtKey ~= key then
@@ -10617,7 +10921,13 @@ local function jtPhoneThink(now, callState)
             local phaseLow = string.lower(tostring(mm.phase or ""))
             local pinKey = string.format("%s|%s|%s|%s", tostring(id), tostring(mm.stage), tostring(mm.phase),
                 tostring(tracked and tracked.name or ""))
-            if tpos and State.mission.jtPinHuntKey == pinKey then
+            -- v1.2.11: never run the pin-stuck watchdog during an escort — the
+            -- "pin" is the game's moving next-marker (The entrance) and the char
+            -- waits at it at the ALLY's pace (or is helping him up). Live 16:38:33
+            -- esc_forest: "idle at pin The entrance for 22s — going for the job's
+            -- own curse 20521890… at (424,257,6523)" — 200 studs back, abandoning
+            -- Kaito Ueno (15 HP) and the escort.
+            if tpos and not escortCtx and State.mission.jtPinHuntKey == pinKey then
                 local fbP, fbPPos, fbPName = FN.JTRoute.stageCurse(id, tonumber(mm.stage) or 0)
                 if fbP and fbPPos then
                     tracked = { kind = "jobcurse", name = fbPName or "job curse", at = fbPPos }
@@ -10634,7 +10944,7 @@ local function jtPhoneThink(now, callState)
                     State.mission.jtPinHuntKey = nil
                 end
             end
-            if tpos and State.mission.jtPinHuntKey ~= pinKey and (phaseLow == "investigate" or phaseLow == "hunt") then
+            if tpos and not escortCtx and State.mission.jtPinHuntKey ~= pinKey and (phaseLow == "investigate" or phaseLow == "hunt") then
                 local _, r0 = getChar()
                 local atPin = r0 and FN.JTRoute.flatDist(r0.Position, tpos) <= 9.0
                 -- v1.1.95: do NOT abandon a live search pin while fighting there.
@@ -10675,7 +10985,7 @@ local function jtPhoneThink(now, callState)
                         end
                     end
                 end
-            elseif not tpos then
+            elseif not tpos or escortCtx then
                 State.mission.jtAtPinSince = nil
             end
             if not tpos then
