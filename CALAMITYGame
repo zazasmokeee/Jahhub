@@ -1100,6 +1100,16 @@
 --   and walked back and forth without reaching either. stageCurse() now sticks
 --   to the chosen stage curse until it dies, leaves the mission, changes stage,
 --   or 25 s elapse. Also helps multi-curse stages in body_sewer/undercity.
+--
+-- v1.1.91 (2027-01-01 ~15:08 ET) — user: "its just going in circles around the
+--   monsters or whatever". Root cause: behind-attach recomputed the point
+--   "BackAttachDistance behind the target's CURRENT LookVector" every tick.
+--   Enemies turn to face the player, so the goal swung around the monster and
+--   the 30 ms sticky hold / farm steps chased it in circles. behindDirFor() now
+--   locks the behind direction once per target (until the target changes) for
+--   both the sticky hold and the farm approach; the attack check still reads
+--   the target's current facing, and when the enemy keeps facing us the hub
+--   accepts the current side after 1.2 s instead of orbiting forever.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1112,7 +1122,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.90"
+local APP_VERSION = "1.1.91"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -6593,22 +6603,42 @@ local selectMissionAutoTarget = nil
 -- while Auto-Dodge is escaping a red zone or a dodge is pending.
 -- ────────────────────────────────────────────────────────────────────────────
 
+-- v1.1.91: lock the "behind" offset direction for a target. Enemies turn to
+-- face the player; recomputing the point behind the target's CURRENT LookVector
+-- every 30 ms swung the goal around the monster and dragged the character in
+-- circles ("its just going in circles around the monsters"). The direction is
+-- captured once per target and reused until the target changes.
+local function behindDirFor(target, now)
+    local A = State.attach
+    if A and A.behindFor == target and A.behindDir then
+        return A.behindDir
+    end
+    local hrp = target:FindFirstChild("HumanoidRootPart")
+    local lv = hrp and hrp.CFrame.LookVector or nil
+    if not lv then
+        local okp, pivot = pcall(function() return target:GetPivot().LookVector end)
+        lv = okp and pivot or Vector3.new(1, 0, 0)
+    end
+    local fx, fz = lv.X, lv.Z
+    local fm = math.sqrt(fx * fx + fz * fz)
+    if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
+    local dir = Vector3.new(-fx, 0, -fz)
+    if A then
+        A.behindFor = target
+        A.behindDir = dir
+        A.behindDirAt = now
+    end
+    return dir
+end
+
 local function attachGoal(mode, target, tpos)
     if mode == "above" then
         local up = clampf(tonumber(CONFIG.AboveAttachDistance) or 8.0, 5.0, 16.0)
         return Vector3.new(tpos.X, tpos.Y + up, tpos.Z)
     elseif mode == "behind" then
-        local hrp = target:FindFirstChild("HumanoidRootPart")
-        local lv = hrp and hrp.CFrame.LookVector or nil
-        if not lv then
-            local okp, pivot = pcall(function() return target:GetPivot().LookVector end)
-            lv = okp and pivot or Vector3.new(1, 0, 0)
-        end
-    local fx, fz = lv.X, lv.Z
-    local fm = math.sqrt(fx * fx + fz * fz)
-    if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
-    local back = clampf(tonumber(CONFIG.BackAttachDistance) or 3.2, 1.0, 12.0)
-    return Vector3.new(tpos.X - fx * back, tpos.Y, tpos.Z - fz * back)
+        local dir = behindDirFor(target, os.clock())
+        local back = clampf(tonumber(CONFIG.BackAttachDistance) or 3.2, 1.0, 12.0)
+        return Vector3.new(tpos.X + dir.X * back, tpos.Y, tpos.Z + dir.Z * back)
     end
     return nil
 end
@@ -6879,21 +6909,27 @@ local function farmLoop()
                     local goal, goalStop = pos, engage
                     local attackOK = dist ~= nil and dist <= engage
                     if posMode == "behind" and pos then
+                        -- v1.1.91: approach/attack the LOCKED flank point from
+                        -- behindDirFor() so the goal doesn't swing around a
+                        -- turning target (no more orbiting in circles). The
+                        -- "behind"/"facing us" checks still use the target's
+                        -- current facing: if it keeps facing us we accept the
+                        -- current side after 1.2 s instead of orbiting forever.
+                        local dir = behindDirFor(target, now)
+                        local back = clampf(tonumber(CONFIG.BackAttachDistance) or 3.2, 1.0, 12.0)
+                        goal = Vector3.new(pos.X + dir.X * back, pos.Y, pos.Z + dir.Z * back)
+                        goalStop = 2.0
                         local hrp = target:FindFirstChild("HumanoidRootPart")
                         local lv = hrp and hrp.CFrame.LookVector or target:GetPivot().LookVector
         local fx, fz = lv.X, lv.Z
         local fm = math.sqrt(fx * fx + fz * fz)
         if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
-        local back = clampf(tonumber(CONFIG.BackAttachDistance) or 3.2, 1.0, 12.0)
-        goal = Vector3.new(pos.X - fx * back, pos.Y, pos.Z - fz * back)
-        goalStop = 2.0
         local gd = (root.Position - goal).Magnitude
-        local behind = ((root.Position.X - pos.X) * fx + (root.Position.Z - pos.Z) * fz) < -0.5
-        -- v1.1.89: down from 3.5 s and a slightly looser behind radius; the
-        -- sticky hold now snaps behind from farther out, so attacks should start
-        -- as soon as the character is behind instead of after a long approach.
-        local fallback = (now - (State.farm.positionSince or now)) > 2.0
-        attackOK = (((gd <= 3.2 and behind) or fallback) and (dist or 99) <= math.max(11, back + 3.0))
+        local facingDot = (root.Position.X - pos.X) * fx + (root.Position.Z - pos.Z) * fz
+        local behindNow = facingDot < -0.5
+        local facingUs = facingDot > 1.0
+        local fallback = (now - (State.farm.positionSince or now)) > (facingUs and 1.2 or 2.0)
+        attackOK = (((gd <= 3.2 and behindNow) or fallback) and (dist or 99) <= math.max(11, back + 3.0))
         elseif posMode == "above" and pos then
             local up = clampf(tonumber(CONFIG.AboveAttachDistance) or 8.0, 5.0, 16.0)
             goal = Vector3.new(pos.X, pos.Y + up, pos.Z)
