@@ -1292,6 +1292,36 @@
 --   Auto-Farm and Mission-Auto-Fight are OFF, the ring step no longer orbits —
 --   the hub holds still and logs/status why it isn't attacking (enable one of
 --   the two toggles to attack/attach).
+--
+-- v1.2.6 (2027-01-01 ~16:15 ET) — live sewer job: "hunting the job's own curse
+--   Fly Head / Fuse-Eater / Pressure / Fly Head" alternated every ~2 s and the
+--   hub bounced between stage-1 curses. Cause: the v1.1.95 line that cleared
+--   State.mission.jtStageCurse on every jtKey change — and jtKey includes the
+--   tracked curse name, so each stageCurse pick changed the key → cleared the
+--   sticky → stageCurse re-picked the nearest → new key → cleared again.
+--   Fix: the sticky stage curse is only cleared when the STAGE changes
+--   (jtStickyStage); stageCurse also keeps the same curse after the 25 s window
+--   while the character is within 80 studs of it. The stickiness still expires
+--   for far-away curses so the pin watchdog can switch to a legitimately closer
+--   stage curse.
+--
+-- v1.2.7 (2027-01-01 ~16:18 ET) — user: "it keeps falling taking damage then
+--   attacking the next one fix it make it so when it kills one it goes right to
+--   the next". Root cause: the overhead ("above") attach released the
+--   character the instant a target was downed or died and let gravity drop it
+--   from ~8+ studs up (live sewer boss "the Deep Main" at 16:14:49: the char fell
+--   from Y=32 to Y=4 after the kill), then it re-attached to the next curse.
+--   attachLoop now:
+--   * remembers the glued spot (A.holdPos) and the release time (A.holdUntil);
+--   * on target loss (kill) holds the last glued spot for up to 0.9 s while
+--     farmLoop picks the next curse, then glides down to the floor instead of
+--     dropping; when the next target is picked the normal glue/step takes over;
+--   * when the target goes down (Grip/Execute) glides down to ~3 studs above
+--     the downed curse and hovers there (instead of free-falling) — once the
+--     game's own grip runs (Gripped=true) the animation controls the character;
+--   * while channelling a heal, hovers at the last glued spot so the fall can't
+--     interrupt the channel;
+--   * clears the hold on dodge / carry / far-target / player-downed.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1304,7 +1334,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.5"
+local APP_VERSION = "1.2.7"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -6945,6 +6975,17 @@ local function attachLoop()
             A.active = false
             A.paused = playerDowned and "player-downed" or "healing"
             A.target = nil
+            -- v1.2.7: while channelling a heal, hover at the last glued spot so the
+            -- character doesn't fall off its overhead position and interrupt the
+            -- channel (the old code released the hold and let gravity take over).
+            if not playerDowned and mode == "above" and A.holdPos then
+                root.Anchored = false
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = root.CFrame - root.CFrame.Position + A.holdPos
+                A.holdUntil = now + 2.5
+            else
+                A.holdPos = nil
+            end
             continue
         end
         -- v1.1.85: no sticky attack positioning while carrying a mission body
@@ -6953,6 +6994,7 @@ local function attachLoop()
             A.active = false
             A.paused = "carrying"
             A.target = nil
+            A.holdPos = nil
             continue
         end
         local D, R = State.dodge, State.ritual
@@ -6986,6 +7028,20 @@ local function attachLoop()
             A.active = false
             A.paused = playerGripped and "gripped" or "downed"
             A.target = nil
+            -- v1.2.7: user: "it keeps falling taking damage then attacking the next
+            -- one — make it so when it kills one it goes right to the next". Do not
+            -- free-fall off the target when it goes down: glide the character down to
+            -- ~3 studs above the downed curse and hover there while the Grip/Execute
+            -- loop works. Once the game's own grip runs (Gripped=true) leave the
+            -- character to the animation.
+            if mode == "above" and not playerGripped and tpos then
+                local hy = math.max(tpos.Y + 3.0, root.Position.Y - 3.0)
+                root.Anchored = false
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.CFrame = root.CFrame - root.CFrame.Position + Vector3.new(root.Position.X, hy, root.Position.Z)
+            elseif playerGripped then
+                A.holdPos = nil
+            end
             continue
         end
     end
@@ -7015,12 +7071,39 @@ local function attachLoop()
             -- above Nue), making the still-running M1 stream hit forward.
             if mode == "above" and tpos then facePositionPitched(tpos) end
             A.target = nil
+            A.holdPos = nil
             continue
         end
         A.paused = ""
         if not target or not tpos then
             A.active = false
             A.target = nil
+            -- v1.2.7: hold the last glued spot for a short grace while the next
+            -- target is selected (farmLoop picks the next curse within ~0.1 s), then
+            -- glide down to the floor instead of dropping like a stone.
+            if mode == "above" and A.holdPos then
+                if now < (A.holdUntil or 0) then
+                    root.Anchored = false
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.CFrame = root.CFrame - root.CFrame.Position + A.holdPos
+                    A.paused = "switching"
+                else
+                    local rp = RaycastParams.new()
+                    rp.FilterType = Enum.RaycastFilterType.Exclude
+                    rp.FilterDescendantsInstances = { LocalPlayer.Character }
+                    local floorHit = workspace:Raycast(root.Position, Vector3.new(0, -40, 0), rp)
+                    local gy = floorHit and (floorHit.Position.Y + 3.0) or nil
+                    local ny = root.Position.Y - 3.0
+                    if gy and ny < gy then ny = gy end
+                    root.Anchored = false
+                    root.AssemblyLinearVelocity = Vector3.zero
+                    root.CFrame = root.CFrame - root.CFrame.Position + Vector3.new(root.Position.X, ny, root.Position.Z)
+                    if gy and ny <= gy + 0.2 then
+                        A.holdPos = nil
+                        A.holdUntil = nil
+                    end
+                end
+            end
             continue
         end
         local goal = attachGoal(mode, target, tpos)
@@ -7048,9 +7131,14 @@ local function attachLoop()
             A.active = true
             A.target = target
             A.mode = mode
+            -- v1.2.7: remember the glued spot so a release (kill / downed / heal)
+            -- can hold or glide down from here instead of free-falling.
+            A.holdPos = root.Position
+            A.holdUntil = now + 0.9
         else
             A.active = false
             A.target = nil
+            A.holdPos = nil
         end
     end
 end
@@ -8582,9 +8670,14 @@ function FN.JTRoute.stageCurse(job, stage)
         return true
     end
     if C and C.job == tostring(job) and tonumber(C.stage or 0) == (tonumber(stage) or 0)
-        and (now - (C.since or 0)) < 25 and stillValid(C.target) then
+        and stillValid(C.target) then
         local pos = entityPos(C.target)
-        if pos then
+        -- v1.2.6: also keep the same curse while the character is already near it
+        -- (within 80 studs) even after the 25 s window — re-picking "nearest"
+        -- while standing at/next to it can only switch targets and drag the hub
+        -- away (the sewer hunt flip-flopped through Fly Head/Fuse-Eater/Pressure).
+        local nearEnough = root and pos and (pos - root.Position).Magnitude <= 80
+        if pos and ((now - (C.since or 0)) < 25 or nearEnough) then
             State.mission.jtLastCursePos = pos
             State.mission.jtLastCurseName = C.name
             State.mission.jtLastCurseStage = tonumber(stage) or 0
@@ -10092,10 +10185,21 @@ local function jtPhoneThink(now, callState)
                 State.mission.jtAtPinSince = nil
                 State.mission.jtPinHuntKey = nil
                 State.mission.jtNoNav = nil
-                -- v1.1.95: a new stage/pin means the old sticky stage-curse pick
-                -- (possibly a far-away leftover from the pin watchdog) must not
-                -- hijack the no-pin fallback — re-pick the nearest stage curse.
-                State.mission.jtStageCurse = nil
+                -- v1.2.6: only clear the sticky stage curse when the STAGE changes.
+                -- v1.1.95 cleared it on every key change, and the key includes the
+                -- tracked curse name — so in a no-pin hunt the moment stageCurse
+                -- picked a target, the new name changed the key → cleared the
+                -- sticky → stageCurse re-picked the nearest → new key → cleared
+                -- again: "hunting Fly Head / Fuse-Eater / Pressure / Fly Head"
+                -- every ~2 s (live 16:12:57–16:13:05 sewer), with the hub bouncing
+                -- between curses instead of killing one. Keep the sticky target
+                -- for the same stage (stageCurse itself still expires it after
+                -- 25 s unless the character is within 80 studs of it).
+                local stageNow = tonumber(mm.stage) or 0
+                if State.mission.jtStickyStage ~= stageNow then
+                    State.mission.jtStickyStage = stageNow
+                    State.mission.jtStageCurse = nil
+                end
                 if via then
                     State.mission.jtWalkMode = id
                     State.mission.jtDoorAt = 0
