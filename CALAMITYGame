@@ -901,6 +901,16 @@
 --   way DOWN into the hollow, not back up; walkLeg now retries a failed forward
 --   path as the reversed path (exit → current), which yields the walkable route
 --   back to the entrance.
+--
+-- v1.1.69 (2027-01-01 ~12:55 ET) — live 12:45: Auto-Heal kept logging "First
+--   aid kit not consumed" and HP still fell. Decompiled QuickUse/Inventory:
+--   UseItem starts a CHANNEL ("PATCHING UP", Channel attribute kind|elapsed|total;
+--   "A hit stops it"); the item is consumed only when the channel completes. The
+--   old 0.5 s bag check restarted the item each retry and cancelled the channel.
+--   Auto-Heal now records a pending heal when UseItem returns true, watches
+--   LocalPlayer "Channel", holds Auto-Farm/attach still until the channel ends,
+--   then counts the item as used only if the bag count fell or HP rose. Server
+--   refusals (down/fight/cooldown) are handled as not applied and rate-limited.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -913,7 +923,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.68"
+local APP_VERSION = "1.1.69"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1760,7 +1770,7 @@ local State = {
     },
     -- v1.1.11: sticky "Above"/"Behind" attack-position hold state.
     attach = { active = false, mode = "", target = nil, targetName = "", count = 0, paused = "", faceYaw = nil },
-    heal = { status = "Off", uses = 0, lastItem = "", lastAt = 0, lastResult = "", lastFailLogAt = 0 },
+    heal = { status = "Off", uses = 0, lastItem = "", lastAt = 0, lastResult = "", lastFailLogAt = 0, pending = nil },
     pickup = {
         count = 0,
         lastPrompt = "",
@@ -12915,6 +12925,56 @@ function FN.healLoop()
             local ch, root, hum = getChar()
             local hp = hum and hum.Health or 0
             local maxHP = hum and hum.MaxHealth or 100
+            -- v1.1.69: healing consumables run a server CHANNEL
+            -- (LocalPlayer.Channel = "kind|elapsed|total"); the item is consumed
+            -- only when that channel finishes. Track it so we never restart the
+            -- item mid-channel (which cancelled the heal every 0.5 s).
+            local chAttr = LocalPlayer:GetAttribute("Channel")
+            local chKind, chT, chTot = nil, 0, 0
+            if type(chAttr) == "string" then
+                local k, a, b = string.match(chAttr, "^([^|]+)|([%d%.%-]+)|([%d%.]+)$")
+                if k then chKind, chT, chTot = k, tonumber(a) or 0, tonumber(b) or 0 end
+            end
+            if H.pending then
+                if chKind then
+                    H.lastResult = "channeling"
+                    H.status = string.format("Channeling %s — %d/%d (stay still; a hit interrupts)", tostring(H.pending.name), math.floor(chT), math.floor(chTot))
+                    State.farm.healPauseUntil = os.clock() + 0.8
+                    task.wait(0.25)
+                    continue
+                end
+                local invP = LocalPlayer:FindFirstChild("Inventory")
+                local afterCount = tonumber(invP and invP:GetAttribute(H.pending.id)) or 0
+                local consumed = afterCount < (tonumber(H.pending.count) or 0)
+                local healed = hum and hum.Health > (H.pending.hp or 0) + 0.5
+                if consumed or healed then
+                    H.uses = (H.uses or 0) + 1
+                    H.lastResult = "used"
+                    H.itemReadyAt = H.itemReadyAt or {}
+                    H.itemReadyAt[H.pending.id] = os.clock() + clampf(H.pending.cooldown or 2, 1, 30)
+                    H.status = string.format("Used %s (channel finished) — HP %d→%d", tostring(H.pending.name), math.floor(H.pending.hp or 0), math.floor(hum and hum.Health or 0))
+                    log("Auto-heal: %s finished channeling — used at %d/%d HP (now %d/%d, %d left)", tostring(H.pending.name), math.floor(H.pending.hp or 0), math.floor(maxHP), math.floor(hum and hum.Health or 0), math.floor(maxHP), afterCount)
+                else
+                    H.lastResult = "interrupted"
+                    H.status = string.format("%s channel was interrupted (HP %d→%d) — will retry", tostring(H.pending.name), math.floor(H.pending.hp or 0), math.floor(hum and hum.Health or 0))
+                    if os.clock() - (H.lastFailLogAt or 0) >= 3.0 then
+                        H.lastFailLogAt = os.clock()
+                        log("Auto-heal: %s channel interrupted before finishing (HP %d→%d) — will retry", tostring(H.pending.name), math.floor(H.pending.hp or 0), math.floor(hum and hum.Health or 0))
+                    end
+                end
+                H.pending = nil
+                H.lastAt = os.clock()
+                task.wait(0.2)
+                continue
+            end
+            if chKind then
+                -- A heal channel started outside this loop (manual/quick-use): do
+                -- not stack another item; hold attacks while it runs.
+                H.status = string.format("Channeling %s — %d/%d (Auto-Heal waiting)", tostring(chKind), math.floor(chT), math.floor(chTot))
+                State.farm.healPauseUntil = os.clock() + 0.8
+                task.wait(0.25)
+                continue
+            end
             if not (ch and root and hum) or hp <= 0 then
                 H.status = "Waiting for character"
             elseif hp > CONFIG.AutoHealHP then
@@ -12996,40 +13056,27 @@ function FN.healLoop()
                         task.wait(0.12)
                         local okI, used, why = pcall(function() return rem:InvokeServer(best.id, nil) end)
                         if okI and used == true then
-                            -- v1.1.5: live 05:58 the old loop trusted InvokeServer's truthy return while
-                            -- the character was downed: the First aid kit stayed in the bag and HP never
-                            -- rose, yet every retry logged "used" (uses reached 10 with 4 real items).
-                            -- Verify the item actually left the bag (or HP rose) before counting it.
-                            task.wait(0.5)
-                            local inv2 = LocalPlayer:FindFirstChild("Inventory")
-                            local afterCount = tonumber(inv2 and inv2:GetAttribute(best.id)) or 0
-                            local _, _, hum2 = getChar()
-                            local hpAfter = hum2 and hum2.Health or hp
-                            local consumed = afterCount < (tonumber(best.count) or 0)
-                            if consumed or hpAfter > hp + 0.5 then
-                                H.uses = (H.uses or 0) + 1
-                                H.lastResult = "used"
-                                H.itemReadyAt = H.itemReadyAt or {}
-                                H.itemReadyAt[best.id] = os.clock() + clampf(best.cooldown, 1, 30)
-                                H.status = string.format("Used %s at %d/%d HP (heals %d%%)", best.name, math.floor(hp), math.floor(maxHP), math.floor(best.heal * 100 + 0.5))
-                                log("Auto-heal: used %s at %d/%d HP", best.name, math.floor(hp), math.floor(maxHP))
-                            else
-                                H.lastResult = "not consumed (item still in bag)"
-                                H.status = string.format("Heal not consumed (%s stayed in bag; HP %d→%d) — will retry", tostring(best.name), math.floor(hp), math.floor(hpAfter))
-                                -- v1.1.67: put the failed item on a short cooldown so
-                                -- the next attempt tries a different consumable, and
-                                -- rate-limit the failure log.
-                                H.itemReadyAt = H.itemReadyAt or {}
-                                H.itemReadyAt[best.id] = os.clock() + 1.5
-                                H.lastAt = os.clock() - 0.5
-                                if os.clock() - (H.lastFailLogAt or 0) >= 3.0 then
-                                    H.lastFailLogAt = os.clock()
-                                    log("Auto-heal: %s not consumed (HP %d→%d) — not counting as a use", tostring(best.name), math.floor(hp), math.floor(hpAfter))
-                                end
-                            end
+                            -- v1.1.69: true means the CHANNEL started, not that the
+                            -- item was consumed. Record it as pending; the top of the
+                            -- loop watches LocalPlayer.Channel and resolves it after the
+                            -- channel finishes (bag count fell or HP rose).
+                            H.pending = {
+                                id = best.id, name = best.name, count = best.count,
+                                hp = hp, cooldown = best.cooldown, heal = best.heal,
+                                startedAt = os.clock(),
+                            }
+                            H.lastResult = "channeling"
+                            H.status = string.format("Started %s at %d/%d HP — healing channel in progress (stay still; a hit interrupts)", best.name, math.floor(hp), math.floor(maxHP))
+                            log("Auto-heal: started %s at %d/%d HP — waiting for the healing channel to finish", best.name, math.floor(hp), math.floor(maxHP))
                         else
-                            H.lastResult = tostring(why or (okI and "refused" or used))
-                            H.status = string.format("Heal not applied (%s) with %s — will retry", tostring(H.lastResult), best.name)
+                            local reason = tostring(why or (okI and "refused" or used))
+                            H.lastResult = reason
+                            H.status = string.format("Heal not applied (%s) with %s — will retry", reason, best.name)
+                            H.lastAt = os.clock() - 0.2
+                            if os.clock() - (H.lastFailLogAt or 0) >= 3.0 then
+                                H.lastFailLogAt = os.clock()
+                                log("Auto-heal: %s not applied (%s) — will retry", tostring(best.name), reason)
+                            end
                         end
                     end
                 end
