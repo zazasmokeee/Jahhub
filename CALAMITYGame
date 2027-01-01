@@ -1110,6 +1110,18 @@
 --   both the sticky hold and the farm approach; the attack check still reads
 --   the target's current facing, and when the enemy keeps facing us the hub
 --   accepts the current side after 1.2 s instead of orbiting forever.
+--
+-- v1.1.92 (2027-01-01 ~15:12 ET) — two live observations after v1.1.91:
+--   * With Auto-Farm OFF (user toggle, 14:56) Auto-Mission never fought
+--     Jujutsu Tech stage curses: farmLoop's getJob() is nil for JT jobs (they
+--     have no UnderworldJob), so selectMissionAutoTarget returned nil and the
+--     character stood ~7 studs from Drift-Eyes taking hits ("back attach is
+--     weird … far") while the hub said "Auto-Mission: no target/threat in
+--     range". The selector now falls back to State.mission.jtStageCurse for JT
+--     jobs, so Auto-Mission fights the current stage curse with Auto-Farm OFF.
+--   * behindDirFor now keeps following the target's true behind side while the
+--     target is NOT facing us (the classic behavior), and only locks the flank
+--     point while the enemy is facing us (orbit prevention).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1122,7 +1134,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.91"
+local APP_VERSION = "1.1.92"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -6610,11 +6622,25 @@ local selectMissionAutoTarget = nil
 -- captured once per target and reused until the target changes.
 local function behindDirFor(target, now)
     local A = State.attach
-    if A and A.behindFor == target and A.behindDir then
-        return A.behindDir
-    end
     local hrp = target:FindFirstChild("HumanoidRootPart")
     local lv = hrp and hrp.CFrame.LookVector or nil
+    if A and A.behindFor == target and A.behindDir and lv and hrp then
+        -- v1.1.92: while the target is NOT facing us, keep following the true
+        -- behind side (the classic behavior the user liked); once it turns to
+        -- face us, hold the locked flank point so the goal cannot swing around
+        -- and drag the character in circles.
+        local _, root = getChar()
+        if root then
+            local dot = (root.Position.X - hrp.Position.X) * lv.X + (root.Position.Z - hrp.Position.Z) * lv.Z
+            if dot > 1.0 then
+                return A.behindDir
+            end
+        else
+            return A.behindDir
+        end
+    elseif A and A.behindFor == target and A.behindDir and not lv then
+        return A.behindDir
+    end
     if not lv then
         local okp, pivot = pcall(function() return target:GetPivot().LookVector end)
         lv = okp and pivot or Vector3.new(1, 0, 0)
@@ -7155,7 +7181,25 @@ end
 -- close curses/job targets during a "put down" row. Targets are recomputed
 -- every 80ms, so someone who runs is followed instead of dropped.
 selectMissionAutoTarget = function(rootPos, job, now)
-    if not (rootPos and job) then return nil end
+    if not rootPos then return nil end
+    -- v1.1.92: Jujutsu Tech jobs have no UnderworldJob attribute, so farmLoop's
+    -- getJob() is nil while a JT job is active. With Auto-Farm OFF (user toggle)
+    -- Auto-Mission's selector was skipped entirely: the character stood next to
+    -- the stage curse (live 15:04 Drift-Eyes, 6.8 studs) taking hits while the
+    -- hub reported "Auto-Mission: no target/threat in range" and never attached.
+    -- Fight the mission worker's current stage curse instead.
+    if not job then
+        local jtId = State.mission.jt and tostring(State.mission.jt.id) or nil
+        local C = State.mission.jtStageCurse
+        if jtId and C and C.target and C.target.Parent and tostring(C.job) == jtId then
+            local hum = C.target:FindFirstChildOfClass("Humanoid")
+            local pos = entityPos(C.target)
+            if hum and hum.Health > 0 and pos then
+                return C.target, pos, hum, tostring(C.name or C.target.Name), (pos - rootPos).Magnitude
+            end
+        end
+        return nil
+    end
     local kind = string.lower(tostring(job.Kind or ""))
     local function pack(model, pos, hum, nameOverride)
         if not (model and pos and hum and hum.Health > 0) then return nil end
