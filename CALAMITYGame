@@ -1190,6 +1190,27 @@
 --   jtphone move lock fresh, runs the horizontal wall/embedded checks before
 --   each segment, detects server rewinds after each tween and cancels itself on
 --   wall/rewind so the Humanoid walks the rest.
+--
+-- v1.1.98 (2027-01-01 ~15:35 ET) — Grade 2 assessment retry. The forest
+--   assessment attempt 1 failed (journal: Assessment for Grade 2, Outcome
+--   Failed, "Pass your assessment" -> "You can try again in 1 min", then
+--   "Clock in, or ask Gojo to send you"). The old 55 s grace after a job let the
+--   hub clock in for a normal job ~30 s before the retry cooldown ended (live
+--   15:31:57 -> body_hospital), delaying the retry. The codex journal listener
+--   now also parses the "road" entry's "Pass your assessment" line:
+--   "try again" -> hold Clock In until the cooldown ends; "clock in" -> Clock In
+--   immediately for the assessment retry. The journal listener is attached even
+--   when Auto-Codex-claim is OFF, and a stale journal is refreshed with "open".
+--
+-- v1.1.99 (2027-01-01 ~15:36 ET) — user: "use tween please its jsut walking"
+--   (live body_hospital: the body delivery to the van logged "wall ahead on the
+--   tween path" and switched the whole route to slow Humanoid walking). The
+--   horizontal wall rays were false positives on door frames/props/level edges.
+--   walkLeg's chain no longer abandons tweening on a wall ray (diagnostic log
+--   only); it only pulls back to the last safe position and walks when the
+--   character is actually embedded in geometry for 4 consecutive checks, or
+--   after 2 server rewinds. jtTravelSegment likewise keeps tweening toward the
+--   goal and only logs wall/cliff rays. Tween stays the primary movement.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1202,7 +1223,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.97"
+local APP_VERSION = "1.1.99"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2035,6 +2056,13 @@ local State = {
         loggedName = "",
         safeLogAt = 0,
     },
+    -- v1.1.98: Grade-assessment road line from the Journal payload (entry
+    -- Id="road", line "Pass your assessment"). Sub is "You can try again in N
+    -- min" while the failed-assessment retry cooldown runs and "Clock in, or ask
+    -- Gojo to send you" once the retry is available. The Clock In logic waits out
+    -- the cooldown (instead of starting another normal job 30 s early) and clocks
+    -- in for the assessment as soon as the retry is ready.
+    grade = { assessSub = "", assessDone = false, assessAt = 0, readyLogged = false, openAt = 0 },
     parry = {
         swings = 0,
         bursts = 0,
@@ -9165,18 +9193,27 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                     P.embeddedTicks = 0
                     P.safePos = r0.Position
                 end
-                if wallAhead or (P.embeddedTicks or 0) >= 2 then
+                -- v1.1.99: the user wants TWEENED movement, not slow Humanoid
+                -- walking ("use tween please its jsut walking"). Navmesh waypoints
+                -- are walkable; a horizontal wall hit is usually a door frame, a
+                -- prop or the character being offset from the navmesh, so keep
+                -- tweening along the route and only note it for diagnostics.
+                -- Only a character genuinely embedded in geometry for several
+                -- checks gets pulled back to the last safe position and walked.
+                if wallAhead and os.clock() - (M.jtWallLogAt or 0) > 12 then
+                    M.jtWallLogAt = os.clock()
+                    log("Jujutsu Tech route: wall/cliff beside the tween path — tweening along the waypoints anyway")
+                end
+                if (P.embeddedTicks or 0) >= 4 then
                     P.cfWalk = false
-                    M.jtTweenBlockedUntil = os.clock() + 12
-                    if (P.embeddedTicks or 0) >= 2 and P.safePos then
+                    M.jtTweenBlockedUntil = os.clock() + 6
+                    if P.safePos then
                         r0.Anchored = false
                         r0.AssemblyLinearVelocity = Vector3.zero
                         r0.CFrame = CFrame.new(P.safePos + Vector3.new(0, 1.2, 0))
                         P.stuck = 0
-                        log("Jujutsu Tech route: character was inside geometry — moved back to the last safe position and walking the waypoints")
-                    else
-                        log("Jujutsu Tech route: wall ahead on the tween path — walking the waypoints with the Humanoid")
                     end
+                    log("Jujutsu Tech route: character was inside geometry — moved back to the last safe position; walking this path with the Humanoid")
                     break
                 end
                 -- Glide along this waypoint segment; the next segment starts the
@@ -9591,23 +9628,13 @@ local function jtTravelSegment(goalFn, stopDist, budget)
                 end
             end
         end
-        if wallAhead then
-            local _, rn2, hn2 = getChar()
-            if rn2 and hn2 then
-                if type(goalFn) == "function" then goal = goalFn() or goal end
-                if typeof(goal) == "Vector3" then hn2:MoveTo(goal) end
-            end
-            last = "wall-walk"
-            if os.clock() - (State.mission.jtWallLogAt or 0) > 3 then
-                State.mission.jtWallLogAt = os.clock()
-                log("Jujutsu Tech travel: wall/cliff ahead — walking with the Humanoid instead of tweening through it")
-            end
-            if startPos then
-                local _, r1 = getChar()
-                if r1 then maxD = math.max(maxD, (r1.Position - startPos).Magnitude) end
-            end
-            task.wait(0.1)
-            continue
+        -- v1.1.99: keep TWEENING toward the goal even when a horizontal wall ray
+        -- fires ("use tween please its jsut walking"). The legacy follower has
+        -- always stepped straight at the pin on these no-navmesh maps; walls here
+        -- are door frames/props/level edges. Log it once for diagnostics only.
+        if wallAhead and os.clock() - (State.mission.jtWallLogAt or 0) > 12 then
+            State.mission.jtWallLogAt = os.clock()
+            log("Jujutsu Tech travel: wall/cliff beside the straight line — tweening toward the goal anyway")
         end
         -- v1.1.95: legacy travel follower steps are tweened now (was CFrame snap).
         local d, reason = stepToward(goal, stopDist or 4.5, "jtphone", { face = false, step = 24, delay = 0.06, tween = true, tweenSpeed = 170 })
@@ -10101,7 +10128,33 @@ local function jtPhoneThink(now, callState)
             or tostring(LocalPlayer:GetAttribute("BountyRung") or "") == "posted"
         if not assessReady and not wantedNow and guideId ~= "vouch" and guideId ~= "vouchwho" and FN.gradeTrialPending() then
             local sinceDone = now - (State.mission.jtDoneAt or 0)
-            if sinceDone < 55 then
+            -- v1.1.98: read the journal's "Pass your assessment" line. After a
+            -- failed assessment it says "You can try again in N min" (a ~10 min
+            -- retry cooldown), then "Clock in, or ask Gojo to send you" when the
+            -- retry is available. The old 55 s grace clocked in for a normal job
+            -- ~30 s before the cooldown ended (live 15:31:57 -> body_hospital),
+            -- delaying the Grade 2 retry; now the hub waits out the cooldown and
+            -- clocks in for the assessment as soon as the retry is ready.
+            local G = State.grade
+            if now - (G.assessAt or 0) > 8 and now - (G.openAt or 0) > 3 then
+                G.openAt = now
+                local jrem = API and API.JournalRemote
+                if jrem then pcall(function() jrem:FireServer("open") end) end
+            end
+            local roadFresh = (now - (G.assessAt or 0)) < 30
+            local roadSub = string.lower(tostring(G.assessSub or ""))
+            local roadReady = roadFresh and G.assessDone ~= true and roadSub:find("clock in", 1, true) ~= nil
+            local roadCooldown = roadFresh and G.assessDone ~= true and roadSub:find("try again", 1, true) ~= nil
+            if roadReady then
+                assessReady = true
+                if not G.readyLogged then
+                    G.readyLogged = true
+                    log("Jujutsu Tech phone: journal says the assessment is ready ('%s') — Clock In for the assessment now", tostring(G.assessSub))
+                end
+            elseif roadCooldown then
+                State.mission.status = string.format("Jujutsu Tech phone: grade assessment on cooldown (%s) — waiting for the retry", tostring(G.assessSub))
+                return true
+            elseif sinceDone < 55 then
                 State.mission.status = string.format("Jujutsu Tech phone: grade assessment pending — waiting %.0fs for the guide's assessment/vouch step",
                     math.max(0, 55 - sinceDone))
                 return true
@@ -13795,16 +13848,36 @@ function FN.setupCodexHooks()
             for _, a in ipairs({ ... }) do
                 if type(a) == "string" and #a > 2 and string.sub(a, 1, 1) == "{" then
                     local okj, d = pcall(function() return HttpService:JSONDecode(a) end)
-                    if okj and type(d) == "table" and type(d.Codex) == "table" then
-                        local cx = d.Codex
-                        C.ready = tonumber(cx.Ready) or 0
-                        C.exp = tonumber(cx.ReadyExp) or 0
-                        C.found = tonumber(cx.Found) or 0
-                        C.total = 0
-                        for _, cat in ipairs(cx.Cats or {}) do
-                            for _ in ipairs(cat.Entries or {}) do C.total = C.total + 1 end
+                    if okj and type(d) == "table" then
+                        if type(d.Codex) == "table" then
+                            local cx = d.Codex
+                            C.ready = tonumber(cx.Ready) or 0
+                            C.exp = tonumber(cx.ReadyExp) or 0
+                            C.found = tonumber(cx.Found) or 0
+                            C.total = 0
+                            for _, cat in ipairs(cx.Cats or {}) do
+                                for _ in ipairs(cat.Entries or {}) do C.total = C.total + 1 end
+                            end
+                            C.dataAt = os.clock()
                         end
-                        C.dataAt = os.clock()
+                        -- v1.1.98: track the "On the way to Grade N" road line so
+                        -- the phone can wait out the failed-assessment retry
+                        -- cooldown and Clock In as soon as the retry is ready.
+                        for _, e in ipairs(d.Entries or {}) do
+                            if type(e) == "table" and tostring(e.Id or "") == "road" then
+                                local G = State.grade
+                                for _, ln in ipairs(e.Lines or {}) do
+                                    if type(ln) == "table" and tostring(ln.Text or "") == "Pass your assessment" then
+                                        local sub = tostring(ln.Sub or "")
+                                        if sub ~= G.assessSub then G.readyLogged = false end
+                                        G.assessSub = sub
+                                        G.assessDone = ln.Done == true
+                                        G.assessAt = os.clock()
+                                    end
+                                end
+                                break
+                            end
+                        end
                     end
                 end
             end
@@ -13819,6 +13892,9 @@ function FN.codexLoop()
     while State.running do
         task.wait(CONFIG.AutoCodexClaim and 1.5 or 2.5)
         local C = State.codex
+        -- v1.1.98: always attach the journal listener (grade road tracking works
+        -- even when Auto-Codex-claim is OFF).
+        if not C.hooked then ensureApi(); FN.setupCodexHooks() end
         if not CONFIG.AutoCodexClaim then
             C.status = "Off"
         else
