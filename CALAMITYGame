@@ -1093,6 +1093,13 @@
 --   * Behind attach: the sticky hold first engages from up to 18 studs (was 8),
 --     behind attackOK radius 2.8→3.2, fallback 3.5→2.0 s, so the character
 --     snaps behind the target and starts attacking faster.
+--
+-- v1.1.90 (2027-01-01 ~15:02 ET) — live 15:00 tundra: two stage curses (the
+--   Burrower and a Fly Head) ~180 studs apart; stageCurse() returned the
+--   nearest every tick, so the hub alternated "hunting the Burrower / Fly Head"
+--   and walked back and forth without reaching either. stageCurse() now sticks
+--   to the chosen stage curse until it dies, leaves the mission, changes stage,
+--   or 25 s elapse. Also helps multi-curse stages in body_sewer/undercity.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1105,7 +1112,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.89"
+local APP_VERSION = "1.1.90"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8201,6 +8208,36 @@ function FN.JTRoute.stageCurse(job, stage)
     local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
     if not ents then return nil end
     local _, root = getChar()
+    local now = os.clock()
+    -- v1.1.90: stick to the same stage curse until it dies (or 25 s pass).
+    -- Live 15:00 tundra: two stage curses (the Burrower and a Fly Head) sat
+    -- ~180 studs apart; picking "nearest" every tick made the hub walk toward
+    -- one and immediately turn back toward the other ("hunting the Burrower"
+    -- / "hunting Fly Head" alternating) without ever reaching either.
+    local C = State.mission and State.mission.jtStageCurse
+    local function stillValid(m)
+        if typeof(m) ~= "Instance" or not m.Parent then return false end
+        local hum = m:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return false end
+        local isFolk = m:GetAttribute("CivilianName") ~= nil or tostring(m:GetAttribute("Faction") or "") == "Civilian"
+        if isFolk then return false end
+        local ms = tonumber(m:GetAttribute("MissionStage"))
+        if stage > 0 and ms ~= nil and ms ~= stage then return false end
+        if tostring(m:GetAttribute("Mission") or "") ~= tostring(job) and not isMissionEnemy(m, LocalPlayer:GetAttribute("MissionWith")) then
+            return false
+        end
+        return true
+    end
+    if C and C.job == tostring(job) and tonumber(C.stage or 0) == (tonumber(stage) or 0)
+        and (now - (C.since or 0)) < 25 and stillValid(C.target) then
+        local pos = entityPos(C.target)
+        if pos then
+            State.mission.jtLastCursePos = pos
+            State.mission.jtLastCurseName = C.name
+            State.mission.jtLastCurseStage = tonumber(stage) or 0
+            return C.target, pos, C.name
+        end
+    end
     local best, bestPos, bestName, bestD = nil, nil, nil, math.huge
     for _, m in ipairs(ents:GetChildren()) do
         if m:IsA("Model") and m ~= LocalPlayer.Character then
@@ -8239,6 +8276,9 @@ function FN.JTRoute.stageCurse(job, stage)
         State.mission.jtLastCursePos = bestPos
         State.mission.jtLastCurseName = bestName
         State.mission.jtLastCurseStage = tonumber(stage) or 0
+        State.mission.jtStageCurse = { job = tostring(job), stage = tonumber(stage) or 0, target = best, name = bestName, since = now }
+    elseif C then
+        State.mission.jtStageCurse = nil
     end
     return best, bestPos, bestName
 end
