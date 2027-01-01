@@ -428,6 +428,18 @@
 --     pitch hold during red-zone dodge pauses is retained.
 --   * Live state at deploy: The Town Square, HP 133/133, Lives 1/3, Lv 25,
 --     exp 7365/14375, 1 Onigiri + 5 Dango. User authorized another ritual try.
+--
+-- v1.1.34 (2026-12-31 ~21:35 ET) — user request: "can you fix auto zenin
+-- ritual not being able to be turned on".
+--   * LastLifeGuard no longer blocks Auto Zen'in ritual. AutoZeninRitual was
+--     removed from LAST_LIFE_OFFENSIVE, ritualLoop no longer refuses to run
+--     while lastLifeActive(), and the boot-restore guard no longer forces a
+--     saved AutoZeninRitual OFF at Lives <= 1. Auto-Farm, Auto-Mission and
+--     Auto-Abilities remain blocked at Lives <= 1.
+--   * UI text updated: LastLifeGuard and AutoZeninRitual descriptions now say
+--     the ritual is allowed at the last life; low-HP ritual stop and AutoHeal
+--     still apply. Its toggle can be enabled at Lives 1 while LastLifeGuard
+--     stays ON.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -440,7 +452,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.33"
+local APP_VERSION = "1.1.34"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1331,11 +1343,15 @@ end
 
 -- v1.1.25 (live 17:21:44 death, Lives 2 -> 1): LastLifeGuard. While the
 -- character has only 1 life left, offensive automation (Auto-Farm, Auto-Mission,
--- Auto-Abilities, Zen'in ritual) is refused — including saved options restored
--- at boot and hotkey toggles — so the last life is not thrown away by accident.
+-- Auto-Abilities) is refused — including saved options restored at boot and
+-- hotkey toggles — so the last life is not thrown away by accident.
 -- Defence (Auto-Block, Auto-Dodge, Auto-Heal) stays available; the player can
 -- turn LastLifeGuard OFF explicitly to override.
-local LAST_LIFE_OFFENSIVE = { AutoFarm = true, AutoMission = true, AutoAbilities = true, AutoZeninRitual = true }
+-- v1.1.34 (user request): Auto Zen'in ritual is deliberately NOT in this list
+-- anymore — it can be enabled at Lives <= 1 while LastLifeGuard stays ON so
+-- the user can tame shikigami on the last life. Low-HP ritual stop/AutoHeal
+-- still apply.
+local LAST_LIFE_OFFENSIVE = { AutoFarm = true, AutoMission = true, AutoAbilities = true }
 local lastLifeBlockNotify = nil
 local function lastLifeActive()
     if CONFIG.LastLifeGuard == false then return false end
@@ -3274,7 +3290,7 @@ local function buildUI()
     })
     registerToggle("LastLifeGuard", Combat, {
         Title = "Last-life guard — block offensive automation at Lives ≤ 1",
-        Desc = "ON by default. While the character has only 1 life left, the hub refuses to enable Auto-Farm, Auto-Mission, Auto-Abilities and the Zen'in ritual (and the boss hunter, which needs Auto-Farm) — on the UI, via hotkeys and even for saved options restored at boot — and logs why. Defence (Auto-Block, Auto-Dodge, Auto-Heal) stays available. Turn this OFF explicitly if you want to risk the last life.",
+        Desc = "ON by default. While the character has only 1 life left, the hub refuses Auto-Farm, Auto-Mission and Auto-Abilities (and the boss hunter, which needs Auto-Farm) — on the UI, via hotkeys and saved-options restore at boot — and logs why. Auto Zen'in ritual is intentionally NOT blocked (v1.1.34), so it can be enabled at the last life. Defence (Auto-Block, Auto-Dodge, Auto-Heal) stays available; low-HP ritual stop and AutoHeal still apply.",
         Value = CONFIG.LastLifeGuard ~= false,
         Callback = function(v) if not State.uiSyncing then setOption("LastLifeGuard", v == true) end end,
     })
@@ -3689,7 +3705,7 @@ local function buildUI()
     State.ui.ritualStatus = Zenin:Paragraph({ Title = "Ritual monitor", Desc = "Off." })
     registerToggle("AutoZeninRitual", Zenin, {
         Title = "Auto Zen'in Ten Shadows ritual",
-        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles.",
+        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles. v1.1.34: allowed at Lives <= 1 even with LastLifeGuard ON — low-HP ritual stop and AutoHeal still apply.",
         Value = CONFIG.AutoZeninRitual == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -8626,7 +8642,9 @@ function FN.ritualLoop()
         -- reposition steps are not delayed by the old 0.22s idle wait.
         task.wait(CONFIG.AutoZeninRitual and (R.active and 0.06 or 0.22) or 0.5)
         local now = os.clock()
-        local enabled = CONFIG.AutoZeninRitual == true and not lastLifeActive()
+        -- v1.1.34: Auto Zen'in ritual is allowed even while LastLifeGuard is
+        -- active (Lives <= 1). The user can now turn it on at the last life.
+        local enabled = CONFIG.AutoZeninRitual == true
         if enabled and not R.lastToggle then
             R.stopUntilReset = false
             R.nextStartAt = 0
@@ -10312,9 +10330,9 @@ local function refreshStatus(force)
         CONFIG.AutoParry and "ON" or "OFF", CONFIG.AutoFarm and "ON" or "OFF", CONFIG.AutoPickup and "ON" or "OFF",
         CONFIG.AutoMission and "ON" or "OFF", (State.hover.active and (State.hover.returning and "RETURNING" or "ON") or "OFF"))
     fieldLines[#fieldLines + 1] = "Low-HP stop: " .. (CONFIG.FarmLowHPStop and ("ON at " .. tostring(CONFIG.FarmLowHP) .. " HP") or "OFF") .. (State.lastPanic ~= "" and ("  •  last stop: " .. State.lastPanic) or "")
-    fieldLines[#fieldLines + 1] = string.format("Last-life guard: %s  •  Lives %s  •  offensive automation %s",
+    fieldLines[#fieldLines + 1] = string.format("Last-life guard: %s  •  Lives %s  •  %s",
         CONFIG.LastLifeGuard ~= false and "ON" or "OFF", tostring(LocalPlayer:GetAttribute("Lives") or "?"),
-        lastLifeActive() and "BLOCKED (defence only)" or "allowed")
+        lastLifeActive() and "Auto-Farm/Mission/Abilities BLOCKED; Zen'in ritual allowed" or "offensive automation allowed")
     fieldLines[#fieldLines + 1] = string.format("Profile: %s  •  Panic safe zone: %s%s",
         CONFIG.ActiveProfile ~= "" and tostring(CONFIG.ActiveProfile) or "none",
         CONFIG.PanicSafeZone and "ON" or "OFF",
@@ -12249,7 +12267,9 @@ local okInit, initErr = pcall(function()
     -- v1.1.25: LastLifeGuard also applies to saved options restored at boot.
     if CONFIG.LastLifeGuard ~= false and lastLifeActive() then
         local blockedBoot = {}
-        for _, k in ipairs({"AutoFarm", "AutoMission", "AutoAbilities", "AutoZeninRitual"}) do
+        -- v1.1.34: AutoZeninRitual is allowed at the last life and is no longer
+        -- forced off when saved options are restored at boot.
+        for _, k in ipairs({"AutoFarm", "AutoMission", "AutoAbilities"}) do
             if CONFIG[k] == true then CONFIG[k] = false; blockedBoot[#blockedBoot + 1] = k end
         end
         if #blockedBoot > 0 then
