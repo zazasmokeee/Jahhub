@@ -769,6 +769,17 @@
 --     When the guide advances to "Clock in for your assessment" (assess), the
 --     normal auto Clock In takes over and runs the assessment. Works even if
 --     AutoGuide is OFF.
+--
+-- v1.1.55 (2027-01-01 ~11:45 ET) — crowd missions ("The crowd", Kind
+--   CrowdFight; live crowd_hospital 11:40-11:42): the hidden curse user is
+--   tagged MissionCrowd=<MissionWith> but has NO Faction and no CurseName
+--   until revealed (one hp=105 NPC among 25 hp=70 Civilians), so isMissionEnemy
+--   used to reject them and Auto-Farm stood idle in "investigate" forever.
+--   A MissionCrowd tag now counts as a mission enemy even while disguised
+--   (CivilianName, Faction="Civilian" and Assessor are still excluded).
+--   Auto-Farm therefore walks to / glues behind the tagged curse user and
+--   attacks, which starts the crowd fight; the revealed CurseUser + civilians
+--   keep the existing safe-target rules.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -781,7 +792,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.54"
+local APP_VERSION = "1.1.55"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1976,15 +1987,23 @@ end
 -- MissionCrowd=<MissionWith> and only gets Faction="CurseUser" once the game
 -- reveals the curse user (disguised crowd members carry no Faction at all, so
 -- they are never selected here — and civilians are explicitly excluded).
+-- v1.1.55: live crowd_hospital showed the MissionCrowd tag is ONLY on the
+-- hidden curse user (Faction nil, hp 105) while the 25 Civilians have no tag
+-- and hp 70. The mission cannot start its fight until that NPC is attacked,
+-- so a MissionCrowd tag now counts as a mission enemy even before the reveal;
+-- real civilians stay excluded (CivilianName / Faction="Civilian").
 local function isMissionEnemy(model, missionWith)
     if typeof(model) ~= "Instance" or not model:IsA("Model") then return false end
     if model:GetAttribute("CivilianName") ~= nil then return false end
-    local faction = model:GetAttribute("Faction")
-    if faction ~= "CurseUser" and model:GetAttribute("CurseUser") ~= true then return false end
+    if model:GetAttribute("Assessor") ~= nil then return false end
     missionWith = missionWith or LocalPlayer:GetAttribute("MissionWith")
     if missionWith == nil then return false end
+    if model:GetAttribute("MissionCrowd") == missionWith then
+        return model:GetAttribute("Faction") ~= "Civilian"
+    end
+    local faction = model:GetAttribute("Faction")
+    if faction ~= "CurseUser" and model:GetAttribute("CurseUser") ~= true then return false end
     return model:GetAttribute("MissionTarget") == missionWith
-        or model:GetAttribute("MissionCrowd") == missionWith
 end
 
 local function isPlayerCharacter(model)
