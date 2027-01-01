@@ -1981,6 +1981,7 @@ local DEFAULT_CONFIG = {
     RitualAutoHotbar = true, -- put the untamed target + tamed shikigami on the hotbar (SetHotbar) when needed
     RitualAutoLearn = true, -- buy the Ten Shadows taming nodes with CursePoints as soon as level/Output allow
     RitualBailPercent = 45, -- leave an active ritual (safe-point evac) at this HP % (0 = never)
+    RitualPausedTogglesJson = "", -- v1.2.22: leveling/guide toggles paused by a taming session (reload-safe)
 
     -- Category 5: travel / ESP / player safety
     WaypointsJson = "{}",
@@ -2198,6 +2199,7 @@ local function loadConfig()
                 elseif k == "MarketBuyItem" then maxLen = 48
                 elseif k == "InvestPriority" then maxLen = 160
                 elseif k == "AutoAbilitySlots" then maxLen = 32
+                elseif k == "RitualPausedTogglesJson" then maxLen = 160
                 elseif k == "AntiAFKKey" then maxLen = 24
                 elseif k == "WebhookUrl" then maxLen = 1024 end
                 CONFIG[k] = tostring(v):sub(1, maxLen)
@@ -13953,6 +13955,10 @@ function FN.ritualResumePausedToggles(reason)
     local R = State.ritual
     local p = R.pausedToggles
     R.pausedToggles = nil
+    if tostring(CONFIG.RitualPausedTogglesJson or "") ~= "" then
+        CONFIG.RitualPausedTogglesJson = ""
+        pcall(saveConfig)
+    end
     if type(p) ~= "table" then return end
     local restored = {}
     for _, key in ipairs(FN.RITUAL_PAUSE_KEYS) do
@@ -13991,6 +13997,10 @@ function FN.ritualBeginSession(now, rootPos)
         end
     end
     log("Auto Zen'in: taming session started — %s", #paused > 0 and ("paused " .. table.concat(paused, ", ")) or "no leveling automation was running")
+    -- Persist the paused list: if the hub is reloaded mid-session, the startup
+    -- recovery in ritualLoop restores these toggles (State is lost on reload).
+    CONFIG.RitualPausedTogglesJson = table.concat(paused, ",")
+    pcall(saveConfig)
     -- Ritual starts are refused in town / safe zones (Jutsu Tech, Town Square,
     -- Kagenuma town), so when the session begins in one, travel to a wild spot
     -- before trying. The travel runs asynchronously; the idle branch waits for
@@ -14969,6 +14979,24 @@ function FN.ritualLoop()
             R.sessionActive = false
             R.sessionStartedAt = nil
             R.sessionTried = nil
+            -- v1.2.22: restore leveling/guide toggles that a previous instance
+            -- paused for a taming session and lost on reload (State is reset).
+            local pj = tostring(CONFIG.RitualPausedTogglesJson or "")
+            if pj ~= "" then
+                local restored = {}
+                for key in string.gmatch(pj, "[^,]+") do
+                    key = trim(key)
+                    if key ~= "" and CONFIG[key] ~= true then
+                        applyToggle(key, true)
+                        restored[#restored + 1] = key
+                    end
+                end
+                CONFIG.RitualPausedTogglesJson = ""
+                pcall(saveConfig)
+                if #restored > 0 then
+                    log("Auto Zen'in: restored automation paused by the previous taming session — %s", table.concat(restored, ", "))
+                end
+            end
         end
         R.lastToggle = enabled
         if not enabled then
