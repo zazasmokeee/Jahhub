@@ -389,6 +389,26 @@
 --   * RitualChain: with it ON, Auto Zen'in ritual continues to the next
 --     untamed Ten Shadows tool after a successful tame (used here to work
 --     through all of the character's shikigami).
+--
+-- v1.1.32 (2026-12-31 ~20:33 ET) — safety follow-up after the v1.1.31 Nue run:
+--   * Auto-Block vs Charge: with Auto-Block ON the ritual pre-charge sat at
+--     CE 0/239 for 9 s at The Snow Pines (20:29:10-20:29:50). Releasing
+--     Auto-Block let CE reach 239/239 in ~4 s. Auto-Block now releases Block
+--     only while State.ritual.phase == "charging" (or Auto-Charge CE is
+--     holding Charge), then re-holds Block for the fight. This means the
+--     ritual no longer requires turning defense off to charge.
+--   * Above attach during dodges: the 20 Hz trace at 20:30:10-26 showed the
+--     attach hold paused for constant red-zone escapes (`active=false`) and
+--     rootLookY reverting to ~0 (flat/forward) while still 8 studs above Nue.
+--     attachLoop now keeps applying facePositionPitched during dodge pauses
+--     (position hold still pauses so it never fights the escape).
+--   * v1.1.31 retry outcome: with Auto-Block turned OFF to allow charging, the
+--     291-HP Nue prime brought HP 133 -> 54; the low-HP stop ended the ritual,
+--     AutoHeal used 5 Miso + 2 Onigiri, and a life was lost at 20:30:57
+--     (Lives 2 -> 1). Character respawned at The Town Square, HP 133/133,
+--     Lives 1/3, Lv 25, exp 7365/14375. No further live ritual was attempted
+--     on the last life; v1.1.32's two changes are deployed but not
+--     live-retested.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -401,7 +421,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.31"
+local APP_VERSION = "1.1.32"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -3074,7 +3094,7 @@ local function buildUI()
     Combat:Section({ Title = "Auto-block", Opened = true })
     registerToggle("AutoParry", Combat, {
         Title = "Auto-Block (hold Block)",
-        Desc = "While ON the hub simply holds the game's Block action down through the real VirtualKeys/Block input path. No parry timing, no Block taps, no delay or calibration. Releases Block when turned OFF, on panic/low-HP stop/life loss or under-map hover.",
+        Desc = "While ON the hub simply holds the game's Block action down through the real VirtualKeys/Block input path. No parry timing, no Block taps, no delay or calibration. Releases Block when turned OFF, on panic/low-HP stop/life loss or under-map hover, and temporarily while a Zen'in ritual (or Auto-charge CE) is charging Cursed Energy — holding Block blocks charging, so it is re-held as soon as charging ends.",
         Value = CONFIG.AutoParry == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -5025,8 +5045,15 @@ local function parryLoop()
         local P = State.parry
         local ch, root, hum = getChar()
         local alive = ch ~= nil and hum ~= nil and hum.Health > 0
+        -- v1.1.32: holding Block prevents the game from charging Cursed Energy
+        -- (live 20:29: CE stayed 0/239 for 9 s while Block was held; releasing
+        -- Auto-Block let the ritual pre-charge reach 239/239 in ~4 s). Release
+        -- Block only while the ritual/Auto-charge is actually charging, then
+        -- re-hold it as soon as charging ends so the fight stays guarded.
+        local ritualCharging = State.ritual and State.ritual.phase == "charging"
+        local autoCharging = CONFIG.AutoChargeCE == true and State.charge and State.charge.holding == true
         local active = CONFIG.AutoParry == true and IS_GAMEPLAY and not CONFIG.UnderMapHover
-            and State.running and alive
+            and State.running and alive and not ritualCharging and not autoCharging
         if active then
             local now = os.clock()
             -- v1.1.20: keep Block held through our own M1 attack taps (the game
@@ -5527,17 +5554,6 @@ local function attachLoop()
         if not (root and hum) or hum.Health <= 0 then A.active = false; continue end
         local now = os.clock()
         local D, R = State.dodge, State.ritual
-        local dodgeBusy = (State.danger and State.danger.activeNow == true)
-            or (D and D.at ~= nil)
-            or (D and D.lastEscapeAt and (now - D.lastEscapeAt) < 0.3)
-            or (R and R.active and R.dodgeAt ~= nil)
-        if dodgeBusy then
-            A.active = false
-            A.paused = "dodge"
-            A.target = nil
-            continue
-        end
-        A.paused = ""
         local target, tpos = nil, nil
         local farmOn = CONFIG.AutoFarm == true or (CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true)
         if farmOn and not (R and R.active and CONFIG.AutoZeninRitual == true) then
@@ -5556,6 +5572,23 @@ local function attachLoop()
                 if th and th.Health > 0 and p then target, tpos = t, p end
             end
         end
+        local dodgeBusy = (State.danger and State.danger.activeNow == true)
+            or (D and D.at ~= nil)
+            or (D and D.lastEscapeAt and (now - D.lastEscapeAt) < 0.3)
+            or (R and R.active and R.dodgeAt ~= nil)
+        if dodgeBusy then
+            A.active = false
+            A.paused = "dodge"
+            -- v1.1.32: do not stop pitching down while dodging red zones. The
+            -- position hold must pause (the dodge owns movement), but the
+            -- character's facing was reverting to flat/forward during these
+            -- pauses (20 Hz trace 20:30:10-26: rootLookY 0.0 while 8 studs
+            -- above Nue), making the still-running M1 stream hit forward.
+            if mode == "above" and tpos then facePositionPitched(tpos) end
+            A.target = nil
+            continue
+        end
+        A.paused = ""
         if not target or not tpos then
             A.active = false
             A.target = nil
