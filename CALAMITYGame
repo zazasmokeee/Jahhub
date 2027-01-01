@@ -369,6 +369,26 @@
 --     (so it never fights automation). Other runTo callers keep old behavior.
 --   * Live-verified on v1.1.30 at the teahouse with a short round trip: normal
 --     arrival still reports "arrived" after the 1.1 s settle (Round 39).
+--
+-- v1.1.31 (2026-12-31 ~20:30 ET) — two user-reported fixes:
+--   * "Above" attach aim reset (user: "with top attach when it looks down it
+--     goes back forward sometimes which makes the hits not face down and goes
+--     either middle or just normally forward"; live 20:22-20:25 ET: the Nue
+--     ritual logged 349 M1 taps but only took Nue 125 -> 92 HP and ended
+--     untamed). stepToward and hiddenStep no longer overwrite the pitched
+--     CFrame with a flat one when opts.face == false, and the Zen'in ritual
+--     loop now repositions BEFORE facePositionPitched + the M1 tap, so the
+--     last orientation write before each attack is the downward aim.
+--   * AutoChants now types the QTE key sequence through VirtualInputManager,
+--     so the game's own CursedVeil ChantUI advances and sends its authentic
+--     answer (and the prompt clears). The previous remote-only answer logged
+--     "answered Clash chant" at 20:20:43 and 20:20:46 while the user still had
+--     to answer the QTE manually. Direct FireServer is now only a fallback
+--     when no key tap can be sent (VirtualInputManager unavailable / unknown
+--     KeyCode).
+--   * RitualChain: with it ON, Auto Zen'in ritual continues to the next
+--     untamed Ten Shadows tool after a successful tame (used here to work
+--     through all of the character's shikigami).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -381,7 +401,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.30"
+local APP_VERSION = "1.1.31"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2062,7 +2082,11 @@ function FN.hiddenStep(cur, goal, d, stopDist, owner, opts)
     local destPos = bypass and jumpTo or nextPos
     local look = Vector3.new(goal.X, destPos.Y, goal.Z)
     local targetCF
-    if (look - destPos).Magnitude > 0.25 then
+    if opts.face == false then
+        -- v1.1.31: same fixed-pitch rule as stepToward — a stealth hop made
+        -- while glued above a target must not reset the downward facing.
+        targetCF = root.CFrame - root.CFrame.Position + destPos
+    elseif (look - destPos).Magnitude > 0.25 then
         targetCF = CFrame.lookAt(destPos, look)
     else
         targetCF = root.CFrame - root.CFrame.Position + destPos
@@ -2142,7 +2166,16 @@ local function stepToward(goal, stopDist, owner, opts)
     local np = cur + delta.Unit * travel
     root.Anchored = false
     root.AssemblyLinearVelocity = Vector3.zero
-    root.CFrame = CFrame.new(np)
+    if opts.face == false then
+        -- v1.1.31: keep the current orientation when the caller asked us NOT
+        -- to face the goal. "Above" attach holds a downward pitch; writing
+        -- CFrame.new(np) here reset that pitch to flat/forward on every
+        -- reposition step, so M1s that landed right after a step went
+        -- forward/middle instead of down at the target.
+        root.CFrame = root.CFrame - root.CFrame.Position + np
+    else
+        root.CFrame = CFrame.new(np)
+    end
     if opts.face ~= false and d - travel <= (stopDist + 3) then facePosition(goal) end
     return d, "stepping"
 end
@@ -3331,7 +3364,7 @@ local function buildUI()
     State.ui.chantStatus = Combat:Paragraph({ Title = "Chant QTEs", Desc = "No chant events captured yet." })
     registerToggle("AutoChants", Combat, {
         Title = "Auto-complete ClashChant and VeilChant key sequences",
-        Desc = "OFF by default. The game sends the required key sequence and window over the VeilChant/ClashChant RemoteEvents; when enabled the hub replies after the configured delay with the same payload the game's own chant UI sends (VeilChant: FireServer(token, true); ClashChant: FireServer(token, true, keySequence)). Does not press keyboard keys and does not touch the camera.",
+        Desc = "OFF by default. The game sends the required key sequence and window over the VeilChant/ClashChant RemoteEvents; when enabled the hub types those keys (one short VirtualInputManager key tap each, in order) so the game's own ChantUI advances and submits its authentic answer exactly as if you had pressed them — this also clears the prompt on screen. If key taps are unavailable (no VirtualInputManager or an unknown key), it falls back to firing the remote directly (VeilChant: FireServer(token, true); ClashChant: FireServer(token, true, keySequence)). Does not move the camera.",
         Value = CONFIG.AutoChants == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -3348,7 +3381,7 @@ local function buildUI()
     })
     Combat:Paragraph({
         Title = "Chant notes",
-        Desc = "Mapped from the game's CursedVeil chant client: VeilChant.OnClientEvent(token, keys, window) and ClashChant.OnClientEvent(token, keys, window, round, words); a nil keys payload closes the chant. Completing a veil chant sends VeilChant:FireServer(token, true); a clash round sends the concatenated key string as the third argument. The server still validates timing and token. Auto-chants turn OFF on panic/low HP/life loss and on reload. The separate MomentumQTE (a tool-timing prompt driven by MomentumAt/MomentumMove attributes) is not automated in this build because its move-activation semantics were not confirmed.",
+        Desc = "Mapped from the game's CursedVeil chant client: VeilChant.OnClientEvent(token, keys, window) and ClashChant.OnClientEvent(token, keys, window, round, words); a nil keys payload closes the chant. v1.1.31 types the key sequence through VirtualInputManager so the game's ChantUI itself completes and sends the answer (VeilChant: FireServer(token, true); clash: FireServer(token, true, concat(keys))). The remote-only fallback is used only when keys cannot be typed. The server still validates timing and token. Auto-chants turn OFF on panic/low HP/life loss and on reload. The separate MomentumQTE (a tool-timing prompt driven by MomentumAt/MomentumMove attributes) is not automated in this build because its move-activation semantics were not confirmed.",
     })
 
     Combat:Section({ Title = "Auto-heal (bag consumables)", Opened = true })
@@ -8640,21 +8673,11 @@ function FN.ritualLoop()
                             attackOK = tdist <= math.max(engage, 9.5) and FN.cameraAlignedTo(tpos, root.Position, 0.4)
                         end
                     end
-                    -- v1.1.15: continuous M1 stream for the whole ritual. This
-                    -- runs regardless of attackOK so closing, rising, reposition
-                    -- steps and red-zone dodges no longer create multi-second
-                    -- gaps in hits. Aim and weapon stay current before each tap.
-                    local weaponReady = FN.ensureWeaponEquipped()
-                    local chNow = LocalPlayer.Character
-                    if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
-                    if weaponReady then
-                        if posMode == "above" then facePositionPitched(tpos) else facePosition(tpos) end
-                        if now >= (R.nextAttackAt or 0) then
-                            tapVirtual("M1", 0.075)
-                            R.m1Taps = (R.m1Taps or 0) + 1
-                            R.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.2, 1.2)
-                        end
-                    end
+                    -- v1.1.31: reposition FIRST, then aim and M1. Previously the
+                    -- M1 tap happened before the overhead reposition step; that
+                    -- step wrote a flat CFrame, so the attack the game resolved
+                    -- on the next frame went forward/middle instead of down.
+                    -- The step now also preserves the current rotation.
                     if not attackOK then
                         if posMode == "behind" then
                             R.status = string.format("Ritual %s — moving behind %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
@@ -8671,6 +8694,23 @@ function FN.ritualLoop()
                         end
                     else
                         releaseMove("ritual")
+                    end
+                    -- v1.1.15: continuous M1 stream for the whole ritual. This
+                    -- runs regardless of attackOK so closing, rising, reposition
+                    -- steps and red-zone dodges no longer create multi-second
+                    -- gaps in hits. Aim and weapon stay current before each tap.
+                    local weaponReady = FN.ensureWeaponEquipped()
+                    local chNow = LocalPlayer.Character
+                    if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
+                    if weaponReady then
+                        if posMode == "above" then facePositionPitched(tpos) else facePosition(tpos) end
+                        if now >= (R.nextAttackAt or 0) then
+                            tapVirtual("M1", 0.075)
+                            R.m1Taps = (R.m1Taps or 0) + 1
+                            R.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.2, 1.2)
+                        end
+                    end
+                    if attackOK then
                         if not weaponReady then
                             R.status = string.format("Ritual %s — equipping/drawing weapon before attacking %s", ritualName, tname)
                         else
@@ -9726,7 +9766,41 @@ function FN.queueChant(kind, remote, token, keys, window, clash)
         remote = remote, kind = tostring(kind), keys = keyList, keyText = table.concat(keyList),
         window = win, t0 = os.clock(), sendAt = os.clock() + delay, clash = clash == true,
     }
-    C.status = string.format("%s chant open: %d key(s), answering in %.2fs", tostring(kind), #keyList, delay)
+    C.status = string.format("%s chant open: %d key(s), typing in %.2fs", tostring(kind), #keyList, delay)
+end
+
+-- v1.1.31: type the QTE's keys through VirtualInputManager so the game's own
+-- CursedVeil ChantUI advances and sends its authentic answer. The old path only
+-- fired the remote; the hub logged an answer but the prompt did not advance
+-- (user report 20:22 ET: "auto qte didnt work i had to do it").
+local function chantKeysTappable(keys)
+    for _, k in ipairs(keys) do
+        if not Enum.KeyCode[k] then return false, tostring(k) end
+    end
+    return true
+end
+
+-- Returns sentCount, errorOrNil, whether key sending could be attempted at all.
+-- Sends one key at a time with a short hold and gap: the game's ChantUI binds
+-- the current key through ContextActionService and fires its own final answer
+-- exactly as if the player had typed the sequence.
+local function tapChantKeys(keys)
+    local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+    if not okVim or not vim then return 0, "VirtualInputManager unavailable", false end
+    local sent = 0
+    for i, k in ipairs(keys) do
+        local key = Enum.KeyCode[k]
+        local okDown, err = pcall(function() vim:SendKeyEvent(true, key, false, game) end)
+        if not okDown then
+            return sent, string.format("key down failed for %s (%s)", tostring(k), tostring(err)), true
+        end
+        sent = sent + 1
+        task.delay(0.07, function()
+            pcall(function() vim:SendKeyEvent(false, key, false, game) end)
+        end)
+        if i < #keys then task.wait(0.075) end
+    end
+    return sent, nil, true
 end
 
 function FN.chantLoop()
@@ -9762,19 +9836,39 @@ function FN.chantLoop()
             if now >= p.sendAt then
                 State.chants.pending[token] = nil
                 if CONFIG.AutoChants == true and now - p.t0 <= p.window + 0.5 then
-                    local ok
-                    if p.clash then
-                        ok = pcall(function() p.remote:FireServer(token, true, p.keyText) end)
-                    else
-                        ok = pcall(function() p.remote:FireServer(token, true) end)
+                    local tappable, badKey = chantKeysTappable(p.keys)
+                    local triedTap, sent, tapErr = false, 0, nil
+                    if tappable then
+                        sent, tapErr, triedTap = tapChantKeys(p.keys)
                     end
-                    if ok then
+                    if triedTap and sent == #p.keys then
+                        -- The game's own CursedVeil UI has now received the full
+                        -- sequence and has submitted the authentic answer.
                         State.chants.count = (State.chants.count or 0) + 1
                         State.chants.last = p.kind
-                        State.chants.status = string.format("Answered %s chant (%d keys) in %.2fs", p.kind, #p.keys, now - p.t0)
-                        log("QTE: answered %s chant (%d keys)", p.kind, #p.keys)
+                        State.chants.status = string.format("Typed %s chant (%d keys: %s) in %.2fs — game UI submits", p.kind, #p.keys, p.keyText, os.clock() - p.t0)
+                        log("QTE: typed %s chant (%d keys: %s) — game UI advances", p.kind, #p.keys, p.keyText)
+                    elseif triedTap then
+                        State.chants.status = string.format("%s chant key-tap failed after %d/%d keys: %s", p.kind, sent, #p.keys, tostring(tapErr or "unknown"))
+                        log("QTE: %s chant key-tap failed after %d/%d keys (%s)", p.kind, sent, #p.keys, tostring(tapErr or "unknown"))
                     else
-                        State.chants.status = "Chant answer failed to send"
+                        -- Legacy direct-remote answer, only when the key sequence
+                        -- cannot be typed (no VIM or an unknown KeyCode). Kept so
+                        -- the hub still answers on unsupported setups.
+                        local ok
+                        if p.clash then
+                            ok = pcall(function() p.remote:FireServer(token, true, p.keyText) end)
+                        else
+                            ok = pcall(function() p.remote:FireServer(token, true) end)
+                        end
+                        if ok then
+                            State.chants.count = (State.chants.count or 0) + 1
+                            State.chants.last = p.kind
+                            State.chants.status = string.format("Sent remote %s chant answer (%d keys) in %.2fs (game UI not driven)", p.kind, #p.keys, now - p.t0)
+                            log("QTE: remote-answered %s chant (%d keys); no key tap (%s)", p.kind, #p.keys, tostring(badKey or "VIM unavailable"))
+                        else
+                            State.chants.status = "Chant answer failed to send"
+                        end
                     end
                 end
             elseif now - p.t0 > p.window + 2 then
