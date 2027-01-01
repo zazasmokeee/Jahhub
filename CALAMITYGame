@@ -1211,6 +1211,53 @@
 --   character is actually embedded in geometry for 4 consecutive checks, or
 --   after 2 server rewinds. jtTravelSegment likewise keeps tweening toward the
 --   goal and only logs wall/cliff rays. Tween stays the primary movement.
+--
+-- v1.2.0 (2027-01-01 ~15:50 ET) — fresh perma character (Lv1, Grade 4, Lives
+--   3/3) forest job: the "character was inside geometry — moved back to the last
+--   safe position" loop was REAL — the PathfindingService navmesh ignores the
+--   forest's collidable trees (Workspace.Locations.Forest.Trees.Model350 has a
+--   10×52×10 cube spanning Y 435–488), so the route's waypoints sat INSIDE the
+--   tree trunk and the tween drove the character into it. Also the embedded box
+--   (2×4×2, as wide as the character) false-triggered near walls.
+--   * FN.JTRoute.spotBlocked (torso-core 0.9×0.9×2.0 box overlap),
+--     steerDir (chest-height ray + fan toward the waypoint; living entities and
+--     floors are not obstacles), steerExit (nearest free floor spot around).
+--   * walkLeg's tween chain skips blocked waypoints (up to 8), aims at the goal
+--     if the final waypoint is blocked, tween-steers around obstacles in short
+--     steps, and tweens OUT of geometry when embedded (up to 14 steps) instead
+--     of teleporting back and forth. Humanoid fallback only after 45 failed
+--     steering steps / 14 failed exit steps / rewinds.
+--   * The top-of-walkLeg unstuck overlap test now uses the torso-core box too.
+--
+-- v1.2.1 (2027-01-01 ~15:52 ET) — live v1.2.0 check: steering skipped 8 tree
+--   waypoints, tweened out of the tree and steered around obstacles — but the
+--   v1.1.95 top-of-walkLeg "nearest waypoint is behind P.index → server rewind"
+--   re-sync misread the steering detours/skips as rewinds (15:48:48 "re-syncing
+--   to waypoint 1 (was 18)" → "rewound 2 times" → slow Humanoid walking).
+--   That resync is removed; real rewinds are still detected inside the chain
+--   (each tween checks the character actually ended at its target).
+--
+-- v1.2.2 (2027-01-01 ~15:54 ET) — live forest ping-pong diagnosis: the
+--   character kept tweening to The colonnade (search) then being snapped ~24
+--   studs away. Cause: a sticky stage-1 "Fly Head" at (-589,445,6261) — 210 studs
+--   from the pin — was returned by selectMissionAutoTarget for JT jobs, so
+--   Auto-Mission "fought" it (Auto-Farm's 24-stud CFrame steps, AttackPosition
+--   above) while the mission chain walked back to the pin; "fighting Fly Head
+--   while The colonnade (search) is tracked" alternated with "walking to The
+--   colonnade". selectMissionAutoTarget now ignores a far (>55 studs) stage
+--   curse while jtMM reports a live pin in an investigate/hunt phase, so the
+--   mission chain can reach the pin and finish the search. No pin / nearby
+--   curse / boss phase still use the sticky stage curse.
+--
+-- v1.2.3 (2027-01-01 ~15:58 ET) — forest "search" pins are AREA CENTERS: the
+--   hub stood on The colonnade pin for 22 s (then the watchdog sent it to a far
+--   Fly Head) without the stage moving. Manual test: a 33-stud move to MissionKit
+--   Spot3 (-690,442,6440) immediately advanced stage 1 investigate → hunt. Now
+--   FN.JTRoute.searchSpotsFor(pinName) matches the pin name against the map's
+--   MissionKit Areas (e.g. "The colonnade" → Colonnade) and returns the Spots
+--   in that area (nearest first); jtPhoneThink walks to the next unvisited Spot
+--   with stopDist 2.2 and marks it reached within 6 studs. Spots already
+--   reached are skipped for that stage/pin; jtKey stays keyed on the pin name.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1223,7 +1270,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.99"
+local APP_VERSION = "1.2.3"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7372,7 +7419,22 @@ selectMissionAutoTarget = function(rootPos, job, now)
             local hum = C.target:FindFirstChildOfClass("Humanoid")
             local pos = entityPos(C.target)
             if hum and hum.Health > 0 and pos then
-                return C.target, pos, hum, tostring(C.name or C.target.Name), (pos - rootPos).Magnitude
+                local d = (pos - rootPos).Magnitude
+                -- v1.2.2: while a live mission pin is tracked (search/onward/exit/
+                -- ally/body) only auto-fight the stage curse when it is actually
+                -- here. Live forest 15:50: a sticky stage-1 "Fly Head" 210 studs
+                -- away made Auto-Mission "fight" it (24-stud farm steps away from
+                -- The colonnade) while the mission chain tweened back to the pin —
+                -- a ping-pong that never let the search finish. With no pin (or a
+                -- nearby curse, or the boss phase) the sticky curse is still used.
+                local MM = State.mission.jtMM
+                local mmPhase = string.lower(tostring(MM and MM.phase or ""))
+                local pinned = MM and MM.on == true and MM.trackedKind ~= nil and tostring(MM.trackedKind) ~= ""
+                    and (mmPhase == "investigate" or mmPhase == "hunt")
+                if pinned and d > 55 then
+                    return nil
+                end
+                return C.target, pos, hum, tostring(C.name or C.target.Name), d
             end
         end
         return nil
@@ -8944,6 +9006,132 @@ function FN.JTRoute.cancelPathTween()
     State.mission.jtTween = nil
 end
 
+-- ────────────────────────────────────────────────────────────────────────────
+-- v1.2.0: obstacle-aware tween steering for the navmesh follower.
+-- The forest's trees are collidable Models but are NOT in the PathfindingService
+-- navmesh — the forest route's waypoints literally sit inside tree trunks, so
+-- tweening to them drove the character into the tree (the "inside geometry" /
+-- "stuck in a wall" loop; live 15:44-15:46 at Workspace.Locations.Forest.Trees
+-- .Model350). These helpers let the chain skip blocked waypoints, steer around
+-- collidable obstacles, and tween out when already inside geometry.
+-- ────────────────────────────────────────────────────────────────────────────
+function FN.JTRoute.spotBlocked(pos, ch, half)
+    if typeof(pos) ~= "Vector3" then return false end
+    local op = OverlapParams.new()
+    op.FilterType = Enum.RaycastFilterType.Exclude
+    op.FilterDescendantsInstances = { ch }
+    local h = tonumber(half) or 0.45
+    local box = CFrame.new(pos + Vector3.new(0, 1.0, 0))
+    for _, part in ipairs(workspace:GetPartBoundsInBox(box, Vector3.new(h * 2, 2.0, h * 2), op)) do
+        if part.CanCollide then return true, part end
+    end
+    return false
+end
+
+-- Pick a free tween direction toward wantVec: the want direction itself when a
+-- chest-height ray is clear for `reach` studs, otherwise the best (free space ×
+-- how-forward-it-is) direction from a fan around it. Living entities are not
+-- obstacles; floors/ceilings (|normal.y| > 0.7) are ignored.
+function FN.JTRoute.steerDir(rootPos, ch, wantVec, reach)
+    reach = tonumber(reach) or 10.0
+    local want = Vector3.new(wantVec.X, 0, wantVec.Z)
+    if want.Magnitude < 0.01 then want = Vector3.new(1, 0, 0) end
+    want = want.Unit
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = { ch }
+    local origin = rootPos + Vector3.new(0, 1.2, 0)
+    local function freeAlong(dir, dist)
+        local hit = workspace:Raycast(origin, dir * dist, rp)
+        if not hit or not hit.Instance then return dist end
+        if not hit.Instance.CanCollide then return dist end
+        if math.abs(hit.Normal.Y) > 0.7 then return dist end
+        local hm = hit.Instance:FindFirstAncestorOfClass("Model")
+        if hm and hm:FindFirstChildOfClass("Humanoid") then return dist end
+        return math.max(0.0, hit.Distance - 0.4)
+    end
+    local wantFree = freeAlong(want, reach)
+    if wantFree >= reach - 0.5 then return want, wantFree, true end
+    local bestDir, bestFree, bestScore = want, wantFree, wantFree * 0.5
+    for _, ang in ipairs({ 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0, 2.5, -2.5, 3.0, -3.0 }) do
+        local c, s = math.cos(ang), math.sin(ang)
+        local d = Vector3.new(want.X * c - want.Z * s, 0, want.X * s + want.Z * c)
+        local f = freeAlong(d, reach)
+        local score = f * (0.45 + 0.55 * math.cos(ang))
+        if f >= 5.0 and score > bestScore then
+            bestDir, bestFree, bestScore = d, f, score
+        end
+    end
+    return bestDir, bestFree, false
+end
+
+-- The character is inside geometry (e.g. a forest tree trunk): find the nearest
+-- landing spot that is not inside collidable geometry and has floor below it.
+function FN.JTRoute.steerExit(rootPos, ch)
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = { ch }
+    for _, R in ipairs({ 7.0, 10.0, 13.0, 5.0 }) do
+        for _, ang in ipairs({ 0, 0.52, -0.52, 1.05, -1.05, 1.57, -1.57, 2.1, -2.1, 2.62, -2.62, 3.14 }) do
+            local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+            local p = rootPos + dir * R
+            if not FN.JTRoute.spotBlocked(p, ch, 0.7) then
+                local fh = workspace:Raycast(p + Vector3.new(0, 5, 0), Vector3.new(0, -18, 0), rp)
+                if fh and fh.Instance and fh.Instance.CanCollide then
+                    return dir, R
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- v1.2.3: forest "search" pins are AREA CENTERS; the search only advances when
+-- the character actually visits a MissionKit Spot inside that area (live
+-- 15:54:45: 22 s standing on The colonnade pin did nothing; a 33-stud move to
+-- Spot3 (-690,442,6440) immediately changed stage 1 investigate → hunt).
+-- Return the mission's Spots in the pin's Area, nearest first.
+function FN.JTRoute.searchSpotsFor(pinName, rootPos)
+    local locs = workspace:FindFirstChild("Locations")
+    if not locs then return nil end
+    local raw = string.lower(tostring(pinName or ""))
+    local wantName = raw:gsub("%s*%(search%)%s*$", "")
+    wantName = wantName:gsub("^%s+", ""):gsub("%s+$", "")
+    if wantName == "" then return nil end
+    for _, loc in ipairs(locs:GetChildren()) do
+        local kit = loc:FindFirstChild("MissionKit")
+        local spotsF = kit and kit:FindFirstChild("Spots")
+        local areasF = kit and kit:FindFirstChild("Areas")
+        if spotsF and areasF then
+            local areaId = nil
+            for _, a in ipairs(areasF:GetChildren()) do
+                local nm = string.lower(tostring(a:GetAttribute("Name") or ""))
+                local id = string.lower(tostring(a:GetAttribute("Id") or a.Name))
+                if nm ~= "" and (nm == wantName or id == wantName) then
+                    areaId = tostring(a:GetAttribute("Id") or a.Name)
+                    break
+                end
+            end
+            if areaId then
+                local spots = {}
+                for i, s in ipairs(spotsF:GetChildren()) do
+                    if s:IsA("BasePart") and tostring(s:GetAttribute("Area") or "") == areaId then
+                        spots[#spots + 1] = {
+                            idx = i, name = tostring(s.Name), at = s.Position,
+                            d = rootPos and FN.JTRoute.flatDist(rootPos, s.Position) or 0,
+                        }
+                    end
+                end
+                if #spots > 0 then
+                    table.sort(spots, function(a, b) return a.d < b.d end)
+                    return spots, areaId
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function FN.JTRoute.computePath(fromPos, goalPos)
     local ok, wps = pcall(function()
         local path = game:GetService("PathfindingService"):CreatePath({
@@ -9007,13 +9195,9 @@ function FN.JTRoute.walkLeg(goal, stopDist)
             if P.cfWalk == false and (P.stuck or 0) >= 5 and P.safePos then
                 local _, rr = getChar()
                 if rr then
-                    local op = OverlapParams.new()
-                    op.FilterType = Enum.RaycastFilterType.Exclude
-                    op.FilterDescendantsInstances = { LocalPlayer.Character }
-                    local blockedNow = false
-                    for _, part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(rr.Position), Vector3.new(2.0, 4.0, 2.0), op)) do
-                        if part.CanCollide then blockedNow = true break end
-                    end
+                    -- v1.2.0: only a torso-core overlap counts (the old 2×4×2 box
+                    -- was as wide as the character and false-triggered near walls/trees).
+                    local blockedNow = FN.JTRoute.spotBlocked(rr.Position, LocalPlayer.Character, 0.45)
                     if blockedNow then
                         rr.Anchored = false
                         rr.AssemblyLinearVelocity = Vector3.zero
@@ -9065,35 +9249,13 @@ function FN.JTRoute.walkLeg(goal, stopDist)
     end
     P = M.jtPath
     if not P or not P.wps then return "no-path" end
-    -- v1.1.95: re-sync the cached path index to where the character ACTUALLY is.
-    -- The old follower kept P.index while the server rewound the character dozens
-    -- of waypoints back; it then aimed at a far-away waypoint and cut across the
-    -- map ("its following the wrong path"). If the nearest waypoint is well
-    -- behind P.index, count a rewind and resume from there; after 2 rewinds hand
-    -- the rest of this path to the Humanoid (server-legit walking) instead of
-    -- tweening into another pullback.
-    if P.cfWalk ~= false and type(P.wps) == "table" and #P.wps >= 2 and P.index then
-        local nearIdx, nearD = P.index, math.huge
-        local lo = math.max(1, P.index - 40)
-        local hi = math.min(#P.wps, P.index + 12)
-        for ii = lo, hi do
-            local ww = P.wps[ii]
-            local dd = ww and FN.JTRoute.flatDist(cur, ww.Position) or math.huge
-            if dd < nearD then nearD = dd; nearIdx = ii end
-        end
-        if nearD <= 24 and nearIdx < P.index - 4 then
-            P.rewinds = (P.rewinds or 0) + 1
-            if P.rewinds >= 2 then
-                P.cfWalk = false
-                M.jtTweenBlockedUntil = now + 20
-                log("Jujutsu Tech route: path-follow was rewound %d times — walking the rest with the Humanoid", P.rewinds)
-            else
-                log("Jujutsu Tech route: character was pulled back along the path — re-syncing to waypoint %d (was %d)", nearIdx, P.index)
-            end
-            P.index = nearIdx
-            if M.jtTween then FN.JTRoute.cancelPathTween() end
-        end
-    end
+    -- v1.2.1: the v1.1.95 "nearest waypoint is behind P.index → server rewind"
+    -- re-sync was removed. With the v1.2.0 steering, skipping blocked waypoints
+    -- and detouring around trees legitimately puts the nearest waypoint behind
+    -- P.index, and the old check counted those as rewinds (live 15:48:48 /
+    -- 15:49:09: "re-syncing to waypoint 1 (was 18)" → 2 "rewinds" → slow Humanoid
+    -- walking). Real server rewinds are detected inside the tween chain: each
+    -- tween checks whether the character actually ended at its target.
     local wp = P.wps[P.index]
     while wp and P.index < #P.wps and FN.JTRoute.flatDist(cur, wp.Position) <= 3.0 do
         P.index = P.index + 1
@@ -9136,75 +9298,65 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                 if not (CONFIG.AutoMission or CONFIG.PhoneAutoJT or CONFIG.AutoFarm) then break end
                 local ch0, r0, h0 = getChar()
                 if not (ch0 and r0 and h0) or h0.Health <= 0 then break end
+                local now2 = os.clock()
                 if FN.JTRoute.flatDist(r0.Position, goal) <= stopD then
                     P.arrived = true
                     break
                 end
+                -- v1.2.0: pick the next usable waypoint, skipping ones inside
+                -- collidable trees/props (the forest navmesh ignores trees).
                 local w = P.wps[P.index]
+                local skipped = 0
                 while w and P.index < #P.wps and FN.JTRoute.flatDist(r0.Position, w.Position) <= 3.0 do
+                    if w.Action == Enum.PathWaypointAction.Jump then h0.Jump = true end
                     P.index = P.index + 1
                     w = P.wps[P.index]
                 end
+                while w and P.index < #P.wps and skipped < 8 and FN.JTRoute.spotBlocked(w.Position, ch0, 0.45) do
+                    P.index = P.index + 1
+                    w = P.wps[P.index]
+                    skipped = skipped + 1
+                end
+                if skipped > 0 and now2 - (M.jtSkipLogAt or 0) > 6 then
+                    M.jtSkipLogAt = now2
+                    log("Jujutsu Tech route: skipped %d navmesh waypoint(s) inside trees/props — steering around them", skipped)
+                end
                 if not w then w = P.wps[#P.wps]; P.index = #P.wps end
-                if P.index >= #P.wps and FN.JTRoute.flatDist(r0.Position, w.Position) <= 2.5 then
+                local lastWp = P.index >= #P.wps
+                local lastBlocked = lastWp and FN.JTRoute.spotBlocked(w.Position, ch0, 0.45)
+                if lastWp and not lastBlocked and FN.JTRoute.flatDist(r0.Position, w.Position) <= 2.5 then
                     P.arrived = true
                     break
                 end
-                local target = w.Position + Vector3.new(0, 2.8, 0)
-                local delta = target - r0.Position
-                local d = delta.Magnitude
-                if d < 0.05 then
-                    if P.index >= #P.wps then
-                        P.arrived = true
-                        break
-                    end
-                    P.index = P.index + 1
-                    continue
-                end
-                -- v1.1.96 horizontal wall / embedded checks before every tween.
-                local rp = RaycastParams.new()
-                rp.FilterType = Enum.RaycastFilterType.Exclude
-                rp.FilterDescendantsInstances = { ch0 }
-                local wallAhead = false
-                do
-                    local flatDelta = Vector3.new(delta.X, 0, delta.Z)
-                    local fd = flatDelta.Magnitude
-                    if fd > 0.6 then
-                        local hit = workspace:Raycast(r0.Position + Vector3.new(0, 1.2, 0), flatDelta.Unit * math.max(0.1, fd - 0.4), rp)
-                        if hit and hit.Instance and hit.Instance.CanCollide and math.abs(hit.Normal.Y) < 0.7 then
-                            local hm = hit.Instance:FindFirstAncestorOfClass("Model")
-                            local hh = hm and hm:FindFirstChildOfClass("Humanoid")
-                            if not hh then wallAhead = true end
-                        end
-                    end
-                end
-                local embedded = false
-                do
-                    local op = OverlapParams.new()
-                    op.FilterType = Enum.RaycastFilterType.Exclude
-                    op.FilterDescendantsInstances = { ch0 }
-                    for _, part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(r0.Position), Vector3.new(2.0, 4.0, 2.0), op)) do
-                        if part.CanCollide then embedded = true break end
-                    end
-                end
-                if embedded then
+                -- inside geometry (e.g. a forest tree trunk)? tween out first.
+                if FN.JTRoute.spotBlocked(r0.Position, ch0, 0.45) then
                     P.embeddedTicks = (P.embeddedTicks or 0) + 1
-                else
-                    P.embeddedTicks = 0
-                    P.safePos = r0.Position
-                end
-                -- v1.1.99: the user wants TWEENED movement, not slow Humanoid
-                -- walking ("use tween please its jsut walking"). Navmesh waypoints
-                -- are walkable; a horizontal wall hit is usually a door frame, a
-                -- prop or the character being offset from the navmesh, so keep
-                -- tweening along the route and only note it for diagnostics.
-                -- Only a character genuinely embedded in geometry for several
-                -- checks gets pulled back to the last safe position and walked.
-                if wallAhead and os.clock() - (M.jtWallLogAt or 0) > 12 then
-                    M.jtWallLogAt = os.clock()
-                    log("Jujutsu Tech route: wall/cliff beside the tween path — tweening along the waypoints anyway")
-                end
-                if (P.embeddedTicks or 0) >= 4 then
+                    local edir, eR = FN.JTRoute.steerExit(r0.Position, ch0)
+                    if edir and (P.embeddedTicks or 0) <= 14 then
+                        local etarget = r0.Position + edir * eR
+                        local edur = clampf(eR / 75.0, 0.06, 0.4)
+                        r0.Anchored = false
+                        r0.AssemblyLinearVelocity = Vector3.zero
+                        local etcf = r0.CFrame - r0.CFrame.Position + etarget
+                        local okE, etw = pcall(function()
+                            return TweenService:Create(r0, TweenInfo.new(edur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = etcf })
+                        end)
+                        if okE and etw then
+                            T.tween = etw
+                            local okEP = pcall(function() etw:Play() end)
+                            if okEP then task.wait(edur) else r0.CFrame = etcf; task.wait(0.01) end
+                        else
+                            r0.CFrame = etcf
+                            task.wait(0.01)
+                        end
+                        if T.cancelled or not State.running or State.mission.jtPath ~= P then break end
+                        State.moveLock = { owner = "jtphone", expires = os.clock() + 1.2 }
+                        if now2 - (M.jtExitLogAt or 0) > 4 then
+                            M.jtExitLogAt = now2
+                            log("Jujutsu Tech route: character was inside geometry — tweening out of it")
+                        end
+                        continue
+                    end
                     P.cfWalk = false
                     M.jtTweenBlockedUntil = os.clock() + 6
                     if P.safePos then
@@ -9213,13 +9365,62 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                         r0.CFrame = CFrame.new(P.safePos + Vector3.new(0, 1.2, 0))
                         P.stuck = 0
                     end
-                    log("Jujutsu Tech route: character was inside geometry — moved back to the last safe position; walking this path with the Humanoid")
+                    log("Jujutsu Tech route: could not tween out of geometry — moved back to the last safe position; walking this path with the Humanoid")
                     break
                 end
-                -- Glide along this waypoint segment; the next segment starts the
-                -- moment this one ends (no tick gap → constant movement).
-                local dur = clampf(d / PATH_SPEED, 0.05, 0.5)
-                local targetCF = r0.CFrame - r0.CFrame.Position + target
+                P.embeddedTicks = 0
+                P.safePos = r0.Position
+                -- aim point: next waypoint (or the goal if the final waypoint is blocked)
+                local aimPos = goal
+                if not lastBlocked then aimPos = w.Position end
+                local target = aimPos + Vector3.new(0, 2.8, 0)
+                local delta = target - r0.Position
+                local d = delta.Magnitude
+                if d < 0.05 then
+                    if lastWp then
+                        P.arrived = true
+                        break
+                    end
+                    P.index = P.index + 1
+                    continue
+                end
+                local flatDelta = Vector3.new(delta.X, 0, delta.Z)
+                local flatLen = flatDelta.Magnitude
+                local reach = math.min(flatLen, 13.0)
+                local freeDir, freeDist, direct = FN.JTRoute.steerDir(r0.Position, ch0, flatDelta, reach)
+                local stepDist, targetCFPos, reachedWp = nil, nil, false
+                if direct then
+                    if lastBlocked then
+                        -- final waypoint is inside a tree: chunk toward the goal
+                        local cnt = math.min(d, 13.0)
+                        stepDist = cnt
+                        targetCFPos = r0.Position + delta.Unit * cnt
+                    else
+                        stepDist = d
+                        targetCFPos = target
+                        reachedWp = true
+                    end
+                else
+                    -- obstacle ahead: tween a short detour step around it
+                    local sl = clampf((freeDist or 6.0) - 1.2, 4.0, 10.0)
+                    stepDist = sl
+                    targetCFPos = r0.Position + freeDir * sl
+                    P.steerSteps = (P.steerSteps or 0) + 1
+                    if P.steerSteps > 45 then
+                        P.cfWalk = false
+                        M.jtTweenBlockedUntil = os.clock() + 6
+                        log("Jujutsu Tech route: could not steer around an obstacle — walking this path with the Humanoid")
+                        break
+                    end
+                    if now2 - (M.jtSteerLogAt or 0) > 6 then
+                        M.jtSteerLogAt = now2
+                        log("Jujutsu Tech route: obstacle ahead — tween-steering around it (%.0f studs free)", freeDist or 0)
+                    end
+                end
+                -- Glide along this segment; the next step starts the moment this
+                -- one ends (no tick gap → constant movement).
+                local dur = clampf(stepDist / PATH_SPEED, 0.05, 0.5)
+                local targetCF = r0.CFrame - r0.CFrame.Position + targetCFPos
                 r0.Anchored = false
                 r0.AssemblyLinearVelocity = Vector3.zero
                 local okT, tween = pcall(function()
@@ -9242,8 +9443,8 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                 State.moveLock = { owner = "jtphone", expires = os.clock() + 1.2 }
                 local _, r1 = getChar()
                 if r1 then
-                    local off = (r1.Position - target).Magnitude
-                    if off > math.max(4.0, d * 0.6) then
+                    local off = (r1.Position - targetCFPos).Magnitude
+                    if off > math.max(4.0, stepDist * 0.6) then
                         P.rewinds = (P.rewinds or 0) + 1
                         log("Jujutsu Tech route: tween step ended %.0f studs off target — the game rewound it (rewind %d)", off, P.rewinds)
                         if P.rewinds >= 2 then
@@ -9254,12 +9455,15 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                         break
                     end
                 end
-                if P.index >= #P.wps and w.Action == Enum.PathWaypointAction.Jump then h0.Jump = true end
-                if P.index < #P.wps then
+                if reachedWp then
+                    if lastWp then
+                        P.arrived = true
+                        break
+                    end
                     P.index = P.index + 1
-                else
-                    P.arrived = true
-                    break
+                    P.steerSteps = 0
+                elseif direct and lastBlocked then
+                    -- chunked toward the goal; arrival is checked at the loop top
                 end
                 -- a curse came into range while pathing — stop gliding so the
                 -- mission brain / Auto-Farm can take over on the next tick
@@ -9487,7 +9691,7 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
     end
     -- (2) no door left: walk to the tracked pin itself.
     if dFlat > 6.5 then
-        local w = FN.JTRoute.walkLeg(tracked.at, 4.2)
+        local w = FN.JTRoute.walkLeg(tracked.at, (tracked and tracked.stopDist) or 4.2)
         if w == "no-path" or w == "no-character" then
             M.jtPath = nil
             if not sewerJob then
@@ -9927,6 +10131,41 @@ local function jtPhoneThink(now, callState)
                 State.mission.phase = "jt_" .. tostring(mm.phase or "job")
                 State.mission.status = string.format("Jujutsu Tech job %s — %s: waiting for the next marker", id, tostring(mm.phase or "job"))
                 return true
+            end
+            -- v1.2.3: search pins are AREA CENTERS. Sweep the MissionKit Spots in
+            -- the pin's Area (nearest first); reaching a Spot triggers the search
+            -- immediately. Spots already reached are skipped for this stage/pin.
+            if tracked and tostring(tracked.kind or "") == "search" and tpos then
+                local _, rS = getChar()
+                local spots, areaId = FN.JTRoute.searchSpotsFor(tracked.name, rS and rS.Position or tpos)
+                if spots and #spots > 0 then
+                    local tag = tostring(areaId) .. "|" .. tostring(mm.stage) .. "|" .. tostring(mm.phase) .. "|" .. tostring(tracked.name)
+                    if State.mission.jtSpotTag ~= tag then
+                        State.mission.jtSpotTag = tag
+                        State.mission.jtSpotsDone = {}
+                    end
+                    local done = State.mission.jtSpotsDone or {}
+                    local pick = nil
+                    for _, sp in ipairs(spots) do
+                        local key = tostring(areaId) .. "|" .. tostring(sp.name)
+                        if not done[key] then
+                            if rS and FN.JTRoute.flatDist(rS.Position, sp.at) <= 6.0 then
+                                done[key] = os.clock()
+                                if os.clock() - (State.mission.jtSpotLogAt or 0) > 2.5 then
+                                    State.mission.jtSpotLogAt = os.clock()
+                                    log("Jujutsu Tech search: reached %s spot %s (%s)", tostring(tracked.name), tostring(sp.name), tostring(areaId))
+                                end
+                            elseif not pick then
+                                pick = sp
+                            end
+                        end
+                    end
+                    State.mission.jtSpotsDone = done
+                    if pick then
+                        tracked = { kind = "searchspot", name = tracked.name, at = pick.at + Vector3.new(0, 2.0, 0), stopDist = 2.2, spotName = pick.name }
+                        tpos = tracked.at
+                    end
+                end
             end
             -- v1.1.54: publish the current JT job/stage/pin so Auto-Farm only
             -- targets this job's required curses (farmTargetAllowed/selectFarmTarget).
