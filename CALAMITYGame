@@ -482,6 +482,17 @@
 --     still underground after that, it evades again; when it resurfaces the
 --     normal behind/above attack resumes. attachLoop keeps skipping the glue
 --     hold while the target is underground.
+--
+-- v1.1.38 (2026-12-31 ~22:05 ET) — Auto-Block on red-zone attacks:
+--   User's reactive Auto-Block only listened to Swing/Indicator visuals. The
+--   taming primes (Great Serpent, Max Elephant, Piercing Ox) emit only
+--   Telegraph zones, so blockTriggered stayed 0 and the full red-zone damage
+--   landed. Every ritual run ended at 1 HP / knockdown (which also ends the
+--   ritual without a tame): Great Serpent 21:59-22:00 reached 1 HP; Max
+--   Elephant 22:01-22:03 reached 1 HP / PlatformStanding after 293 taps.
+--   dangerTick now opens/extends the same 720 ms Block window whenever a
+--   Telegraph zone contains the player while Auto-Block is ON. It still
+--   releases shortly after the zone is cleared (not a permanent hold).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -494,7 +505,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.37"
+local APP_VERSION = "1.1.38"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -3176,7 +3187,7 @@ local function buildUI()
     Combat:Section({ Title = "Auto-block", Opened = true })
     registerToggle("AutoParry", Combat, {
         Title = "Auto-Block (reactive, only when attacked nearby)",
-        Desc = "While ON the hub holds Block ONLY during an incoming attack on you: a Swing/Indicator visual from a hostile within ParryRange (18 studs) that is facing/targeting you (or is your Auto-Farm/ritual target) opens a 0.72s Block window. Block is re-asserted through the real VirtualKeys/Block path for that window and released as soon as it expires — so it no longer blocks the whole time and does not stop Cursed Energy charging when nothing is attacking you. Releases immediately when turned OFF, on panic/low-HP stop/life loss or under-map hover.",
+        Desc = "While ON the hub holds Block ONLY during an incoming attack on you: a Swing/Indicator visual from a hostile within ParryRange (18 studs) that is facing/targeting you (or is your Auto-Farm/ritual target), OR a Telegraph red-zone attack that is on you, opens a 0.72s Block window. Block is re-asserted through the real VirtualKeys/Block path for that window and released as soon as it expires — so it no longer blocks the whole time and does not stop Cursed Energy charging when nothing is attacking you. Releases immediately when turned OFF, on panic/low-HP stop/life loss or under-map hover.",
         Value = CONFIG.AutoParry == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -8600,6 +8611,24 @@ function FN.dangerTick()
         end
     end
     D.activeNow = active ~= nil
+    -- v1.1.38: a Telegraph red zone ON YOU is an attack on you too. Ritual
+    -- primes (Great Serpent / Max Elephant / Piercing Ox) emit only red-zone
+    -- Telegraphs, no Swing/Indicator packets, so the v1.1.33 Auto-Block never
+    -- opened during those fights (blockTriggered stayed 0) and the full damage
+    -- landed, knocking the character down at 1 HP (which ends the ritual).
+    -- Open/extend the same reactive Block window while a red zone is on you;
+    -- it still releases 720 ms after the zone is cleared (not a permanent hold).
+    if active and CONFIG.AutoParry == true then
+        local P = State.parry
+        local holdMs = clampf(CONFIG.ParryBurstMs, 150, 1500)
+        local blockTo = now + holdMs / 1000
+        if blockTo > (P.blockUntil or 0) + 0.15 then
+            P.blockTriggered = (P.blockTriggered or 0) + 1
+            P.lastBlockTriggerAt = now
+            addParryRecent(string.format("block window: red %s on you (%.0fms)", tostring(active.kind), holdMs))
+        end
+        P.blockUntil = math.max(P.blockUntil or 0, blockTo)
+    end
     if not active then
         D.status = string.format("Watching — %d red zone(s) seen, none on you", D.seen or 0)
         return
