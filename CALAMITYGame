@@ -1581,6 +1581,80 @@
 --     * Pauses that made the limbo noisy: Zen'in ritual loop now pauses while
 --       InTengen; bossHuntLoop pauses while InTengen or InCrucible; the mission
 --       worker keeps its existing jt_tengen pause (InTengen or Lives <= 0).
+--
+-- v1.2.22 (2027-01-01 ~18:20 ET) — Auto Zen'in: tame EVERY shikigami on the
+--   Ten Shadows skill tree (user: "and keep working on auto zenin till you can
+--   tame everything on the skill tree").
+--   The game's Ten Shadows skill tree (live dump CL25_TS_NODES, Round 22;
+--   re-verified against the published Calamity guide) has 11 nodes; 9 are owned
+--   through the shrine Skill Tree (TreeBuy) and 8 of those spawn a taming
+--   ritual: ts_dogs Divine Dogs (auto-tamed, root, 1 CP / Curse 1 / Out 1),
+--   ts_toad Toad (2 CP / Curse 3 / Out 10), ts_rabbits Rabbit Escape (2/5/20),
+--   ts_nue Nue (3/8/35), ts_serpent Great Serpent (4/12/55),
+--   ts_ox Piercing Ox (5/16/70), ts_elephant Max Elephant (6/20/90),
+--   ts_deer Round Deer (6/22/85), ts_mahoraga Mahoraga (10/43/150; needs
+--   ts_elephant). ts_swim (Shadow Swim) and ts_flood (Flood) are passives with
+--   no ritual. So "everything on the tree" = Divine Dogs + those 8.
+--   What changed:
+--     * Auto-retry (CONFIG.RitualAutoRetry, default ON): a ritual that ends
+--       without taming no longer sets stopUntilReset and stops forever. The
+--       attempt is counted, the name is put on a backoff, and the loop cycles
+--       to the next untamed tool; when only one is left it keeps retrying with
+--       a growing delay (base RitualRetryDelay, default 12 s, cap 180 s).
+--       Start failures ("no TSUntamed prompt", "no ShadowRitual") are retried
+--       too, with rotation, instead of halting the automation.
+--     * Cycle through all untamed shikigami: skipUntil per name; a failed name
+--       yields to the next untamed one; after retries it is tried again later.
+--       The roster order is the skill-tree / Curse-level order.
+--     * Auto-learn the 9 taming nodes (CONFIG.RitualAutoLearn, default ON):
+--       a new worker buys the Ten Shadows taming nodes with CursePoints as soon
+--       as Curse level, Output and prerequisites allow (Titan.Remotes.TreeBuy;
+--       live-proven anywhere, e.g. Round 22/24/46). Never touches other
+--       branches; only runs on a Ten Shadows character while Auto Zen'in is ON.
+--     * Auto-hotbar (CONFIG.RitualAutoHotbar, default ON): a tool that is owned
+--       but not on the 6-slot hotbar (e.g. Great Serpent after ts_serpent was
+--       bought with a full bar, Round 46) could never be pressed. Before a
+--       ritual the loop now calls Titan.Remotes.SetHotbar with a taming
+--       loadout: the untamed target + the tamed shikigami (Divine Dogs first,
+--       up to 6 slots), swapping out Veil / Shadow Swim / Flood / other
+--       non-ritual tools. The original hotbar is saved and restored when all
+--       shikigami are tamed or Auto Zen'in is switched off.
+--     * Effective fights:
+--         - ALL tamed shikigami are summoned in rotation (was: only the first
+--           tamed tool, usually Divine Dogs). Each tool is gated by the game's
+--           REAL Behavior cooldown (<Tool>Cooldown / Call / Cast / Activate),
+--           so no more dead taps every RitualSummonInterval while a shikigami
+--           is on its 10-24 s cooldown; round-robin among ready tools.
+--         - Summon taps get a short cast window: M1 pauses ~0.24 s before the
+--           hotkey tap and ~0.36 s after it (same "in-flight swing eats the
+--           skill key" fix v1.1.47 gave Auto-Abilities). Casts are skipped
+--           while Auto-Block holds or a Critical/red-zone window is running.
+--         - CE cost per tool is learned from the live CE delta (base: Divine
+--           Dogs 18, Toad 16, Rabbit Escape 24; others assumed 16) and a cast
+--           only fires when the CE is actually affordable. Casting speeds up
+--           while CE is high and slows when it is low, so the ~150 s ritual
+--           timer is covered instead of burning the whole bar in the first
+--           30 s.
+--     * Safety:
+--         - Low HP during a ritual now triggers an evacuation to the nearest
+--           safe point (nearestSafePoint + tweened steps; the game ends
+--           ShadowRitual when the area is left — Round 44 watchdog method)
+--           instead of switching Auto Zen'in off and leaving the character
+--           standing in the prime's attacks (Round 43 death). At low HP
+--           outside a ritual the loop pauses and waits for AutoHeal / a safe
+--           zone before starting the next one. The old off-toggle behavior is
+--           kept when Auto-retry is OFF.
+--         - A ritual is not started below ~70% HP (or FarmLowHP + 15 when
+--           FarmLowHPStop is ON); it waits for heals.
+--         - If a ritual start is refused twice in a row at a town/safe spot,
+--           the loop travels to the last wild ritual spot it saw (or walks
+--           160 studs away from the nearest safe point) and retries — taming
+--           rituals are location-blocked in town (Round 43: Kagenuma/Town
+--           Square refused, The Valley worked; Kagenuma outskirts worked).
+--     * UI: Zen'in tab gets "Taming progress" (Tamed 4/9 …, next target, skill
+--       tree node status vs your Curse level/Output/CP, attempts, backoff) plus
+--       toggles for Auto-retry, Auto-learn, Auto-hotbar and a retry-delay
+--       slider. The Ritual monitor paragraph shows the progress line too.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1593,7 +1667,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.21"
+local APP_VERSION = "1.2.22"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1901,6 +1975,12 @@ local DEFAULT_CONFIG = {
     RitualChain = true,
     RitualSummons = true, -- tap a TAMED Ten Shadows tool (e.g. Divine Dogs) during the ritual fight
     RitualSummonInterval = 4, -- seconds between tamed-shikigami taps
+    -- v1.2.22: tame the whole skill tree
+    RitualAutoRetry = true, -- auto-retry failed/refused rituals and cycle through every untamed shikigami
+    RitualRetryDelay = 12, -- base seconds before re-trying a failed or refused ritual (5-60; grows on repeats)
+    RitualAutoHotbar = true, -- put the untamed target + tamed shikigami on the hotbar (SetHotbar) when needed
+    RitualAutoLearn = true, -- buy the Ten Shadows taming nodes with CursePoints as soon as level/Output allow
+    RitualBailPercent = 45, -- leave an active ritual (safe-point evac) at this HP % (0 = never)
 
     -- Category 5: travel / ESP / player safety
     WaypointsJson = "{}",
@@ -2018,7 +2098,10 @@ local AUTOMATION_KEYS = {
 
 local ESP_KEYS = { "EspPlayers", "EspCurses", "EspNPCs", "EspPickups", "EspMission" }
 
-local TEN_SHADOWS_NAMES = { "Toad", "Rabbit Escape", "Nue", "Great Serpent", "Max Elephant", "Piercing Ox", "Round Deer", "Mahoraga" }
+-- v1.2.22: skill-tree / Curse-level order (Toad 3, Rabbit Escape 5, Nue 8,
+-- Great Serpent 12, Piercing Ox 16, Max Elephant 20, Round Deer 22,
+-- Mahoraga 43). Divine Dogs is auto-tamed and not in this untamed list.
+local TEN_SHADOWS_NAMES = { "Toad", "Rabbit Escape", "Nue", "Great Serpent", "Piercing Ox", "Max Elephant", "Round Deer", "Mahoraga" }
 local TEN_SHADOWS_SET = {}
 for _, name in ipairs(TEN_SHADOWS_NAMES) do TEN_SHADOWS_SET[name] = true end
 
@@ -2046,6 +2129,29 @@ local CONFIG = {}
 local FN = {} -- namespaced helpers keep the main chunk under Luau's 200-local register limit
 FN.PROFILE_SLOTS = { "default", "Farm", "Mission", "AFK", "Test" }
 FN.ABILITY_SLOT_LABELS = { "Slot 1 (Veil)", "Slot 2 (Divine Dogs)", "Slot 3 (Toad)", "Slot 4 (Rabbit Escape)", "Slot 5", "Slot 6" }
+-- v1.2.22: the Ten Shadows skill tree as dumped live (CL25_TS_NODES, Round 22).
+-- Fields: node id, display/ritual name, CursePoints cost, Curse level, Output,
+-- prerequisite node ids. ts_swim (Shadow Swim) and ts_flood (Flood) have no
+-- ritual and are not needed for taming, so they are not bought automatically.
+FN.TEN_SHADOWS_TREE = {
+    { name = "Divine Dogs", node = "ts_dogs", cost = 1, curse = 1, output = 1, needs = {} },
+    { name = "Toad", node = "ts_toad", cost = 2, curse = 3, output = 10, needs = { "ts_dogs" } },
+    { name = "Rabbit Escape", node = "ts_rabbits", cost = 2, curse = 5, output = 20, needs = { "ts_dogs" } },
+    { name = "Nue", node = "ts_nue", cost = 3, curse = 8, output = 35, needs = { "ts_dogs" } },
+    { name = "Great Serpent", node = "ts_serpent", cost = 4, curse = 12, output = 55, needs = { "ts_dogs" } },
+    { name = "Piercing Ox", node = "ts_ox", cost = 5, curse = 16, output = 70, needs = { "ts_serpent" } },
+    { name = "Max Elephant", node = "ts_elephant", cost = 6, curse = 20, output = 90, needs = { "ts_serpent" } },
+    { name = "Round Deer", node = "ts_deer", cost = 6, curse = 22, output = 85, needs = { "ts_serpent" } },
+    { name = "Mahoraga", node = "ts_mahoraga", cost = 10, curse = 43, output = 150, needs = { "ts_elephant" } },
+}
+-- Priority used when only 5 tamed shikigami fit beside the untamed target on
+-- the 6-slot hotbar. Divine Dogs is the cheap core summon; damage/crowd tools
+-- next; Rabbit Escape (swarm/utility) and Piercing Ox (long straight charge)
+-- are the most situational and go last.
+FN.TEN_SHADOWS_SUMMON_ORDER = { "Divine Dogs", "Toad", "Nue", "Great Serpent", "Max Elephant", "Round Deer", "Mahoraga", "Rabbit Escape", "Piercing Ox" }
+-- CE costs measured live (Divine Dogs 18, Toad 16, Rabbit Escape 24); unknown
+-- tools assume 16 until the CE delta after a cast teaches the real cost.
+FN.TEN_SHADOWS_COST = { ["Divine Dogs"] = 18, ["Toad"] = 16, ["Rabbit Escape"] = 24 }
 FN.BLACKLIST_LABELS = { "Severed heads", "Rations / food", "Junk words (junk, trash, scrap)" }
 FN.INVEST_PRESETS = {
     { label = "Balanced — Strength first", value = "Strength,Agility,Defense,Reserves,Output,Barrier,Intelligence" },
@@ -2137,6 +2243,8 @@ CONFIG.UnderMapDepth = clampf(CONFIG.UnderMapDepth, -120, 0)
 CONFIG.UnderMapSpeed = clampf(CONFIG.UnderMapSpeed, 20, 220)
 CONFIG.RitualDodgeDelayMs = clampf(CONFIG.RitualDodgeDelayMs, 0, 250)
 CONFIG.RitualSummonInterval = clampf(CONFIG.RitualSummonInterval or 4, 2, 30)
+CONFIG.RitualRetryDelay = clampf(CONFIG.RitualRetryDelay or 12, 5, 60)
+CONFIG.RitualBailPercent = clampf(CONFIG.RitualBailPercent or 45, 0, 80)
 CONFIG.RitualDodgeRange = clampf(CONFIG.RitualDodgeRange, 8, 60)
 CONFIG.PlayerScanRange = clampf(CONFIG.PlayerScanRange, 30, 1000)
 CONFIG.PickupMinValue = clampf(CONFIG.PickupMinValue, 0, 1000000)
@@ -2363,7 +2471,39 @@ local State = {
         candidateCount = 0,
         nextMoveAt = 0,
         lastResult = "",
+        -- v1.2.22: whole-tree taming
+        attempts = {}, -- name -> failed ritual count (reset on a tame or manual re-enable)
+        skipUntil = {}, -- name -> os.clock() until which this shikigami is not picked
+        summonCost = {}, -- name -> live-measured CE cost
+        summonReadyAt = {}, -- name -> os.clock() of the next allowed cast
+        summonIdx = 0, -- round-robin cursor into the tamed shikigami list
+        nextSummonAt = 0,
+        cast = nil, -- pending summon tap { name, slot, at }
+        pendingCast = nil, -- CE-cost verification { name, before, at }
+        m1ResumeAt = 0,
+        hotbarSaved = nil, -- original hotbar array before the taming loadout
+        hotbarAt = 0,
+        evac = nil, -- active low-HP evacuation { x, z, label, startedAt }
+        pausedLowHP = false,
+        startFails = 0,
+        lastStartFailAt = 0,
+        wildSpot = nil, -- last seen position where a ritual may be started
+        wildArea = "",
+        ritualSpot = nil, -- position where the last ritual started successfully
+        ritualArea = "",
+        noToolsStop = false,
+        relocating = false,
+        relocateAt = 0,
+        relocateGoal = nil,
+        evacCooldownUntil = 0,
+        pausedToggles = nil, -- v1.2.22: Auto-Mission/Farm/Pickup/hover paused for the ritual
+        deferredSince = nil, -- v1.2.22: job gate timer
+        lastRelocateAt = 0,
+        sessionActive = false, -- v1.2.22: taming session (leveling/guide paused)
+        sessionStartedAt = nil,
+        sessionTried = nil, -- name -> true once attempted in the current session
     },
+    ritualLearn = { status = "Idle", lastAt = 0, count = 0, blocked = {}, note = "", lastTryAt = 0 },
     webhook = { queue = {}, lastSent = 0, sent = 0, failed = 0, lastError = "", lastStatus = "Idle" },
     profile = { name = "", notice = "", slot = "default" },
     market = {
@@ -2654,6 +2794,9 @@ local API = {
     JournalRemote = nil,
     ShrineRemote = nil,
     ShrineModule = nil,
+    -- v1.2.22: Ten Shadows skill tree + hotbar remotes (RemoteFunctions)
+    TreeBuyRemote = nil,
+    SetHotbarRemote = nil,
 }
 
 local function ensureApi()
@@ -2734,6 +2877,11 @@ local function ensureApi()
             return require(titan:WaitForChild("Shrine", 5))
         end)
         if ok and type(mod) == "table" then API.ShrineModule = mod end
+    end
+    if not API.TreeBuyRemote or not API.SetHotbarRemote then
+        local rem = titan and titan:FindFirstChild("Remotes")
+        API.TreeBuyRemote = API.TreeBuyRemote or (rem and rem:FindFirstChild("TreeBuy"))
+        API.SetHotbarRemote = API.SetHotbarRemote or (rem and rem:FindFirstChild("SetHotbar"))
     end
 end
 
@@ -5125,9 +5273,10 @@ Combat:Section({ Title = "Auto abilities (hotbar rotation)", Opened = true })
     local Zenin = window:Tab({ Title = "Zen'in", Icon = "solar:shield-check-bold", Border = true })
     Zenin:Section({ Title = "Ten Shadows taming ritual", Opened = true })
     State.ui.ritualStatus = Zenin:Paragraph({ Title = "Ritual monitor", Desc = "Off." })
+    State.ui.ritualProgress = Zenin:Paragraph({ Title = "Taming progress — whole skill tree", Desc = "Tamed 0/9." })
     registerToggle("AutoZeninRitual", Zenin, {
         Title = "Auto Zen'in Ten Shadows ritual",
-        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles. v1.1.34: allowed at Lives <= 1 even with LastLifeGuard ON — low-HP ritual stop and AutoHeal still apply. v1.1.37: against Great Serpent, when it burrows the character moves away/circles for the attack window, then returns to the snake's spot after the attack misses and re-engages.",
+        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles. v1.1.34: allowed at Lives <= 1 even with LastLifeGuard ON. v1.1.37: Great Serpent burrow evade. v1.2.22: works through the WHOLE Ten Shadows skill tree — auto-retries failed or refused rituals (cycles through every untamed shikigami; backoff grows on repeats), auto-learns the 9 taming nodes with CursePoints, auto-equips the untamed target + tamed shikigami on the 6-slot hotbar (SetHotbar; original bar restored when all are tamed or this is switched OFF), summons ALL tamed shikigami in rotation using their real cooldowns + cast windows, and evacuates to the nearest safe point at low HP instead of leaving you in the prime's attacks. Live progress is shown under Taming progress.",
         Value = CONFIG.AutoZeninRitual == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -5136,6 +5285,10 @@ Combat:Section({ Title = "Auto abilities (hotbar rotation)", Opened = true })
             if v == true then
                 State.ritual.stopUntilReset = false
                 State.ritual.nextStartAt = 0
+                State.ritual.attempts = {}
+                State.ritual.skipUntil = {}
+                State.ritual.startFails = 0
+                State.ritual.noToolsStop = false
                 log("Auto Zen'in ritual enabled")
             else
                 releaseMove("ritual")
@@ -5147,8 +5300,8 @@ Combat:Section({ Title = "Auto abilities (hotbar rotation)", Opened = true })
     })
     Zenin:Dropdown({
         Title = "Ritual target",
-        Desc = "Auto picks the first untamed shikigami tool in your backpack (Toad first, then Rabbit Escape, then others). Pick a specific shadow to tame it first.",
-        Values = { "Auto (first untamed)", "Toad", "Rabbit Escape", "Nue", "Great Serpent", "Max Elephant", "Piercing Ox", "Round Deer", "Mahoraga" },
+        Desc = "Auto works through every untamed shikigami tool in your backpack in skill-tree order: Toad (Curse 3), Rabbit Escape (5), Nue (8), Great Serpent (12), Piercing Ox (16), Max Elephant (20), Round Deer (22), Mahoraga (43). Pick one shadow to focus it; Auto is what tames the whole tree.",
+        Values = { "Auto (first untamed)", "Toad", "Rabbit Escape", "Nue", "Great Serpent", "Piercing Ox", "Max Elephant", "Round Deer", "Mahoraga" },
         Value = CONFIG.RitualTarget == "auto" and "Auto (first untamed)" or CONFIG.RitualTarget,
         AllowNone = false,
         Width = 420,
@@ -5166,14 +5319,14 @@ Combat:Section({ Title = "Auto abilities (hotbar rotation)", Opened = true })
         Callback = function(v) if not State.uiSyncing then setOption("RitualAutoFight", v == true) end end,
     })
     registerToggle("RitualSummons", Zenin, {
-        Title = "Use tamed shikigami during the ritual (e.g. Divine Dogs)",
-        Desc = "During the taming ritual, also taps the hotbar key of a TAMED Ten Shadows tool (never the untamed target or another untamed tool) so your tamed shikigami help fight the prime. Default ON; each cast costs Cursed Energy.",
+        Title = "Summon ALL tamed shikigami during the ritual (rotating)",
+        Desc = "During the taming ritual, taps the hotbar keys of your TAMED Ten Shadows tools (never the untamed target or another untamed tool) in rotation — Divine Dogs, Toad, Nue, Great Serpent and so on as you tame them — so every tamed shikigami helps fight the prime. v1.2.22: each tool is gated by the game's real cooldown (Behavior <Tool>Cooldown) and the CE cost (learned live from the CE delta; base Divine Dogs 18, Toad 16, Rabbit Escape 24, others 16); each tap uses a short cast window that pauses M1 ~0.24s before and ~0.36s after so the in-flight swing does not eat the hotkey. Default ON; each cast costs Cursed Energy.",
         Value = CONFIG.RitualSummons ~= false,
         Callback = function(v) if not State.uiSyncing then setOption("RitualSummons", v == true) end end,
     })
     Zenin:Slider({
-        Title = "Ritual shikigami summon interval (seconds)",
-        Desc = "How often to tap the tamed shikigami's hotbar key during the ritual. 2-15s; default 4s.",
+        Title = "Ritual shikigami rotation interval (seconds)",
+        Desc = "Base gap between summon taps during a ritual. The loop rotates through all tamed shikigami that are off cooldown and affordable; it speeds up to half this while CE is above 65% and slows down while CE is below 30%. 2-15s; default 4s.",
         Step = 0.5,
         Value = { Min = 2, Max = 15, Default = math.floor(CONFIG.RitualSummonInterval or 4) },
         Callback = function(v) setOption("RitualSummonInterval", v) end,
@@ -5197,9 +5350,56 @@ Combat:Section({ Title = "Auto abilities (hotbar rotation)", Opened = true })
         Value = CONFIG.RitualChain == true,
         Callback = function(v) if not State.uiSyncing then setOption("RitualChain", v == true) end end,
     })
+    registerToggle("RitualAutoRetry", Zenin, {
+        Title = "Auto-retry failed rituals + cycle through every untamed shikigami",
+        Desc = "v1.2.22 ON by default. A ritual that ends without taming (150 s timer, knockdown, boss reset) no longer switches the automation off: the attempt is counted, that shikigami goes on a backoff and the loop cycles to the next untamed tool; with one left it keeps retrying with a growing delay (base below, up to 180s). Refused ritual starts ('no untamed prompt' / 'second press did not start ShadowRitual') are also retried and, if the spot is a town/safe area or refused twice, the loop moves to a wild ritual spot and tries again. Low HP pauses/evacuates instead of switching the toggle off; the run resumes automatically once healed.",
+        Value = CONFIG.RitualAutoRetry == true,
+        Callback = function(v)
+            if not State.uiSyncing then
+                setOption("RitualAutoRetry", v == true)
+                State.ritual.nextStartAt = 0
+            end
+        end,
+    })
+    Zenin:Slider({
+        Title = "Ritual retry delay (seconds)",
+        Desc = "Base backoff after a failed or refused ritual; each further failure of that shikigami adds ~65% (capped at 180s). A different untamed shikigami is tried after ~4s instead of waiting. 5-60s; default 12s.",
+        Step = 1,
+        Value = { Min = 5, Max = 60, Default = math.floor(CONFIG.RitualRetryDelay or 12) },
+        Callback = function(v) setOption("RitualRetryDelay", v) end,
+    })
+    registerToggle("RitualAutoLearn", Zenin, {
+        Title = "Auto-learn the Ten Shadows skill-tree taming nodes (spends CP)",
+        Desc = "v1.2.22 ON by default (runs only while Auto Zen'in ritual is ON, and only on a Ten Shadows character). Uses Titan.Remotes.TreeBuy to buy the 9 taming nodes in tree order as soon as CursePoints, Curse level and Output allow: ts_dogs Divine Dogs (1 CP / Curse 1 / Output 1), ts_toad Toad (2/3/10), ts_rabbits Rabbit Escape (2/5/20), ts_nue Nue (3/8/35), ts_serpent Great Serpent (4/12/55), ts_ox Piercing Ox (5/16/70), ts_elephant Max Elephant (6/20/90), ts_deer Round Deer (6/22/85), ts_mahoraga Mahoraga (10/43/150; needs ts_elephant). It never buys other branches; Shadow Swim and Flood are passives and are skipped. Every bought shikigami tool then becomes an untamed target for the ritual loop.",
+        Value = CONFIG.RitualAutoLearn == true,
+        Callback = function(v)
+            if not State.uiSyncing then
+                setOption("RitualAutoLearn", v == true)
+                if State.ritualLearn then State.ritualLearn.blocked = {} end
+            end
+        end,
+    })
+    registerToggle("RitualAutoHotbar", Zenin, {
+        Title = "Auto-equip the ritual target + tamed shikigami on the hotbar",
+        Desc = "v1.2.22 ON by default. The hotbar has 6 slots, so a learned shikigami tool can be owned yet not on the bar (Great Serpent was owned but unslotted in Round 46) and its hotkey can never be pressed. Before a ritual the loop calls Titan.Remotes.SetHotbar with a taming loadout: the untamed target, then your tamed shikigami in summon-priority order (Divine Dogs, Toad, Nue, Great Serpent, Max Elephant, Round Deer, Mahoraga, Rabbit Escape, Piercing Ox), filling leftover slots with your current bar. Your original hotbar is saved and restored when all 9 are tamed or Auto Zen'in ritual is switched off.",
+        Value = CONFIG.RitualAutoHotbar ~= false,
+        Callback = function(v)
+            if not State.uiSyncing then
+                setOption("RitualAutoHotbar", v == true)
+                if v == false then pcall(FN.ritualRestoreHotbar, "auto-hotbar turned off") end
+            end
+        end,
+    })
+    Zenin:Slider({
+        Title = "Ritual low-HP evacuation threshold (% HP)",
+        Desc = "If HP falls to this percentage during a ritual the loop stops attacking and evacuates to the nearest safe point (tweened steps); the game ends ShadowRitual when you leave the ritual area, so the last life is not risked in a lost fight. Also the minimum for starting a ritual is ~70% HP (or FarmLowHP + 15 when FarmLowHPStop is ON). 0 disables; default 45%.",
+        Step = 5,
+        Value = { Min = 0, Max = 80, Default = math.floor(CONFIG.RitualBailPercent or 45) },
+        Callback = function(v) setOption("RitualBailPercent", v) end,
+    })
     Zenin:Paragraph({
         Title = "Ritual flow",
-        Desc = "Pressing an untamed Ten Shadows tool's hotbar key once shows 'X is untamed - press again for the ritual' for 4 seconds; pressing it again starts ShadowRitual = X. The ritual ends when the prime is defeated or you are suspended (RitualHeld); taming succeeds when X appears in TamedShadows. The hub reads those attributes live and never uses the camera. Toad is hotbar slot 3 and Rabbit Escape slot 4 on the current Zen'in; tool slots are read from the live inventory. Pressing F9, low HP stop, or losing a life stops the auto-ritual and releases all inputs.",
+        Desc = "Pressing an untamed Ten Shadows tool's hotbar key once shows 'X is untamed - press again for the ritual' for 4 seconds; pressing it again starts ShadowRitual = X. The ritual ends when the prime is defeated, the ~150-second timer runs out, or you are suspended (RitualHeld); taming succeeds when X appears in TamedShadows. The hub reads those attributes live and never uses the camera. Tool slots are read from the live inventory; with auto-hotbar ON the target and tamed shikigami are put on the bar first. Taming rituals cannot be started in town / safe zones (The Town Square, Kagenuma town, Jujutsu Tech) — the hub relocates to a wild spot after a refusal. The whole skill tree is: Divine Dogs (auto-tamed) + Toad, Rabbit Escape, Nue, Great Serpent, Piercing Ox, Max Elephant, Round Deer, Mahoraga. Pressing F9 still stops everything; low HP now pauses/evacuates (v1.2.22) instead of switching the toggle off.",
     })
 
     -- ── Visuals ─────────────────────────────────────────────────────────────
@@ -7296,7 +7496,10 @@ local function attachLoop()
                 if th and th.Health > 0 and p then target, tpos = t, p end
             end
         end
-    if not target and CONFIG.AutoZeninRitual == true and R and R.active and CONFIG.RitualAutoFight == true then
+    -- v1.2.22: never glue the char to the prime while it is evacuating at low HP
+    -- or paused to heal (the evac tween and the prime's attacks would fight).
+    if not target and CONFIG.AutoZeninRitual == true and R and R.active and CONFIG.RitualAutoFight == true
+        and not R.evac and not R.pausedLowHP then
         local t = R.enemy
         if t and t.Parent then
             local th = t:FindFirstChildOfClass("Humanoid")
@@ -13060,17 +13263,43 @@ end
 
 function FN.ritualNextTool()
     local tamed = tostring(LocalPlayer:GetAttribute("TamedShadows") or "")
-    local names
-    if CONFIG.RitualTarget ~= "auto" and TEN_SHADOWS_SET[CONFIG.RitualTarget] then
-        names = { CONFIG.RitualTarget }
-    else
-        names = TEN_SHADOWS_NAMES
-    end
-    for _, name in ipairs(names) do
-        if not FN.ritualShadowTamed(name, tamed) then
-            local tool = FN.ritualToolByName(name)
-            if tool then return tool, name end
+    local R = State.ritual
+    local now = os.clock()
+    local best, bestAt = nil, math.huge
+    -- Considers one untamed name. Returns true when a ready target was found
+    -- (sets best); otherwise tracks the earliest backoff as the fallback.
+    local function consider(name)
+        if FN.ritualShadowTamed(name, tamed) then return false end
+        local tool = FN.ritualToolByName(name)
+        if not tool then return false end
+        local untilAt = tonumber(R.skipUntil and R.skipUntil[name]) or 0
+        if now >= untilAt then
+            best, bestAt = { tool, name }, 0
+            return true
         end
+        if untilAt < bestAt then
+            best, bestAt = { tool, name }, untilAt
+        end
+        return false
+    end
+    -- v1.2.22: RitualTarget is a preference. If its tool is untamed and ready it
+    -- goes first; if it is already tamed, unavailable or on backoff, the loop
+    -- falls back to the auto list so the whole tree still progresses.
+    local preferred = (CONFIG.RitualTarget ~= "auto" and TEN_SHADOWS_SET[CONFIG.RitualTarget]) and CONFIG.RitualTarget or nil
+    if preferred then
+        if consider(preferred) then return best[1], best[2], 0 end
+        for _, name in ipairs(TEN_SHADOWS_NAMES) do
+            if name ~= preferred and consider(name) then return best[1], best[2], 0 end
+        end
+    else
+        for _, name in ipairs(TEN_SHADOWS_NAMES) do
+            if consider(name) then return best[1], best[2], 0 end
+        end
+    end
+    -- Every untamed tool is on a retry backoff: report the one whose backoff
+    -- ends first so the loop can wait instead of declaring "nothing to tame".
+    if best and bestAt > 0 then
+        return best[1], best[2], bestAt
     end
     return nil
 end
@@ -13107,16 +13336,521 @@ function FN.ritualTamedTool(excludeName)
 end
 
 function FN.tapRitualHotkey(slot)
-    local key = HOTBAR_KEYCODES[tonumber(slot or 0)]
+    slot = tonumber(slot or 0)
+    local key = HOTBAR_KEYCODES[slot]
     if not key then return false end
     local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
-    if not okVim or not vim then return false end
-    local ok = pcall(function() vim:SendKeyEvent(true, key, false, game) end)
-    task.spawn(function()
-        task.wait(0.07)
-        pcall(function() vim:SendKeyEvent(false, key, false, game) end)
+    if okVim and vim then
+        -- v1.2.22: SendKeyEvent occasionally errors on the second (critical)
+        -- press of a TSUntamed prompt (live 18:51–18:53: "pressed hotkey again
+        -- (false)" while the first press/other taps worked) — retry once before
+        -- giving up, then fall back to the executor's keypress.
+        local sent = false
+        for _ = 1, 3 do
+            local ok = pcall(function() vim:SendKeyEvent(true, key, false, game) end)
+            if ok then sent = true break end
+            task.wait(0.035)
+        end
+        if sent then
+            task.spawn(function()
+                task.wait(0.07)
+                pcall(function() vim:SendKeyEvent(false, key, false, game) end)
+            end)
+            return true
+        end
+    end
+    -- Fallback: executor keypress/keyrelease with the digit key code (1→49 … 6→54).
+    if typeof(keypress) == "function" and typeof(keyrelease) == "function" then
+        local code = 48 + slot
+        local okK = pcall(keypress, code)
+        task.spawn(function()
+            task.wait(0.07)
+            pcall(keyrelease, code)
+        end)
+        if okK then return true end
+    end
+    return false
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- v1.2.22 — whole-tree Auto Zen'in helpers: roster, skill-tree learn, hotbar
+-- loadout, real shikigami cooldowns, retry backoff.
+-- ────────────────────────────────────────────────────────────────────────────
+
+-- Current Ten Shadows skill-tree / character snapshot (attributes only).
+function FN.ritualTreeSnapshot()
+    local owned = {}
+    local rawOwned = LocalPlayer:GetAttribute("TreeOwned")
+    if type(rawOwned) == "table" then
+        for _, id in ipairs(rawOwned) do owned[tostring(id)] = true end
+    elseif type(rawOwned) == "string" then
+        for id in string.gmatch(rawOwned, "[^,]+") do owned[trim(id)] = true end
+    end
+    local cp = tonumber(LocalPlayer:GetAttribute("CursePoints")) or 0
+    local level = tonumber(LocalPlayer:GetAttribute("Level")) or 0
+    local output = tonumber(LocalPlayer:GetAttribute("Output"))
+    if not output then
+        local ok, stats = pcall(function() local _, s = FN.investSnapshot() return s end)
+        if ok and type(stats) == "table" then
+            for _, s in ipairs(stats) do
+                if tostring(s.name) == "Output" then output = tonumber(s.cur) end
+            end
+        end
+    end
+    return {
+        owned = owned,
+        cp = cp,
+        level = level,
+        output = tonumber(output) or 0,
+        tamed = tostring(LocalPlayer:GetAttribute("TamedShadows") or ""),
+        technique = tostring(LocalPlayer:GetAttribute("Technique") or ""),
+    }
+end
+
+-- True when the current character is a Ten Shadows sorcerer (so auto-learn may
+-- spend CP on its tree and the roster is meaningful).
+function FN.ritualIsTenShadows(snap)
+    snap = snap or FN.ritualTreeSnapshot()
+    if string.lower(tostring(snap.technique or "")):find("ten shadows", 1, true) then return true end
+    if snap.owned and snap.owned["ts_dogs"] then return true end
+    local rawSkills = LocalPlayer:GetAttribute("SkillList")
+    if type(rawSkills) == "string" then
+        if rawSkills:find("Ten Shadows", 1, true) then return true end
+    elseif type(rawSkills) == "table" then
+        for _, e in ipairs(rawSkills) do
+            if type(e) == "table" and tostring(e.class or "") == "Ten Shadows" then return true end
+        end
+    end
+    for _, nm in ipairs(TEN_SHADOWS_NAMES) do
+        if FN.ritualShadowTamed(nm, snap.tamed) then return true end
+    end
+    for _, parent in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+        if parent then
+            for _, child in ipairs(parent:GetChildren()) do
+                if child:IsA("Tool") and child:GetAttribute("WeaponClass") == "Ten Shadows" then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- Full ordered roster (Divine Dogs included) with per-name tamed / owned /
+-- in-backpack / hotbar-slot state.
+function FN.ritualRoster()
+    local snap = FN.ritualTreeSnapshot()
+    local roster = {}
+    for _, spec in ipairs(FN.TEN_SHADOWS_TREE) do
+        local tool = FN.ritualToolByName(spec.name)
+        local entry = {
+            name = spec.name,
+            node = spec.node,
+            cost = spec.cost,
+            curse = spec.curse,
+            output = spec.output,
+            needs = spec.needs,
+            owned = snap.owned[spec.node] == true,
+            tamed = FN.ritualShadowTamed(spec.name, snap.tamed),
+            hasTool = tool ~= nil,
+            slot = tool and FN.ritualToolSlot(tool) or nil,
+        }
+        roster[#roster + 1] = entry
+    end
+    return roster, snap
+end
+
+-- First un-owned taming node in tree order + whether it is affordable now.
+-- Returns spec, eligible(boolean), whyNot(string).
+function FN.ritualLearnNext(roster, snap)
+    roster = roster or FN.ritualRoster()
+    snap = snap or FN.ritualTreeSnapshot()
+    for _, e in ipairs(roster) do
+        if not e.owned then
+            local needsOK = true
+            for _, nid in ipairs(e.needs or {}) do
+                if not snap.owned[nid] then needsOK = false end
+            end
+            local reasons = {}
+            if not needsOK then reasons[#reasons + 1] = "prerequisite " .. table.concat(e.needs or {}, ", ") end
+            if snap.level < (e.curse or 0) then reasons[#reasons + 1] = string.format("Curse %d (have %d)", e.curse, snap.level) end
+            if snap.output < (e.output or 0) then reasons[#reasons + 1] = string.format("Output %d (have %d)", e.output, snap.output) end
+            if snap.cp < (e.cost or 0) then reasons[#reasons + 1] = string.format("%d CP (have %d)", e.cost, snap.cp) end
+            return e, (#reasons == 0), table.concat(reasons, ", ")
+        end
+    end
+    return nil, false, ""
+end
+
+-- Human-readable progress: tamed X/9, untamed tools in backpack, next skill
+-- tree node and what it still needs, and current failure backoff.
+function FN.ritualProgressText()
+    local roster, snap = FN.ritualRoster()
+    local tamedNames, untamedTools = {}, {}
+    local tamedCount = 0
+    for _, e in ipairs(roster) do
+        if e.tamed then
+            tamedCount = tamedCount + 1
+            tamedNames[#tamedNames + 1] = e.name
+        elseif e.hasTool then
+            untamedTools[#untamedTools + 1] = e.name
+        end
+    end
+    local lines = {}
+    lines[#lines + 1] = string.format("Tamed %d/%d — %s", tamedCount, #roster, #tamedNames > 0 and table.concat(tamedNames, ", ") or "none yet")
+    if #untamedTools > 0 then
+        lines[#lines + 1] = "Untamed tools in backpack: " .. table.concat(untamedTools, ", ")
+    elseif tamedCount >= #roster then
+        lines[#lines + 1] = "Every Ten Shadows shikigami on the skill tree is tamed."
+    else
+        local missing = {}
+        for _, e in ipairs(roster) do if not e.tamed and not e.hasTool then missing[#missing + 1] = e.name end end
+        lines[#lines + 1] = "Not learned yet: " .. table.concat(missing, ", ") .. " (auto-learn buys the tree nodes when Curse/Output/CP allow)"
+    end
+    local spec, eligible, why = FN.ritualLearnNext(roster, snap)
+    if spec then
+        lines[#lines + 1] = string.format("Skill tree next: %s (%s) — %d CP, Curse %d, Output %d%s",
+            spec.name, spec.node, spec.cost, spec.curse, spec.output,
+            eligible and " — READY to learn" or (" — need " .. why))
+    else
+        lines[#lines + 1] = "Skill tree: all 9 Ten Shadows taming nodes owned."
+    end
+    lines[#lines + 1] = string.format("You: Curse %d • Output %d • %d CP • %s", snap.level, snap.output, snap.cp,
+        CONFIG.RitualAutoLearn and "auto-learn ON" or "auto-learn off")
+    local R = State.ritual
+    local backoffs = {}
+    for _, e in ipairs(roster) do
+        if not e.tamed and e.hasTool then
+            local a = tonumber(R.attempts and R.attempts[e.name]) or 0
+            local untilAt = tonumber(R.skipUntil and R.skipUntil[e.name]) or 0
+            local wait = untilAt - os.clock()
+            if a > 0 or wait > 0 then
+                backoffs[#backoffs + 1] = string.format("%s: %d failed%s", e.name, a, wait > 0 and string.format(" (next in %ds)", math.ceil(wait)) or "")
+            end
+        end
+    end
+    if #backoffs > 0 then lines[#lines + 1] = "Attempts: " .. table.concat(backoffs, " · ") end
+    lines[#lines + 1] = string.format("Auto-retry %s%s • hotbar auto-equip %s",
+        CONFIG.RitualAutoRetry and "ON" or "OFF",
+        CONFIG.RitualAutoRetry and string.format(" (base %ds, grows on repeats)", math.floor(CONFIG.RitualRetryDelay or 12)) or "",
+        CONFIG.RitualAutoHotbar and "ON" or "OFF")
+    return table.concat(lines, "\n")
+end
+
+-- ── hotbar loadout (v1.2.22) ────────────────────────────────────────────────
+
+function FN.ritualHotbarAttrName()
+    return (tonumber(LocalPlayer:GetAttribute("BarNow")) or 1) == 2 and "Hotbar2" or "Hotbar"
+end
+
+-- Current hotbar as an array of tool names (Hotbar is a JSON string; a table
+-- or the live HotbarSlot attributes are accepted as fallback).
+function FN.ritualReadHotbar()
+    local raw = LocalPlayer:GetAttribute(FN.ritualHotbarAttrName())
+    local list = {}
+    local function addList(src)
+        if type(src) ~= "table" then return end
+        for _, v in ipairs(src) do
+            if type(v) == "string" and v ~= "" then list[#list + 1] = v end
+        end
+    end
+    if type(raw) == "table" then
+        addList(raw)
+    elseif type(raw) == "string" and raw ~= "" then
+        local ok, decoded = pcall(function() return HttpService:JSONDecode(raw) end)
+        if ok then addList(decoded) end
+    end
+    if #list == 0 then
+        local bySlot = {}
+        local ch = LocalPlayer.Character
+        local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+        local barNow = tonumber(LocalPlayer:GetAttribute("BarNow")) or 1
+        for _, parent in ipairs({ bp, ch }) do
+            if parent then
+                for _, tool in ipairs(parent:GetChildren()) do
+                    if tool:IsA("Tool") then
+                        local s = tonumber(tool:GetAttribute(barNow == 2 and "HotbarSlot2" or "HotbarSlot")) or tonumber(tool:GetAttribute("HotbarSlot"))
+                        if s and not bySlot[s] then bySlot[s] = tool.Name end
+                    end
+                end
+            end
+        end
+        for i = 1, 6 do
+            if bySlot[i] then list[#list + 1] = bySlot[i] end
+        end
+    end
+    return list
+end
+
+function FN.ritualWriteHotbar(list, secondBar)
+    ensureApi()
+    local rem = API.SetHotbarRemote
+    if not rem then return false, "SetHotbar remote not found" end
+    local clean = {}
+    for i = 1, 6 do
+        local n = list and list[i]
+        if type(n) == "string" and n ~= "" then clean[#clean + 1] = n end
+    end
+    local ok, res = pcall(function()
+        if secondBar then return rem:InvokeServer(clean, 2) end
+        return rem:InvokeServer(clean)
     end)
-    return ok
+    if not ok then return false, tostring(res) end
+    return res ~= false, tostring(res)
+end
+
+-- Taming loadout: the untamed target first, then every tamed shikigami in
+-- summon-priority order (max 6 slots), then the remaining current hotbar tools.
+function FN.ritualBuildLoadout(targetName)
+    local snap = FN.ritualTreeSnapshot()
+    local cur = FN.ritualReadHotbar()
+    local hasTool = {}
+    for _, e in ipairs(FN.ritualRoster()) do
+        if e.hasTool then hasTool[e.name] = true end
+    end
+    local desired = {}
+    if targetName and targetName ~= "" then desired[#desired + 1] = targetName end
+    for _, nm in ipairs(FN.TEN_SHADOWS_SUMMON_ORDER) do
+        if nm ~= targetName and hasTool[nm] and FN.ritualShadowTamed(nm, snap.tamed) then
+            desired[#desired + 1] = nm
+        end
+    end
+    local out, seen = {}, {}
+    local function push(nm)
+        if #out >= 6 or not nm or nm == "" or seen[nm] then return end
+        seen[nm] = true
+        out[#out + 1] = nm
+    end
+    for _, nm in ipairs(desired) do push(nm) end
+    for _, nm in ipairs(cur) do push(nm) end
+    -- keep the current order when nothing needs to change (avoid pointless SetHotbar calls)
+    return out, cur, desired
+end
+
+-- Make sure the ritual target (and the tamed shikigami) are on the hotbar.
+-- Returns ok(boolean), slot(number|nil); saves the original bar once so it can
+-- be restored when all shikigami are tamed or Auto Zen'in is turned off.
+function FN.ritualEnsureLoadout(targetName, force)
+    if CONFIG.RitualAutoHotbar == false then
+        local tool = targetName and FN.ritualToolByName(targetName)
+        return true, (tool and FN.ritualToolSlot(tool)) or nil
+    end
+    local R = State.ritual
+    local tool = targetName and FN.ritualToolByName(targetName)
+    local slot = tool and FN.ritualToolSlot(tool)
+    local desired, cur, must = FN.ritualBuildLoadout(targetName)
+    local same = #desired == #cur
+    if same then
+        for i = 1, #desired do
+            if desired[i] ~= cur[i] then same = false break end
+        end
+    end
+    local mustOK = true
+    if targetName and targetName ~= "" then mustOK = slot ~= nil end
+    if same and mustOK then return true, slot end
+    if not force and os.clock() - (R.hotbarAt or 0) < 1.5 then return mustOK, slot end
+    ensureApi()
+    if not API.SetHotbarRemote then return mustOK, slot end
+    if type(R.hotbarSaved) ~= "table" then R.hotbarSaved = cur end
+    R.hotbarAt = os.clock()
+    local ok, res = FN.ritualWriteHotbar(desired, (tonumber(LocalPlayer:GetAttribute("BarNow")) or 1) == 2)
+    log("Ritual hotbar loadout: [%s] → [%s] (%s)", table.concat(cur, ", "), table.concat(desired, ", "), tostring(res))
+    task.wait(0.35)
+    local tool2 = targetName and FN.ritualToolByName(targetName)
+    local slot2 = tool2 and FN.ritualToolSlot(tool2)
+    if targetName and targetName ~= "" and not slot2 then
+        log("Ritual hotbar: %s still has no hotbar slot after SetHotbar (%s)", tostring(targetName), tostring(res))
+    end
+    return (slot2 ~= nil) or (not targetName or targetName == ""), slot2
+end
+
+function FN.ritualRestoreHotbar(reason)
+    local R = State.ritual
+    if type(R.hotbarSaved) ~= "table" or #R.hotbarSaved == 0 then
+        R.hotbarSaved = nil
+        return
+    end
+    ensureApi()
+    if API.SetHotbarRemote then
+        local ok, res = FN.ritualWriteHotbar(R.hotbarSaved, (tonumber(LocalPlayer:GetAttribute("BarNow")) or 1) == 2)
+        log("Ritual hotbar restored (%s): [%s] (%s)", tostring(reason), table.concat(R.hotbarSaved, ", "), tostring(res))
+    end
+    R.hotbarSaved = nil
+    R.hotbarAt = os.clock()
+end
+
+-- ── real shikigami cooldowns + tamed-tool list (v1.2.22) ────────────────────
+
+-- Real cooldown/cast state for a tool, read from the local entity Behavior
+-- table (the same source Auto-Abilities uses). Returns ready, remaining, casting.
+function FN.ritualToolCooldown(tool)
+    local R = State.ritual
+    if not R._er then
+        local ok, mod = pcall(function() return require(ReplicatedStorage.Entity.Replicators.EntityReplicator) end)
+        if ok and type(mod) == "table" then R._er = mod end
+    end
+    local ent = R._er and R._er.Entity
+    local beh = ent and ent.Behavior
+    if not beh then return true, 0, false end
+    local ok, all = pcall(function() return beh:GetAllBehaviors() end)
+    if not ok or type(all) ~= "table" then return true, 0, false end
+    local key = string.lower(tostring(tool.Name or "")):gsub("[^%w]", "")
+    local cooling, casting, remain = false, false, 0
+    for name, b in pairs(all) do
+        local nk = string.lower(tostring(name)):gsub("[^%w]", "")
+        if nk:sub(-8) == "cooldown" then
+            local base = nk:sub(1, -9)
+            if base == key or base:find(key, 1, true) ~= nil then
+                cooling = true
+                remain = math.max(remain, tonumber(b and b.LifeTime) or 0)
+            end
+        else
+            local base = nil
+            if nk:sub(-4) == "call" then base = nk:sub(1, -5)
+            elseif nk:sub(-4) == "cast" then base = nk:sub(1, -5)
+            elseif nk:sub(-8) == "activate" then base = nk:sub(1, -9)
+            end
+            if nk == key or (base and (base == key or base:find(key, 1, true) ~= nil)) then
+                casting = true
+            end
+        end
+    end
+    return (not cooling and not casting), remain, casting
+end
+
+-- Every TAMED shikigami tool other than excludeName, on the hotbar, with its
+-- slot, real cooldown state and CE cost estimate.
+function FN.ritualTamedTools(excludeName)
+    local tamed = tostring(LocalPlayer:GetAttribute("TamedShadows") or "")
+    local R = State.ritual
+    local out, seen = {}, {}
+    for _, parent in ipairs({ LocalPlayer:FindFirstChildOfClass("Backpack"), LocalPlayer.Character }) do
+        if parent then
+            for _, tool in ipairs(parent:GetChildren()) do
+                if tool:IsA("Tool") and tool:GetAttribute("WeaponClass") == "Ten Shadows" then
+                    local nm = tool.Name
+                    if not seen[nm] and nm ~= excludeName and FN.ritualShadowTamed(nm, tamed) then
+                        local slot = FN.ritualToolSlot(tool)
+                        if slot then
+                            seen[nm] = true
+                            local ready, remain, casting = FN.ritualToolCooldown(tool)
+                            out[#out + 1] = {
+                                tool = tool,
+                                name = nm,
+                                slot = slot,
+                                ready = ready,
+                                remaining = remain,
+                                casting = casting,
+                                cost = (R.summonCost and R.summonCost[nm]) or FN.TEN_SHADOWS_COST[nm] or 16,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b)
+        local ia, ib = 99, 99
+        for i, n in ipairs(FN.TEN_SHADOWS_SUMMON_ORDER) do
+            if n == a.name then ia = i end
+            if n == b.name then ib = i end
+        end
+        if ia ~= ib then return ia < ib end
+        return a.name < b.name
+    end)
+    return out
+end
+
+-- Backoff for a failed / refused ritual, growing with consecutive attempts.
+function FN.ritualRetryDelay(name)
+    local base = clampf(tonumber(CONFIG.RitualRetryDelay) or 12, 5, 60)
+    local R = State.ritual
+    local n = tonumber(R.attempts and R.attempts[name]) or 0
+    if n <= 1 then return base end
+    return clampf(base * (1 + (n - 1) * 0.65), base, 180)
+end
+
+-- Is this position/safe-zone/area somewhere the game refuses to start a ritual?
+function FN.ritualInSafeTown(rootPos, skipArea)
+    if not rootPos then return false end
+    if FN.safeZoneAt and FN.safeZoneAt(rootPos) then return true end
+    -- v1.2.22: the Area attribute describes where the PLAYER currently is, so it
+    -- only applies to the current position — not to candidate spots elsewhere
+    -- (skipArea=true evaluates a position alone: safe zone + distance).
+    if not skipArea then
+        local area = string.lower(tostring(LocalPlayer:GetAttribute("Area") or ""))
+        local blocked = { ["the town square"] = true, ["the teahouse"] = true, ["jujutsu tech"] = true, ["jujutsu high"] = true, ["the black market"] = true }
+        if blocked[area] == true then return true end
+    end
+    -- Kagenuma's outskirts are fine (Toad/Rabbit tamed at 646, 3.6, 1299 in
+    -- Round 46) so use distance to the nearest safe point as the town test.
+    if FN.nearestSafePoint then
+        local ok, sp = pcall(FN.nearestSafePoint, rootPos)
+        if ok and typeof(sp) == "Vector3" then
+            local dx, dz = rootPos.X - sp.X, rootPos.Z - sp.Z
+            if math.sqrt(dx * dx + dz * dz) < 90 then return true end
+        end
+    end
+    return false
+end
+
+-- Pick a wild spot to move to when the current location refuses to start a
+-- ritual: the last recorded wild spot if it is far from safe zones, else a
+-- point 160 studs outward from the nearest safe point.
+-- v1.2.22: places where a Ten Shadows taming ritual is proven to start.
+-- The Valley: Round 43 Nue retry started at (158.5, 21.1, 32.7).
+-- Kagenuma outskirts: Round 46 Toad + Rabbit Escape were tamed at (646, 3.6, 1299).
+-- Used as the relocation target when no wild spot has been recorded yet in the
+-- current session (e.g. right after a reload, or when the town's area extends
+-- further than a 160-stud step — Jutsu Tech stayed "Jutsu Tech" 160 studs out).
+FN.RITUAL_WILD_SPOTS = {
+    { x = 158.5, y = 21.1, z = 32.7, label = "The Valley (proven ritual spot)" },
+    { x = 646.0, y = 4.0, z = 1299.0, label = "Kagenuma outskirts (proven ritual spot)" },
+}
+
+function FN.ritualWildGoal(rootPos)
+    if not rootPos then return nil, "" end
+    local R = State.ritual
+    if R.ritualSpot and (R.ritualSpot - rootPos).Magnitude > 70 then
+        local safe = FN.safeZoneAt and FN.safeZoneAt(R.ritualSpot)
+        if not safe and not FN.ritualInSafeTown(R.ritualSpot, true) then
+            return R.ritualSpot, tostring(R.ritualArea or "last ritual spot")
+        end
+    end
+    if R.wildSpot and (R.wildSpot - rootPos).Magnitude > 70 then
+        local safe = FN.safeZoneAt and FN.safeZoneAt(R.wildSpot)
+        if not safe and not FN.ritualInSafeTown(R.wildSpot, true) then
+            return R.wildSpot, tostring(R.wildArea or "wild spot")
+        end
+    end
+    local knownBest, knownBestD, knownBestLabel = nil, math.huge, ""
+    for _, ks in ipairs(FN.RITUAL_WILD_SPOTS or {}) do
+        local p = Vector3.new(ks.x, ks.y, ks.z)
+        if not FN.ritualInSafeTown(p, true) and not (FN.safeZoneAt and FN.safeZoneAt(p)) then
+            local d = (p - rootPos).Magnitude
+            if d > 70 and d < knownBestD then
+                knownBest, knownBestD, knownBestLabel = p, d, ks.label
+            end
+        end
+    end
+    if knownBest then return knownBest, knownBestLabel end
+    local targetPos, safeName = nil, nil
+    if FN.nearestSafePoint then targetPos, safeName = FN.nearestSafePoint(rootPos) end
+    if typeof(targetPos) == "Vector3" then
+        local dx, dz = rootPos.X - targetPos.X, rootPos.Z - targetPos.Z
+        local m = math.sqrt(dx * dx + dz * dz)
+        if m < 4 then dx, dz, m = 1, 0, 1 end
+        if m <= 600 then
+            -- The safe point is close: walk 160 studs outward from it (out of
+            -- the town/safe radius).
+            local gx = targetPos.X + (dx / m) * 160
+            local gz = targetPos.Z + (dz / m) * 160
+            return Vector3.new(gx, rootPos.Y, gz), "160 studs out from " .. tostring(safeName or "the safe zone")
+        end
+        -- Already far from every safe point: do not trek 2000+ studs to one —
+        -- step 160 studs further into the wilds and try a fresh spot.
+        return Vector3.new(rootPos.X + (dx / m) * 160, rootPos.Y, rootPos.Z + (dz / m) * 160),
+            "160 studs further from " .. tostring(safeName or "the nearest safe point")
+    end
+    return nil, ""
 end
 
 function FN.ritualPrimeLike(model)
@@ -13195,10 +13929,208 @@ function FN.findRitualPrime(rootPos, maxDist)
     return best, bestPos, bestHum, bestName, bestDist
 end
 
+-- v1.2.22: automation that a taming session pauses and restores. Auto-Mission,
+-- the JT phone and AutoGuide/AutoVouch would otherwise start a new job or walk
+-- the character back to a town shrine while a tame is in progress.
+FN.RITUAL_PAUSE_KEYS = { "AutoMission", "PhoneAutoJT", "AutoFarm", "AutoGuide", "AutoVouch", "AutoPickup", "UnderMapHover" }
+
 function FN.ritualStopConflicts()
-    for _, key in ipairs({ "AutoMission", "AutoFarm", "AutoPickup", "UnderMapHover" }) do
+    -- v1.2.22: remember which automation was ON so it can be restored when the
+    -- taming session ends (keep leveling the character between/after attempts).
+    local R = State.ritual
+    R.pausedToggles = R.pausedToggles or {}
+    for _, key in ipairs(FN.RITUAL_PAUSE_KEYS) do
         if CONFIG[key] == true then
+            R.pausedToggles[key] = true
             applyToggle(key, false)
+        end
+    end
+end
+
+-- v1.2.22: restore Auto-Mission / JT phone / Auto-guide / Auto-vouch / Auto-farm
+-- that the taming session paused, so leveling continues after the tames.
+function FN.ritualResumePausedToggles(reason)
+    local R = State.ritual
+    local p = R.pausedToggles
+    R.pausedToggles = nil
+    if type(p) ~= "table" then return end
+    local restored = {}
+    for _, key in ipairs(FN.RITUAL_PAUSE_KEYS) do
+        if p[key] and CONFIG[key] ~= true then
+            applyToggle(key, true)
+            restored[#restored + 1] = key
+        end
+    end
+    if #restored > 0 then
+        log("Ritual: restored paused automation after %s — %s", tostring(reason or "the taming session"), table.concat(restored, ", "))
+    end
+end
+
+-- v1.2.22: a taming SESSION starts as soon as an untamed tool is available
+-- (Auto-retry ON) and no job/call is running. It pauses the leveling + guide
+-- automation for its duration (so nothing else moves the character or starts a
+-- new job), travels out of town if needed, then tames each available
+-- shikigami once. When the session ends (all tamed, attempts failed or timeout)
+-- the paused automation is restored and leveling continues until the next
+-- node/tool appears.
+function FN.ritualBeginSession(now, rootPos)
+    local R = State.ritual
+    if R.sessionActive then return end
+    R.sessionActive = true
+    R.sessionStartedAt = now
+    R.sessionTried = {}
+    R.startFails = 0
+    R.deferredSince = nil
+    R.pausedToggles = R.pausedToggles or {}
+    local paused = {}
+    for _, key in ipairs(FN.RITUAL_PAUSE_KEYS) do
+        if CONFIG[key] == true then
+            R.pausedToggles[key] = true
+            applyToggle(key, false)
+            paused[#paused + 1] = key
+        end
+    end
+    log("Auto Zen'in: taming session started — %s", #paused > 0 and ("paused " .. table.concat(paused, ", ")) or "no leveling automation was running")
+    -- Ritual starts are refused in town / safe zones (Jutsu Tech, Town Square,
+    -- Kagenuma town), so when the session begins in one, travel to a wild spot
+    -- before trying. The travel runs asynchronously; the idle branch waits for
+    -- it to arrive before starting the ritual.
+    if rootPos and FN.ritualInSafeTown(rootPos) then
+        local goal, why = FN.ritualWildGoal(rootPos)
+        if goal then
+            R.relocating = true
+            R.relocateAt = now + 75
+            R.relocateGoal = goal
+            R.lastRelocateAt = now
+            R.nextStartAt = now + 2
+            local okT = FN.travelToWaypointPos("Zen'in ritual spot", goal, { stopDist = 8, timeout = 40 })
+            if not okT then
+                R.relocating = false
+                R.relocateGoal = nil
+                R.nextStartAt = now + 6
+                log("Auto Zen'in: could not start the relocation travel (travel refused) — will retry")
+            else
+                log("Auto Zen'in: at a town/safe area (%s) — relocating to %s (%.0f studs) for the taming ritual", tostring(LocalPlayer:GetAttribute("Area") or "?"), tostring(why), (goal - rootPos).Magnitude)
+            end
+        end
+    end
+end
+
+function FN.ritualEndSession(reason)
+    local R = State.ritual
+    if not R.sessionActive then
+        if type(R.pausedToggles) == "table" then FN.ritualResumePausedToggles(reason) end
+        return
+    end
+    R.sessionActive = false
+    R.sessionStartedAt = nil
+    R.sessionTried = nil
+    R.relocating = false
+    R.relocateGoal = nil
+    R.deferredSince = nil
+    FN.ritualResumePausedToggles(reason or "taming session ended")
+    if CONFIG.RitualAutoHotbar ~= false and type(R.hotbarSaved) == "table" then
+        FN.ritualRestoreHotbar(reason or "taming session ended")
+    end
+end
+
+-- v1.2.22: true while a job / mission / phone call / limo is in progress. The
+-- ritual loop does not open a taming ritual mid-job (it pauses Auto-Mission /
+-- Auto-Farm for the ritual and restores them when it ends, so the current job
+-- finishes first and leveling resumes cleanly afterwards).
+function FN.ritualJobActive()
+    local ps = tostring(LocalPlayer:GetAttribute("PhoneState") or "off")
+    if ps == "job" or ps == "call" or ps == "waiting" then return true end
+    if LocalPlayer:GetAttribute("MissionWith") ~= nil then return true end
+    if LocalPlayer:GetAttribute("UnderworldJob") ~= nil then return true end
+    if LocalPlayer:GetAttribute("MissionCall") ~= nil then return true end
+    local okM, running = pcall(FN.missionRunningNow)
+    if okM and running then return true end
+    return false
+end
+
+-- ────────────────────────────────────────────────────────────────────────────
+-- v1.2.22: Auto-learn the Ten Shadows skill tree nodes
+-- Titan.Remotes.TreeBuy:InvokeServer(nodeId) returns true + the node is added
+-- to TreeOwned (or false + a reason such as "curse"). Live-proven anywhere
+-- (Round 22 The Valley/The Deep Drain, Round 24, Round 46 at the shrine), so
+-- this worker buys the taming nodes as soon as CP / Curse level / Output and
+-- prerequisites allow. It never touches other branches and never runs for a
+-- non-Ten Shadows character. Only the 9 nodes that lead to a taming ritual are
+-- in FN.TEN_SHADOWS_TREE (ts_swim and ts_flood are passives and not needed).
+-- ────────────────────────────────────────────────────────────────────────────
+function FN.ritualLearnLoop()
+    while State.running do
+        local L = State.ritualLearn
+        task.wait((CONFIG.RitualAutoLearn and CONFIG.AutoZeninRitual) and 1.0 or 2.0)
+        if CONFIG.RitualAutoLearn ~= true then
+            L.status = "Off"
+            continue
+        end
+        if CONFIG.AutoZeninRitual ~= true then
+            L.status = "Paused: Auto Zen'in ritual is OFF"
+            continue
+        end
+        local ch, root, hum = getChar()
+        if not (ch and root and hum) or hum.Health <= 0 then
+            L.status = "Waiting for character"
+            continue
+        end
+        if LocalPlayer:GetAttribute("InTengen") == true or LocalPlayer:GetAttribute("InCrucible") == true then
+            L.status = "Paused: Tengen's Domain / The Crucible"
+            continue
+        end
+        if State.ritual and State.ritual.active then
+            L.status = "Paused: a taming ritual is in progress"
+            continue
+        end
+        local roster, snap = FN.ritualRoster()
+        if not FN.ritualIsTenShadows(snap) then
+            L.status = "Idle — this character is not Ten Shadows"
+            continue
+        end
+        local spec, eligible, why = FN.ritualLearnNext(roster, snap)
+        if not spec then
+            L.status = "Complete — all 9 Ten Shadows taming nodes are owned"
+            continue
+        end
+        local now = os.clock()
+        local blocked = L.blocked and L.blocked[spec.node] or nil
+        if blocked and now < (blocked.retryAt or 0) then
+            L.status = string.format("Next: %s (%s) — %s; recheck in %ds", spec.name, spec.node,
+                tostring(blocked.reason or "not eligible"), math.ceil(blocked.retryAt - now))
+            continue
+        end
+        if not eligible then
+            L.status = string.format("Next: %s (%s) — need %s", spec.name, spec.node, why)
+            continue
+        end
+        ensureApi()
+        local rem = API.TreeBuyRemote
+        if not rem then
+            L.status = "TreeBuy remote not found — cannot buy skill nodes"
+            continue
+        end
+        local cpBefore = snap.cp
+        L.lastTryAt = now
+        local ok, ret, extra = pcall(function() return rem:InvokeServer(spec.node) end)
+        task.wait(0.35)
+        local ownedNow = FN.ritualTreeSnapshot().owned[spec.node] == true
+        if ok and ownedNow then
+            L.count = (L.count or 0) + 1
+            L.lastAt = os.clock()
+            L.blocked[spec.node] = nil
+            local cpAfter = tonumber(LocalPlayer:GetAttribute("CursePoints")) or 0
+            L.status = string.format("Learned %s (%s) — CP %d → %d", spec.name, spec.node, cpBefore, cpAfter)
+            log("Auto-learn Zen'in: bought %s (%s), CP %d → %d", spec.name, spec.node, cpBefore, cpAfter)
+        else
+            local reason
+            if not ok then reason = "error " .. tostring(ret)
+            elseif ret == false then reason = "refused" .. (extra ~= nil and (": " .. tostring(extra)) or "")
+            else reason = "no TreeOwned change" end
+            L.blocked[spec.node] = { retryAt = os.clock() + 20, reason = reason }
+            L.status = string.format("Next: %s (%s) — buy %s; recheck in 20s", spec.name, spec.node, reason)
+            log("Auto-learn Zen'in: TreeBuy(%s) did not complete (%s)", spec.node, reason)
         end
     end
 end
@@ -13243,6 +14175,16 @@ function FN.chargeLoop()
             Q.status = "Charging for the ritual (ritual worker holds Charge)"
             continue
         end
+        -- v1.2.22: recover a stuck CursedCharging state. If the Charge key was
+        -- left down (prior instance/reload, or a release that did not register),
+        -- the game says CursedCharging=true while this loop is not holding — and
+        -- a held Charge makes the shrine refuse Kneel with "Not now."
+        -- (live 18:31–18:36: 95 guide Kneel attempts failed until Charge was
+        -- released). Send a clean release.
+        if not Q.holding and LocalPlayer:GetAttribute("CursedCharging") == true then
+            FN.setChargeKey(false)
+            log("Auto-charge CE: released a stuck Charge key (CursedCharging=true while idle)")
+        end
         local A = State.abilities
         local need = (CONFIG.AutoChargeForSkills ~= false and CONFIG.AutoAbilities == true) and A and A.chargeNeed or nil
         if not CONFIG.AutoChargeCE and not need then
@@ -13266,6 +14208,10 @@ function FN.chargeLoop()
             reason = "no Cursed Energy pool"
         elseif ce >= maxCE - 0.5 then
             reason = "full"
+        elseif Q.suppressUntil and now < Q.suppressUntil then
+            -- v1.2.22: guide shrine kneel / other prompt interaction in progress —
+            -- holding Charge makes the server refuse the Kneel ("Not now.").
+            reason = "interaction in progress (Charge suppressed)"
         elseif CONFIG.FarmLowHPStop and hum.Health <= CONFIG.FarmLowHP then
             reason = "low HP"
         elseif CONFIG.UnderMapHover or State.hover.active or State.hover.returning then
@@ -13904,6 +14850,94 @@ function FN.ritualDodgeLoop()
 end
 
 function FN.ritualLoop()
+    -- v1.2.22: retry/rotate policy for a refused ritual start ("no TSUntamed
+    -- prompt" or "second press did not start ShadowRitual"). Never halts the
+    -- whole-tree run while Auto-retry is ON: puts the failed name on a backoff,
+    -- cycles to the next untamed tool, and relocates to a wild spot when the
+    -- current one is a town/safe area or has refused twice.
+    local function startFailed(failName, failSlot, why, R, root, now)
+        R.phase = "idle"
+        R.wantName = ""
+        R.wantSlot = 0
+        R.startFails = (R.startFails or 0) + 1
+        R.lastStartFailAt = now
+        local lp = LocalPlayer
+        local label = why == "prompt" and "no TSUntamed prompt" or "no ShadowRitual after second press"
+        log("Ritual start failed: %s for %s (attempt %d, slot %s)", label, tostring(failName), R.startFails, tostring(failSlot))
+        if CONFIG.RitualAutoRetry ~= true then
+            R.status = why == "prompt"
+                and string.format("No 'untamed' prompt appeared for %s — the game did not offer a ritual (check the tool/unlock, or whether this spot allows it)", tostring(failName))
+                or string.format("Second press did not start ShadowRitual for %s — backing off", tostring(failName))
+            R.lastResult = R.status
+            R.nextStartAt = now + 8.0
+            R.stopUntilReset = true
+            return
+        end
+        R.skipUntil = R.skipUntil or {}
+        if not failSlot or failSlot == 0 then
+            R.status = string.format("%s has no hotbar slot — cannot press its key", tostring(failName))
+            R.lastResult = R.status
+            R.skipUntil[failName] = now + math.max(20, FN.ritualRetryDelay(failName))
+            R.nextStartAt = now + 4.0
+            return
+        end
+        local inTown = FN.ritualInSafeTown(root.Position)
+        local delay = FN.ritualRetryDelay(failName)
+        local other = nil
+        for _, e in ipairs(FN.ritualRoster()) do
+            if not e.tamed and e.hasTool and e.name ~= failName
+                and (not R.sessionTried or not R.sessionTried[e.name])
+                and now >= (tonumber(R.skipUntil[e.name]) or 0) then
+                other = e.name
+                break
+            end
+        end
+        local canRelocate = (not R.relocating) and (now - (R.lastRelocateAt or 0) > 60)
+        local doRelocate = canRelocate and (inTown or R.startFails >= 2)
+        if doRelocate then
+            local goal, wlabel = FN.ritualWildGoal(root.Position)
+            if goal then
+                R.skipUntil[failName] = now + math.max(20, delay)
+                R.relocating = true
+                R.relocateAt = now + 60
+                R.relocateGoal = goal
+                R.lastRelocateAt = now
+                R.startFails = 0
+                R.nextStartAt = now + 2
+                R.status = string.format("No ritual prompt for %s here (%s) — moving to a wild spot (%s, %.0f studs away) and retrying", tostring(failName), inTown and "town/safe area" or "refused twice", tostring(wlabel), (goal - root.Position).Magnitude)
+                R.lastResult = R.status
+                log("Ritual start refused for %s at %s — relocating to %s (%.0f studs)", tostring(failName), tostring(lp:GetAttribute("Area") or "?"), tostring(wlabel), (goal - root.Position).Magnitude)
+                local okT = FN.travelToWaypointPos("Zen'in ritual spot", goal, { stopDist = 8, timeout = 40 })
+                if okT then return end
+                -- v1.2.22: travel refused (another mover holds the move lock).
+                -- Never sit in the relocation wait for 60 s; fall through to the
+                -- normal rotate/retry path instead.
+                R.relocating = false
+                R.relocateGoal = nil
+                log("Ritual relocation travel refused (move lock busy) — will retry from here")
+            end
+        end
+        if not other and R.startFails >= 3 and R.sessionActive then
+            R.sessionTried = R.sessionTried or {}
+            R.sessionTried[failName] = true
+            FN.ritualEndSession(label .. " 3 times for " .. tostring(failName))
+            R.nextStartAt = now + 60.0
+            R.status = string.format("%s for %s (3 attempts) — pausing taming for now; leveling resumes and will retry", label, tostring(failName))
+            R.lastResult = R.status
+            return
+        end
+        if other then
+            R.skipUntil[failName] = now + math.max(20, delay)
+            R.nextStartAt = now + 4.0
+            R.status = string.format("%s for %s (attempt %d) — cycling to %s in 4s", label, tostring(failName), R.startFails, tostring(other))
+        else
+            local short = why == "second" and math.max(4, math.min(delay, 12)) or delay
+            R.skipUntil[failName] = now + short
+            R.nextStartAt = now + short
+            R.status = string.format("%s for %s (attempt %d) — retrying in %ds", label, tostring(failName), R.startFails, math.ceil(short))
+        end
+        R.lastResult = R.status
+    end
     while State.running do
         local R = State.ritual
         -- v1.1.15: poll faster while a ritual is active so continuous M1 and
@@ -13919,9 +14953,31 @@ function FN.ritualLoop()
         if enabled and not R.lastToggle then
             R.stopUntilReset = false
             R.nextStartAt = 0
+            -- v1.2.22: a manual re-enable starts a fresh whole-tree session
+            R.attempts = {}
+            R.skipUntil = {}
+            R.startFails = 0
+            R.noToolsStop = false
+            R.relocating = false
+            R.relocateGoal = nil
+            R.pausedLowHP = false
+            R.evacCooldownUntil = 0
+            R.evac = nil
+            R.cast = nil
+            R.pendingCast = nil
+            R.deferredSince = nil
+            R.sessionActive = false
+            R.sessionStartedAt = nil
+            R.sessionTried = nil
         end
         R.lastToggle = enabled
         if not enabled then
+            R.cast = nil
+            R.pendingCast = nil
+            R.evac = nil
+            R.pausedLowHP = false
+            R.relocating = false
+            R.deferredSince = nil
             if R.active or R.phase ~= "idle" then
                 releaseMove("ritual")
                 FN.setChargeKey(false)
@@ -13932,6 +14988,13 @@ function FN.ritualLoop()
                 R.active = false
                 R.enemy = nil
                 R.enemyName = ""
+            end
+            -- v1.2.22: switching Auto Zen'in off restores the hotbar we changed
+            if not R.active and type(R.hotbarSaved) == "table" then
+                FN.ritualRestoreHotbar("Auto Zen'in ritual off")
+            end
+            if R.sessionActive or type(R.pausedToggles) == "table" then
+                FN.ritualEndSession("Auto Zen'in ritual switched off")
             end
             task.wait(0.1)
             continue
@@ -13970,14 +15033,163 @@ function FN.ritualLoop()
             continue
         end
 
-        if CONFIG.FarmLowHPStop and hum.Health > 0 and hum.Health <= CONFIG.FarmLowHP then
-            R.status = string.format("Low HP (%d/%d) — auto ritual stopped", math.floor(hum.Health), math.floor(hum.MaxHealth or 100))
-            log("Auto ritual stopped: %s", R.status)
+        local maxHP = tonumber(hum.MaxHealth) or 100
+        local bailHP = 0
+        if CONFIG.RitualBailPercent and CONFIG.RitualBailPercent > 0 then
+            bailHP = math.floor(maxHP * clampf(CONFIG.RitualBailPercent, 0, 80) / 100)
+        end
+        if CONFIG.FarmLowHPStop and CONFIG.FarmLowHP then
+            bailHP = math.max(bailHP, math.floor(CONFIG.FarmLowHP))
+        end
+        local lowHP = hum.Health > 0 and bailHP > 0 and hum.Health <= bailHP
+        local ritualLive = type(ritualName) == "string" and ritualName ~= ""
+
+        -- v1.2.22: remember wild spots where a ritual start is allowed. Town /
+        -- safe zones refuse ritual starts (Round 43: Town Square and Kagenuma
+        -- refused, The Valley worked; Round 46: Kagenuma outskirts worked).
+        if not ritualLive and not R.evac and not R.relocating then
+            if not FN.ritualInSafeTown(root.Position) and not (State.retreat and State.retreat.active) then
+                R.wildSpot = root.Position
+                R.wildArea = tostring(lp:GetAttribute("Area") or "")
+            end
+        end
+
+        -- v1.2.22: low-HP evacuation of an active ritual. The game ends
+        -- ShadowRitual when the character leaves the ritual area (Round 44
+        -- watchdog: travelled to the Town Square, ShadowRitual=nil, HP back to
+        -- 133, no life lost). Replaces the old "switch Auto Zen'in off and
+        -- leave the char standing in the prime's attacks" (Round 43 death).
+        if R.evac then
+            local e = R.evac
+            if not ritualLive then
+                local enm = e.ritualName or R.name
+                local tamedNowEvac = enm ~= nil and enm ~= "" and FN.ritualShadowTamed(enm, tostring(lp:GetAttribute("TamedShadows") or ""))
+                R.evac = nil
+                R.active = false
+                FN.ritualEndSession("low-HP evac ended the ritual")
+                R.phase = "idle"
+                R.enemy = nil
+                R.enemyName = ""
+                R.enemyHP = 0
+                R.enemyDist = 0
+                R.name = ""
+                R.target = ""
+                R.wantName = ""
+                R.wantSlot = 0
+                R.cast = nil
+                R.pendingCast = nil
+                R.nextSummonAt = 0
+                R.summonReadyAt = {}
+                R.burrowEvade = false
+                R.burrowSince = nil
+                R.critUntil = 0
+                R.critPending = false
+                R.evacCooldownUntil = now + 30
+                local waitS = math.max(15, math.floor(tonumber(CONFIG.RitualRetryDelay) or 12))
+                R.attempts = R.attempts or {}
+                R.skipUntil = R.skipUntil or {}
+                if tamedNowEvac then
+                    State.session.rituals = (State.session.rituals or 0) + 1
+                    R.attempts[enm] = nil
+                    R.skipUntil[enm] = nil
+                    R.nextStartAt = now + 3.0
+                    R.status = string.format("Tamed %s — ritual complete (evac ended it after the tame)", tostring(enm))
+                    R.lastResult = R.status
+                    log("Ten Shadows ritual complete: %s tamed (during low-HP evac)", tostring(enm))
+                else
+                    R.attempts[enm] = (tonumber(R.attempts[enm]) or 0) + 1
+                    R.skipUntil[enm] = now + waitS
+                    R.nextStartAt = now + waitS
+                    R.pausedLowHP = true
+                    R.status = string.format("Left the ritual area at low HP (bailed from %s, HP %d/%d) — ShadowRitual ended; retrying in %ds", tostring(enm), math.floor(hum.Health), math.floor(maxHP), waitS)
+                    R.lastResult = R.status
+                    log("Ritual safety: evacuation ended the %s ritual at HP %d/%d — retry in %ds (attempt %d)", tostring(enm), math.floor(hum.Health), math.floor(maxHP), waitS, R.attempts[enm])
+                    queueWebhook("Ritual low-HP evac", string.format("Bailed out of the %s ritual at HP %s/%s. ShadowRitual ended; retrying in %ds.", tostring(enm), tostring(math.floor(hum.Health)), tostring(math.floor(maxHP)), waitS), 0xF2A55C, "safety")
+                end
+                task.wait(0.2)
+                continue
+            end
+            releaseAllVirtual()
+            R.cast = nil
+            local edx, edz = root.Position.X - e.x, root.Position.Z - e.z
+            local eflat = math.sqrt(edx * edx + edz * edz)
+            local safeHere = (FN.safeZoneAt and FN.safeZoneAt(root.Position)) or false
+            local eelapsed = now - (e.startedAt or now)
+            R.status = string.format("LOW HP — evacuating to %s (%.0f studs left, %.0fs); leaving the ritual area ends ShadowRitual", tostring(e.label), eflat, eelapsed)
+            if not safeHere and eflat > 4 then
+                if not moveBlocked("ritualEvac") then
+                    stepToward(Vector3.new(e.x, root.Position.Y, e.z), 3.5, "ritualEvac", { face = false, tween = true, tweenSpeed = 170 })
+                end
+            elseif now - (R.lastEvacLog or 0) > 1.5 then
+                R.lastEvacLog = now
+                log("Ritual safety: reached %s (safe=%s) — waiting for ShadowRitual to clear", tostring(e.label), tostring(safeHere))
+            end
+            if eelapsed > 45 then
+                R.evac = nil
+                R.evacCooldownUntil = now + 30
+                R.pausedLowHP = true
+                R.status = string.format("Low HP (%d/%d) — evacuation took too long; holding & waiting for AutoHeal", math.floor(hum.Health), math.floor(maxHP))
+                log("Ritual safety: evacuation did not clear ShadowRitual within 45s — holding at HP %d/%d", math.floor(hum.Health), math.floor(maxHP))
+            end
+            task.wait(0.05)
+            continue
+        end
+
+        -- v1.2.22: low-HP pause / bail. With Auto-retry ON the toggle stays ON:
+        -- outside a ritual we wait for AutoHeal / a safe zone and resume; inside
+        -- a ritual we evac (above). With Auto-retry OFF the old behavior
+        -- (switch Auto Zen'in off) is kept.
+        if lowHP then
+            if CONFIG.RitualAutoRetry ~= true then
+                R.status = string.format("Low HP (%d/%d) — auto ritual stopped", math.floor(hum.Health), maxHP)
+                log("Auto ritual stopped: %s", R.status)
+                releaseAllVirtual()
+                releaseMove("ritual")
+                R.pausedToggles = nil
+                applyToggle("AutoZeninRitual", false)
+                task.wait(0.3)
+                continue
+            end
+            R.pausedLowHP = true
+            if R.phase == "charging" then
+                FN.setChargeKey(false)
+                R.chargeStartedAt = nil
+                R.phase = "idle"
+            end
             releaseAllVirtual()
             releaseMove("ritual")
-            applyToggle("AutoZeninRitual", false)
-            task.wait(0.3)
+            R.cast = nil
+            if ritualLive then
+                if now >= (R.evacCooldownUntil or 0) then
+                    local targetPos, safeName = nil, "safe zone"
+                    if FN.nearestSafePoint then targetPos, safeName = FN.nearestSafePoint(root.Position) end
+                    if typeof(targetPos) == "Vector3" then
+                        R.evac = { x = targetPos.X, z = targetPos.Z, label = tostring(safeName or "safe zone"), startedAt = now, ritualName = tostring(ritualName) }
+                        log("Ritual safety: HP %d/%d ≤ %d in the %s ritual — evacuating to %s", math.floor(hum.Health), math.floor(maxHP), bailHP, tostring(ritualName), tostring(safeName))
+                        queueWebhook("Ritual low-HP evac", string.format("HP %s/%s during the %s ritual — leaving the ritual area for %s so ShadowRitual ends instead of risking a life.", tostring(math.floor(hum.Health)), tostring(math.floor(maxHP)), tostring(ritualName), tostring(safeName)), 0xF2A55C, "safety")
+                    else
+                        R.status = string.format("Low HP (%d/%d) during the %s ritual — waiting for AutoHeal", math.floor(hum.Health), math.floor(maxHP), tostring(ritualName))
+                    end
+                else
+                    R.status = string.format("Low HP (%d/%d) — holding in the %s ritual; waiting for AutoHeal (evac on cooldown for %ds)", math.floor(hum.Health), math.floor(maxHP), tostring(ritualName), math.max(0, math.ceil((R.evacCooldownUntil or 0) - now)))
+                end
+            else
+                R.status = string.format("Low HP (%d/%d) — paused before the next ritual; waiting for AutoHeal / safe zone (resumes automatically)", math.floor(hum.Health), math.floor(maxHP))
+            end
+            task.wait(0.15)
             continue
+        end
+        if R.pausedLowHP then
+            if hum.Health > bailHP + 12 then
+                R.pausedLowHP = false
+                R.status = string.format("HP recovered (%d/%d) — resuming Auto Zen'in", math.floor(hum.Health), math.floor(maxHP))
+                log("Ritual safety: HP recovered to %d/%d — resuming", math.floor(hum.Health), math.floor(maxHP))
+                if not R.active then R.nextStartAt = math.min(tonumber(R.nextStartAt) or 0, now + 2) end
+            else
+                R.status = string.format("Low HP (%d/%d) — paused; healing before the next attempt (resumes at %d HP)", math.floor(hum.Health), math.floor(maxHP), math.floor(bailHP + 13))
+                task.wait(0.2)
+                continue
+            end
         end
 
         if type(ritualName) == "string" and ritualName ~= "" then
@@ -14008,6 +15220,24 @@ function FN.ritualLoop()
                 R.evadeDirZ = nil
                 R.burrowIgnoreUntil = 0
                 R.phase = "active"
+                -- v1.2.22: fresh fight state + remember where a ritual can start
+                R.startFails = 0
+                R.relocating = false
+                R.relocateGoal = nil
+                R.evac = nil
+                R.evacCooldownUntil = 0
+                R.pausedLowHP = false
+                R.cast = nil
+                R.pendingCast = nil
+                R.nextSummonAt = 0
+                R.summonReadyAt = {}
+                R.summonIdx = 0
+                R.m1ResumeAt = 0
+                R.positionTarget = nil
+                R.noToolsStop = false
+                R.deferredSince = nil
+                R.ritualSpot = root.Position
+                R.ritualArea = tostring(lp:GetAttribute("Area") or "")
                 FN.ritualStopConflicts()
                 log("Ten Shadows ritual active: %s", ritualName)
                 queueWebhook("Zen'in taming ritual", string.format("Taming ritual started: %s. Fighting/dodging with the camera untouched.", ritualName), 0x8E7CFF, "job")
@@ -14115,22 +15345,91 @@ function FN.ritualLoop()
                     R.phase = "combat"
                     local engage = clampf(CONFIG.FarmEngage, 4, 14)
                     local posMode = tostring(CONFIG.AttackPosition or "default")
-                    -- Tamed-shikigami assist (e.g. Divine Dogs) adds the damage
-                    -- the katana alone lacks (live: M1 ~3-4 vs the 150-HP prime;
-                    -- Dogs + Critical dropped it 150 -> 76 in ~22 s). Only TAMED
-                    -- tools are pressed — never the untamed target or other
-                    -- untamed shadows.
-                    if CONFIG.RitualSummons ~= false and now >= (R.nextSummonAt or 0) and tdist <= 30 then
-                        local ceNow = tonumber(lp:GetAttribute("CursedEnergy")) or 0
-                        local tool2, nm2, slot2 = FN.ritualTamedTool(ritualName)
-                        if tool2 and slot2 and ceNow >= 16 then
-                            R.nextSummonAt = now + clampf(CONFIG.RitualSummonInterval or 4, 2, 30)
-                            local okS = FN.tapRitualHotkey(slot2)
-                            if okS then
-                                log("Ritual assist: tapped %s (slot %s, CE %.0f)", tostring(nm2), tostring(slot2), ceNow)
+                    -- v1.2.22: tamed-shikigami assist. ALL tamed shikigami (never
+                    -- the untamed target or another untamed tool) are summoned in
+                    -- rotation, gated by the game's REAL Behavior cooldown and by
+                    -- the CE cost. Each tap uses a short cast window: M1 pauses
+                    -- ~0.24 s before the key and ~0.36 s after it so the in-flight
+                    -- swing does not eat the hotkey (Auto-Ability's v1.1.47
+                    -- finding). CE cost per tool is learned from the CE delta.
+                    local blockHeld = State.parry and State.parry.autoDown == true
+                    if R.pendingCast and now >= (R.pendingCast.at or 0) then
+                        local P = R.pendingCast
+                        R.pendingCast = nil
+                        local delta = (tonumber(P.before) or 0) - (tonumber(lp:GetAttribute("CursedEnergy")) or 0)
+                        if delta >= 4 and delta <= 120 then
+                            R.summonCost = R.summonCost or {}
+                            R.summonCost[P.name] = math.floor(delta + 0.5)
+                        end
+                    end
+                    local ceNow = tonumber(lp:GetAttribute("CursedEnergy")) or 0
+                    local maxCENow = tonumber(lp:GetAttribute("MaxCursedEnergy")) or 0
+                    local dangerBusy = (State.danger and (State.danger.activeNow == true
+                            or (State.danger.lastEscapeAt and (now - State.danger.lastEscapeAt) < 0.35)))
+                        or (State.dodge and State.dodge.at ~= nil)
+                        or (R.dodgeAt ~= nil)
+                    if R.cast then
+                        local C0 = R.cast
+                        if now >= (C0.at or 0) then
+                            if blockHeld and now - (C0.at or 0) < 1.2 then
+                                C0.at = now + 0.16
+                            else
+                                R.cast = nil
+                                if blockHeld then
+                                    R.nextSummonAt = now + 0.4
+                                else
+                                    local okS = FN.tapRitualHotkey(C0.slot)
+                                    R.m1ResumeAt = now + 0.36
+                                    R.summonReadyAt = R.summonReadyAt or {}
+                                    R.summonReadyAt[C0.name] = now + 2.0
+                                    R.tamedTools = nil
+                                    R.pendingCast = { name = C0.name, before = ceNow, at = now + 1.6 }
+                                    if okS then
+                                        log("Ritual assist: tapped %s (slot %s, CE %.0f) [rotating all tamed shikigami]", tostring(C0.name), tostring(C0.slot), ceNow)
+                                    end
+                                end
+                            end
+                        end
+                    elseif CONFIG.RitualSummons ~= false and tdist <= 30 and now >= (R.nextSummonAt or 0) then
+                        if not R.tamedTools or now - (R.tamedToolsAt or 0) >= 0.25 then
+                            R.tamedTools = FN.ritualTamedTools(ritualName)
+                            R.tamedToolsAt = now
+                        end
+                        local interval = clampf(tonumber(CONFIG.RitualSummonInterval) or 4, 2, 30)
+                        if maxCENow > 1 then
+                            if ceNow >= maxCENow * 0.65 then interval = math.max(1.6, interval * 0.5)
+                            elseif ceNow < maxCENow * 0.30 then interval = math.min(15, interval * 1.35) end
+                        end
+                        local readyList = {}
+                        for _, t in ipairs(R.tamedTools or {}) do
+                            local readyAt = tonumber(R.summonReadyAt and R.summonReadyAt[t.name]) or 0
+                            if t.ready and now >= readyAt and ceNow >= (tonumber(t.cost) or 16) + 4 then
+                                readyList[#readyList + 1] = t
+                            end
+                        end
+                        local critSoonSummon = (R.critUntil and now < R.critUntil)
+                            or (CONFIG.FarmUseCritical == true and now >= (R.nextCritAt or 0) - 0.55)
+                        if #readyList > 0 then
+                            R.summonIdx = ((tonumber(R.summonIdx) or 0) % #readyList) + 1
+                            local pick = readyList[R.summonIdx]
+                            if not blockHeld and not dangerBusy and not critSoonSummon then
+                                R.cast = { name = pick.name, slot = pick.slot, at = now + 0.24 }
+                                R.nextSummonAt = now + interval
+                            elseif blockHeld then
+                                R.nextSummonAt = now + 0.25
+                            else
+                                R.nextSummonAt = now + 0.3
                             end
                         else
-                            R.nextSummonAt = now + 6
+                            local cheapest = nil
+                            for _, t in ipairs(R.tamedTools or {}) do
+                                if t.ready and (not cheapest or (tonumber(t.cost) or 16) < (tonumber(cheapest.cost) or 16)) then cheapest = t end
+                            end
+                            if cheapest and ceNow < (tonumber(cheapest.cost) or 16) + 4 then
+                                R.nextSummonAt = now + 1.5
+                            else
+                                R.nextSummonAt = now + 0.5
+                            end
                         end
                     end
                     if R.positionTarget ~= target then
@@ -14224,7 +15523,7 @@ function FN.ritualLoop()
                     )
                     if weaponReady then
                         if posMode == "above" then facePositionPitched(aimPos) else facePosition(aimPos) end
-                        if now >= (R.nextAttackAt or 0) and not critSoon then
+                        if now >= (R.nextAttackAt or 0) and not critSoon and not R.cast and now >= (R.m1ResumeAt or 0) then
                             tapVirtual("M1", 0.075)
                             R.m1Taps = (R.m1Taps or 0) + 1
                             R.nextAttackAt = now + clampf(CONFIG.AttackInterval, 0.12, 1.2)
@@ -14235,11 +15534,7 @@ function FN.ritualLoop()
                             R.status = string.format("Ritual %s — equipping/drawing weapon before attacking %s", ritualName, tname)
                         else
                             R.status = string.format("Ritual %s — fighting %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
-                            local dangerBusy = (State.danger and (State.danger.activeNow == true
-                                    or (State.danger.lastEscapeAt and (now - State.danger.lastEscapeAt) < 0.35)))
-                                or (State.dodge and State.dodge.at ~= nil)
-                                or (R.dodgeAt ~= nil)
-                            if CONFIG.FarmUseCritical and now >= R.nextCritAt and now >= (R.critUntil or 0) and not dangerBusy then
+                            if CONFIG.FarmUseCritical and now >= R.nextCritAt and now >= (R.critUntil or 0) and not dangerBusy and not R.cast then
                                 facePosition(aimPos)
                                 R.critUntil = now + 0.92
                                 R.critPending = true
@@ -14288,6 +15583,15 @@ function FN.ritualLoop()
             R.critUntil = 0
             R.critPending = false
             R.critHpBefore = nil
+            -- v1.2.22: clear per-fight cast / summon state
+            R.cast = nil
+            R.pendingCast = nil
+            R.nextSummonAt = 0
+            R.summonReadyAt = {}
+            R.m1ResumeAt = 0
+            R.tamedTools = nil
+            R.tamedToolsAt = 0
+            R.positionTarget = nil
             local tamedNow = FN.ritualShadowTamed(endedName, tamed)
             if not tamedNow then
                 for _ = 1, 8 do
@@ -14296,23 +15600,97 @@ function FN.ritualLoop()
                     if FN.ritualShadowTamed(endedName, tamed) then tamedNow = true break end
                 end
             end
+            R.attempts = R.attempts or {}
+            R.skipUntil = R.skipUntil or {}
             if tamedNow then
                 State.session.rituals = (State.session.rituals or 0) + 1
+                R.attempts[endedName] = nil
+                R.skipUntil[endedName] = nil
+                R.startFails = 0
                 R.status = string.format("Tamed %s — ritual complete (tamed: %s)", endedName, tamed)
                 R.lastResult = R.status
                 log("Ten Shadows ritual complete: %s tamed", endedName)
                 queueWebhook("Zen'in taming ritual", string.format("Taming ritual complete: %s is tamed.\nTamed shadows: %s", endedName, tamed), 0x6BD09B, "job")
                 R.nextStartAt = os.clock() + 3.0
                 if not CONFIG.RitualChain then R.stopUntilReset = true end
+                -- v1.2.22: report the whole-tree completion + restore the hotbar
+                local allTamed = true
+                for _, e in ipairs(FN.ritualRoster()) do
+                    if not e.tamed then allTamed = false break end
+                end
+                if allTamed then
+                    R.status = string.format("Tamed %s — ALL Ten Shadows shikigami tamed (9/9)!", endedName)
+                    R.lastResult = R.status
+                    R.noToolsStop = true
+                    log("Ten Shadows: all 9 shikigami are tamed — the whole skill tree's rituals are complete")
+                    queueWebhook("Zen'in taming ritual", "All 9 Ten Shadows shikigami are tamed — the whole skill tree's rituals are complete.", 0x6BD09B, "job")
+                end
+                -- v1.2.22: keep the taming session going while another untried
+                -- tool is available; otherwise end it (restores leveling/guide
+                -- automation and the original hotbar).
+                local moreToTry = false
+                for _, e in ipairs(FN.ritualRoster()) do
+                    if not e.tamed and e.hasTool and not (R.sessionTried and R.sessionTried[e.name]) then
+                        moreToTry = true
+                        break
+                    end
+                end
+                if allTamed or not moreToTry then
+                    FN.ritualEndSession(allTamed and "all shikigami tamed" or "available tames done")
+                end
             else
-                R.status = string.format("Ritual ended without taming %s — toggle Auto Zen'in ritual off/on to try again", endedName)
-                R.lastResult = R.status
-                log("Ten Shadows ritual ended without taming: %s", endedName)
-                queueWebhook("Zen'in taming ritual", string.format("Ritual ended without taming %s. Auto ritual stopped for this attempt.", endedName), 0xF2A55C, "safety")
-                R.stopUntilReset = true
+                local retry = CONFIG.RitualAutoRetry == true
+                R.attempts[endedName] = (tonumber(R.attempts[endedName]) or 0) + 1
+                local attemptN = R.attempts[endedName]
+                local delay = retry and FN.ritualRetryDelay(endedName) or 8
+                if retry then
+                    -- v1.2.22: rotate to the next untried untamed shikigami; the
+                    -- failed name goes on a backoff and is retried later.
+                    R.skipUntil[endedName] = now + delay
+                    if R.sessionActive then
+                        R.sessionTried = R.sessionTried or {}
+                        R.sessionTried[endedName] = true
+                    end
+                    local other = nil
+                    for _, e in ipairs(FN.ritualRoster()) do
+                        if not e.tamed and e.hasTool and e.name ~= endedName
+                            and (not R.sessionTried or not R.sessionTried[e.name])
+                            and now >= (tonumber(R.skipUntil[e.name]) or 0) then
+                            other = e.name
+                            break
+                        end
+                    end
+                    if other then
+                        R.nextStartAt = now + 4.0
+                        R.status = string.format("Ritual ended without taming %s (attempt %d) — cycling to %s in 4s; %s retries in %ds", endedName, attemptN, other, endedName, math.ceil(delay))
+                    elseif R.sessionActive then
+                        -- v1.2.22: every available tool has had its attempt in
+                        -- this session — pause taming, resume leveling, retry
+                        -- later (the character levels up in between).
+                        FN.ritualEndSession("taming attempt(s) failed")
+                        R.nextStartAt = now + 30.0
+                        R.status = string.format("Ritual ended without taming %s (attempt %d) — taming paused for now; leveling resumes and will retry", endedName, attemptN)
+                    else
+                        R.nextStartAt = now + delay
+                        R.status = string.format("Ritual ended without taming %s (attempt %d) — will retry in %ds", endedName, attemptN, math.ceil(delay))
+                    end
+                    R.lastResult = R.status
+                    log("Ten Shadows ritual ended without taming: %s (attempt %d, backoff %ds, next %s)", endedName, attemptN, math.ceil(delay), other or "later")
+                    queueWebhook("Zen'in taming ritual", string.format("Ritual ended without taming %s (attempt %d). Auto-retry is ON: %s", endedName, attemptN, other and ("cycling to " .. other .. " next") or "will retry after leveling"), 0xF2A55C, "job")
+                    R.stopUntilReset = false
+                else
+                    R.status = string.format("Ritual ended without taming %s — toggle Auto Zen'in ritual off/on to try again", endedName)
+                    R.lastResult = R.status
+                    log("Ten Shadows ritual ended without taming: %s", endedName)
+                    queueWebhook("Zen'in taming ritual", string.format("Ritual ended without taming %s. Auto ritual stopped for this attempt.", endedName), 0xF2A55C, "safety")
+                    R.stopUntilReset = true
+                end
             end
             if (R.m1Taps or 0) > 0 then
                 log("Ritual M1 stream: %d tap(s)", tonumber(R.m1Taps) or 0)
+            end
+            if not R.sessionActive then
+                FN.ritualResumePausedToggles("the " .. tostring(endedName) .. " ritual ended")
             end
             R.active = false
             R.name = ""
@@ -14382,6 +15760,17 @@ function FN.ritualLoop()
                     R.secondPressed = true
                     R.lastKeyAt = now
                     local ok = FN.tapRitualHotkey(slot)
+                    if not ok then
+                        -- v1.2.22: the key send failed — allow an immediate retry
+                        -- inside the remaining TSUntamed window instead of giving
+                        -- up on the ritual (live 18:52–18:53: the 2nd press failed
+                        -- 3× while the prompt was up; a manual tap started it).
+                        R.secondPressed = false
+                        R.lastKeyAt = now - 1.6
+                        log("Ritual prompt seen for %s — second press key send failed, retrying inside the prompt window", tostring(name))
+                        task.wait(0.12)
+                        continue
+                    end
                     R.phase = "waiting_ritual"
                     R.status = string.format("Pressed %s again (slot %s) to start the %s ritual — waiting for ShadowRitual", tostring(name), tostring(slot), tostring(name))
                     log("Ritual prompt seen for %s — pressed hotkey slot %s again (%s)", tostring(name), tostring(slot), tostring(ok))
@@ -14394,31 +15783,79 @@ function FN.ritualLoop()
         end
 
         if R.phase == "waiting_prompt" and now - R.lastKeyAt > 1.8 then
-            R.status = string.format("No 'untamed' prompt appeared for %s — the game did not offer a ritual (check the tool/unlock, or whether this spot allows it)", tostring(R.wantName))
-            log("Ritual start failed: no TSUntamed prompt for %s", tostring(R.wantName))
-            R.phase = "idle"
-            R.lastResult = R.status
-            R.nextStartAt = now + 8.0
-            R.wantName = ""
-            R.stopUntilReset = true
+            startFailed(tostring(R.wantName), tonumber(R.wantSlot) or 0, "prompt", R, root, now)
         elseif R.phase == "waiting_ritual" and now - R.lastKeyAt > 3.0 then
-            R.status = string.format("Second press did not start ShadowRitual for %s — backing off", tostring(R.wantName))
-            log("Ritual start failed: no ShadowRitual after second press for %s", tostring(R.wantName))
-            R.phase = "idle"
-            R.lastResult = R.status
-            R.nextStartAt = now + 8.0
-            R.wantName = ""
-            R.stopUntilReset = true
+            startFailed(tostring(R.wantName), tonumber(R.wantSlot) or 0, "second", R, root, now)
         end
 
         if R.phase == "idle" or R.phase == "" then
-            if R.stopUntilReset then
-                R.status = R.lastResult ~= "" and R.lastResult or "Idle — toggle Auto Zen'in ritual off/on to run another ritual"
-                task.wait(0.2)
+            -- v1.2.22: wait for an automatic relocation to finish (travel runs
+            -- asynchronously); give up on it after 60 s and try again from here.
+            if R.relocating then
+                local goal = R.relocateGoal
+                local dist = goal and (goal - root.Position).Magnitude or 0
+                if goal and dist > 10 and now < (R.relocateAt or 0) then
+                    local an = tostring(lp:GetAttribute("Area") or "")
+                    R.status = string.format("Moving to a wild ritual spot (%.0f studs left, now in %s) — will retry there", dist, an ~= "" and an or "?")
+                    task.wait(0.25)
+                    continue
+                end
+                R.relocating = false
+                R.relocateGoal = nil
+                R.nextStartAt = now + 1.0
+                log("Ritual relocation finished (%.0f studs from the spot) — retrying", dist)
+                task.wait(0.1)
                 continue
             end
+            -- v1.2.22: cap one taming session at 7 minutes. If the tools cannot
+            -- be tamed right now, restore leveling so the character can grow
+            -- stronger and retry after the next job.
+            if R.sessionActive and now - (R.sessionStartedAt or now) > 420 then
+                log("Auto Zen'in: taming session timed out after 420s — pausing taming and resuming leveling")
+                FN.ritualEndSession("taming session timed out after 7 minutes")
+                R.nextStartAt = now + 60.0
+                R.status = "Taming session timed out after 7 minutes — leveling resumes; taming will retry later"
+                task.wait(0.3)
+                continue
+            end
+            if R.stopUntilReset then
+                -- v1.2.22: with Auto-retry ON the loop keeps watching the roster
+                -- so a newly learned node/tool (Auto-learn) or a re-equipped
+                -- tool resumes the whole-tree run without a manual toggle.
+                if CONFIG.RitualAutoRetry == true and R.noToolsStop then
+                    local toolN, nameN = FN.ritualNextTool()
+                    if toolN and nameN then
+                        R.stopUntilReset = false
+                        R.noToolsStop = false
+                        R.nextStartAt = now
+                        log("Auto Zen'in: untamed tool %s is available again — resuming", tostring(nameN))
+                    else
+                        local spec, eligible, why = FN.ritualLearnNext()
+                        if spec then
+                            R.status = string.format("Waiting for the skill tree: next %s (%s)%s", spec.name, spec.node, eligible and " — auto-learn is buying it" or (" — need " .. why))
+                        else
+                            R.status = "All Ten Shadows shikigami tamed (9/9) — nothing left to tame"
+                        end
+                        task.wait(1.0)
+                        continue
+                    end
+                else
+                    R.status = R.lastResult ~= "" and R.lastResult or "Idle — toggle Auto Zen'in ritual off/on to run another ritual"
+                    task.wait(0.25)
+                    continue
+                end
+            end
             if now < R.nextStartAt then
-                R.status = string.format("Next ritual in %.0fs", math.max(0, R.nextStartAt - now))
+                if R.noToolsStop then
+                    local spec, eligible, why = FN.ritualLearnNext()
+                    if spec then
+                        R.status = string.format("No untamed tool yet — waiting for the skill tree: next %s (%s)%s", spec.name, spec.node, eligible and " — auto-learn is buying it" or (" — need " .. why))
+                    else
+                        R.status = "All Ten Shadows shikigami tamed (9/9) — nothing left to tame"
+                    end
+                else
+                    R.status = string.format("Next ritual in %.0fs", math.max(0, R.nextStartAt - now))
+                end
                 task.wait(0.2)
                 continue
             end
@@ -14427,13 +15864,108 @@ function FN.ritualLoop()
                 task.wait(0.25)
                 continue
             end
-            local tool, name = FN.ritualNextTool()
+            -- v1.2.22: heal gate — do not open a ritual at low HP; wait for
+            -- AutoHeal / a safe zone (the toggle stays ON with Auto-retry).
+            -- Cap at 70% so the default AutoHeal threshold (85 HP) can always
+            -- satisfy it; the floor is bailHP + 12 / 60% so we never start in
+            -- the low-HP band we would immediately bail from.
+            local hpNeed = math.min(math.floor(maxHP * 0.70), math.max(bailHP + 12, math.floor(maxHP * 0.60)))
+            if hum.Health < hpNeed then
+                R.status = string.format("Waiting to heal before the next ritual (HP %d/%d — need ~%d); AutoHeal will bring it up", math.floor(hum.Health), math.floor(maxHP), hpNeed)
+                R.nextStartAt = now + 2.0
+                task.wait(0.25)
+                continue
+            end
+            -- v1.2.22: do not open a taming ritual in the middle of a job or
+            -- mission. Auto-Mission / Auto-Farm (and the JT phone) are paused
+            -- by ritualStopConflicts for the ritual and restored when it ends,
+            -- so finishing the current job first lets leveling and taming
+            -- alternate cleanly (a 220s guard covers a stuck job).
+            if not R.sessionActive and FN.ritualJobActive() then
+                if not R.deferredSince then R.deferredSince = now end
+                if now - R.deferredSince < 220 then
+                    local tN, nN = FN.ritualNextTool()
+                    R.status = string.format("Taming %s is available — waiting for the current job to finish (%ds) before starting the ritual (Auto-Mission/Farm will resume afterwards)", tostring(nN or "the next shikigami"), math.floor(now - R.deferredSince))
+                    task.wait(0.4)
+                    continue
+                end
+                R.status = "A job has been running for 220s — starting the taming ritual anyway (Auto-Mission/Farm resumes afterwards)"
+                log("Ritual: job gate timed out after 220s — starting the ritual anyway")
+            else
+                R.deferredSince = nil
+            end
+            -- A refusal count is per location: once we have been in a wild spot
+            -- for a while, the old count no longer triggers a relocation.
+            if R.startFails > 0 and not FN.ritualInSafeTown(root.Position) and now - (R.lastStartFailAt or 0) > 20 then
+                R.startFails = 0
+            end
+            local tool, name, blockedUntil = FN.ritualNextTool()
             if not tool or not name then
-                R.status = "No untamed Ten Shadows tool in your backpack — nothing to tame"
-                R.lastResult = R.status
-                R.stopUntilReset = true
+                local roster = FN.ritualRoster()
+                local untamedTools, notLearned = {}, {}
+                for _, e in ipairs(roster) do
+                    if not e.tamed then
+                        if e.hasTool then untamedTools[#untamedTools + 1] = e.name else notLearned[#notLearned + 1] = e.name end
+                    end
+                end
+                if #untamedTools == 0 then
+                    local spec, eligible, why = FN.ritualLearnNext(roster)
+                    if #notLearned == 0 then
+                        R.status = "All Ten Shadows shikigami tamed (9/9) — the whole skill tree's rituals are complete"
+                        R.stopUntilReset = CONFIG.RitualAutoRetry ~= true
+                        R.lastResult = R.status
+                        if CONFIG.RitualAutoHotbar ~= false and type(R.hotbarSaved) == "table" then
+                            FN.ritualRestoreHotbar("all shikigami tamed")
+                        end
+                        task.wait(0.4)
+                        continue
+                    end
+                    R.noToolsStop = true
+                    local specific = CONFIG.RitualTarget ~= "auto" and CONFIG.RitualTarget or nil
+                    if specific and FN.ritualShadowTamed(specific, tamed) then
+                        R.status = string.format("Ritual target %s is already tamed — set Ritual target to Auto to continue the tree", tostring(specific))
+                    elseif spec then
+                        R.status = string.format("No untamed tool in your backpack yet — waiting for the skill tree: next %s (%s)%s", spec.name, spec.node, eligible and " — auto-learn is buying it" or (" — need " .. why))
+                    else
+                        R.status = "No untamed Ten Shadows tool in your backpack — nothing to tame"
+                    end
+                    R.lastResult = R.status
+                    R.stopUntilReset = CONFIG.RitualAutoRetry ~= true
+                    R.nextStartAt = now + 6.0
+                    task.wait(0.35)
+                    continue
+                end
+                R.status = "Untamed tools are on retry backoff — waiting"
+                R.nextStartAt = now + 5.0
                 task.wait(0.3)
                 continue
+            end
+            if blockedUntil and blockedUntil > now then
+                R.status = string.format("Untamed tools on retry backoff — %s can be tried again in %.0fs (cycling when any other untamed tool is ready)", tostring(name), blockedUntil - now)
+                R.nextStartAt = blockedUntil
+                task.wait(0.25)
+                continue
+            end
+            -- v1.2.22: do not open a taming session while a dialogue/menu is open
+            -- (pausing AutoGuide mid-conversation would leave it hanging).
+            if lp:GetAttribute("InDialogue") == true or lp:GetAttribute("InMenu") == true
+                or lp:GetAttribute("InventoryOpen") == true or lp:GetAttribute("PhoneOpen") == true then
+                R.status = "Waiting for the open dialogue/menu to close before the taming session"
+                R.nextStartAt = now + 1.5
+                task.wait(0.25)
+                continue
+            end
+            -- v1.2.22: start a taming session when none is active. This pauses
+            -- the leveling/guide automation for the session and, when the
+            -- character is standing in a ritual-blocked town/safe area, starts
+            -- a relocation to a wild spot before the ritual.
+            if not R.sessionActive then
+                FN.ritualBeginSession(now, root.Position)
+                if R.relocating then
+                    R.status = "Taming session: moving to a wild spot for the ritual..."
+                    task.wait(0.2)
+                    continue
+                end
             end
             FN.ritualStopConflicts()
             local maxCEi = tonumber(lp:GetAttribute("MaxCursedEnergy")) or 0
@@ -14449,10 +15981,51 @@ function FN.ritualLoop()
                 task.wait(0.12)
                 continue
             end
+            -- v1.2.22: auto-hotbar. A tool that is owned but not on the 6-slot
+            -- bar (e.g. Great Serpent after a full bar, Round 46) can never be
+            -- pressed; the loadout puts the untamed target + the tamed
+            -- shikigami on the bar via Titan.Remotes.SetHotbar.
+            if CONFIG.RitualAutoHotbar ~= false then
+                local okH, slotH = FN.ritualEnsureLoadout(name)
+                if not okH then
+                    R.startFails = (R.startFails or 0) + 1
+                    R.lastStartFailAt = now
+                    R.skipUntil = R.skipUntil or {}
+                    if R.startFails >= 2 then
+                        R.skipUntil[name] = now + math.max(20, FN.ritualRetryDelay(name))
+                    end
+                    R.nextStartAt = now + 5.0
+                    R.status = string.format("%s is not on the hotbar and SetHotbar could not equip it (attempt %d) — retrying in 5s", tostring(name), R.startFails)
+                    R.lastResult = R.status
+                    log("Ritual hotbar: could not equip %s (SetHotbar unavailable or refused)", tostring(name))
+                    task.wait(0.3)
+                    continue
+                end
+            end
+            local toolNow = FN.ritualToolByName(name) or tool
+            local slotNow = FN.ritualToolSlot(toolNow) or 0
+            if slotNow == 0 then
+                R.startFails = (R.startFails or 0) + 1
+                R.lastStartFailAt = now
+                R.skipUntil = R.skipUntil or {}
+                R.skipUntil[name] = now + math.max(20, FN.ritualRetryDelay(name))
+                R.nextStartAt = now + 5.0
+                R.status = string.format("%s has no hotbar slot — cannot press its key; skipping it for now", tostring(name))
+                R.lastResult = R.status
+                log("Ritual start skipped: %s has no hotbar slot", tostring(name))
+                task.wait(0.3)
+                continue
+            end
             R.wantName = name
-            R.wantSlot = FN.ritualToolSlot(tool) or 0
+            R.wantSlot = slotNow
             R.secondPressed = false
             R.lastKeyAt = now
+            R.nextSummonAt = 0
+            R.cast = nil
+            R.pendingCast = nil
+            R.summonReadyAt = {}
+            R.tamedTools = nil
+            R.tamedToolsAt = 0
             local ok = FN.tapRitualHotkey(R.wantSlot)
             R.phase = "waiting_prompt"
             R.status = string.format("Pressed hotkey slot %s for %s — waiting for the 'untamed' prompt", tostring(R.wantSlot), name)
@@ -14922,7 +16495,13 @@ function FN.guideDriveDialogue(entry, now)
             if guiName == "Standing" and tostring(entry and entry.Id or "") == "standing_ct" then
                 patterns = { "get work", "work", "job", "errand", "task", "contract", "accept", "i'll", "i will", "i can", "can do", "do it", "deal", "alright", "ok", "okay", "yes", "sure", "continue", "next", "ask", "hello", "talk" }
             else
-                patterns = { "accept", "take", "examine", "help", "i'll", "i will", "i can", "can do", "do it", "deal", "alright", "yes", "sure", "okay", "ok", "agree", "continue", "next", "talk", "ask", "look" }
+                -- v1.2.22: Satoru Gojo's intro Story dialogue (new Ten Shadows
+                -- character, 18:29) offers "Got it. | About my grade... | Got
+                -- anything for me? | I want to leave the school. | Fight me for
+                -- real." — none of the old patterns matched "Got it.", so
+                -- AutoGuide pressed Q in a loop and never closed the dialogue.
+                -- "Got it." is the safe acknowledgement that advances the story.
+                patterns = { "accept", "take", "examine", "help", "i'll", "i will", "i can", "can do", "do it", "deal", "alright", "yes", "sure", "okay", "ok", "got it", "understood", "i see", "sound good", "thanks", "agree", "continue", "next", "talk", "ask", "look" }
                 -- v1.1.6: live 06:42 the Grade-3 vouch step offered "Would you vouch for me?"
                 -- but the generic "ask" pattern picked "Ask around" first, the vouch never
                 -- happened and the dialogue closed on its submenu. Match the guide step's own
@@ -15006,6 +16585,19 @@ function FN.guideLoop()
         end
         local T = G.talk
         local now = os.clock()
+        -- v1.2.22: never walk or fire prompts while a Ten Shadows taming ritual
+        -- is active. Live 18:56:09: AutoGuide was switched on during the Nue
+        -- ritual, walked to a shrine 300 studs away and its Kneel ended the
+        -- ritual (ShadowRitual ends when the character leaves the area). The
+        -- taming session normally pauses AutoGuide/AutoVouch; this guard also
+        -- covers a manual toggle during a fight.
+        if State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true then
+            G.status = "Paused: Ten Shadows taming ritual active"
+            T.active = false
+            releaseMove("guide")
+            task.wait(0.2)
+            continue
+        end
         -- v1.1.54: Auto-Vouch — run the GuideNext vouch/vouchwho step even
         -- while AutoFarm/AutoMission are ON and even if AutoGuide is OFF.
         local peek, peekPin = FN.guideCurrentEntry()
@@ -15025,13 +16617,19 @@ function FN.guideLoop()
         if G.shrineKneelAt ~= nil then
             if LocalPlayer:GetAttribute("Kneeling") == nil then
                 G.shrineKneelAt = nil
-            elseif not shrineMode and now - G.shrineKneelAt >= 0.8
+            -- v1.2.22: the "Kneel at the shrine" GuideNext step advanced only
+            -- after standing up again (live 18:36:41 knelt → still "Kneel at the
+            -- shrine" after 16 s → Shrine leave → GuideNext "Clock in for your
+            -- first job"). Stand up after ~7 s even if the guide still shows the
+            -- shrine step; if it has not advanced the loop will kneel again.
+            elseif (not shrineMode and now - G.shrineKneelAt >= 0.8
+                or now - G.shrineKneelAt >= 7.0)
                 and now - (G.lastShrineLeaveAt or 0) >= 1.5 then
                 G.lastShrineLeaveAt = now
                 ensureApi()
                 if API.ShrineRemote then
                     local okL = pcall(function() API.ShrineRemote:FireServer("leave") end)
-                    log("Guide shrine: stood up after auto-kneel (Shrine leave ok=%s)", tostring(okL))
+                    log("Guide shrine: stood up after auto-kneel (%s, Shrine leave ok=%s)", shrineMode and "guide still on the shrine step" or "guide advanced", tostring(okL))
                 end
             end
         end
@@ -15156,12 +16754,26 @@ function FN.guideLoop()
                                     G.shrineAttempts = (G.shrineAttempts or 0) + 1
                                     releaseMove("guide")
                                     facePosition(ppos)
-                                    if G.shrineAttempts % 2 == 0 then
+                                    -- v1.2.22: the shrine server refuses a kneel with
+                                    -- "Not now." (busy/held) while the character is
+                                    -- holding Charge (CursedCharging=true). Auto-Charge
+                                    -- for skills kept topping CE up and blocked 95
+                                    -- Kneel attempts in a row (18:31-18:35); the kneel
+                                    -- succeeded the moment Charge was released. Release
+                                    -- it and suppress auto-charge around the
+                                    -- interaction. Prefer fireproximityprompt (works);
+                                    -- fall back to InputHold only if that is missing.
+                                    State.charge.suppressUntil = os.clock() + 8
+                                    if LocalPlayer:GetAttribute("CursedCharging") == true then
+                                        FN.setChargeKey(false)
+                                        log("Guide shrine: released Charge (CursedCharging was true) — the server refuses Kneel while Charge is held")
+                                        task.wait(0.3)
+                                    end
+                                    local fired = firePromptHelper(prompt)
+                                    if not fired then
                                         pcall(function() prompt:InputHoldBegin() end)
                                         task.wait(0.12)
                                         pcall(function() prompt:InputHoldEnd() end)
-                                    else
-                                        pcall(function() firePromptHelper(prompt) end)
                                     end
                                     log("Guide shrine: fired 'Kneel' at the guide shrine (attempt %d, %.1f studs, max %s)", G.shrineAttempts, pd, tostring(maxD))
                                     G.status = string.format("At shrine: knelt (attempt %d) — waiting for the guide to advance", G.shrineAttempts)
@@ -16831,10 +18443,15 @@ local function refreshStatus(force)
         local ritualAttr = LocalPlayer:GetAttribute("ShadowRitual")
         local untamedAttr = LocalPlayer:GetAttribute("TSUntamed")
         local tamed = tostring(LocalPlayer:GetAttribute("TamedShadows") or "")
+        local okProg, progText = pcall(FN.ritualProgressText)
+        if not okProg or type(progText) ~= "string" then progText = "" end
+        local progFirst = progText ~= "" and (string.match(progText, "^[^\n]+") or "") or ""
         local rlines = {
             string.format("%s  •  phase: %s  •  %s", CONFIG.AutoZeninRitual and "ON" or "OFF", tostring(R.phase), tostring(R.status or "Off")),
             string.format("ShadowRitual=%s  •  TSUntamed=%s\nTamed: %s", tostring(ritualAttr or "nil"), tostring(untamedAttr or "nil"), tamed ~= "" and tamed or "none"),
         }
+        if progFirst ~= "" then rlines[#rlines + 1] = progFirst end
+        if R.cast then rlines[#rlines + 1] = string.format("Summon cast queued: %s (slot %s)", tostring(R.cast.name), tostring(R.cast.slot)) end
         if R.enemy and R.enemy.Parent then
             rlines[#rlines + 1] = string.format("Prime: %s  •  %.0f HP  •  %.0f studs", tostring(R.enemyName), tonumber(R.enemyHP) or 0, tonumber(R.enemyDist) or 0)
         end
@@ -16843,6 +18460,17 @@ local function refreshStatus(force)
         if State._lastRitualText ~= ritualText then
             State._lastRitualText = ritualText
             setDesc(State.ui.ritualStatus, ritualText)
+        end
+        if State.ui.ritualProgress then
+            local L = State.ritualLearn or {}
+            local plines = {}
+            if progText ~= "" then plines[#plines + 1] = progText end
+            plines[#plines + 1] = string.format("Auto-learn: %s  •  nodes bought this session: %d", tostring(L.status or "Idle"), tonumber(L.count) or 0)
+            local ptext = table.concat(plines, "\n")
+            if State._lastRitualProgressText ~= ptext then
+                State._lastRitualProgressText = ptext
+                setDesc(State.ui.ritualProgress, ptext)
+            end
         end
     end
 
@@ -18854,6 +20482,7 @@ local okInit, initErr = pcall(function()
     launch("webhook", webhookLoop)
     launch("keybinds", keybindSyncLoop)
     launch("ritual", FN.ritualLoop)
+    launch("zeninLearn", FN.ritualLearnLoop)
     launch("dodge", FN.ritualDodgeLoop)
     launch("market", FN.marketLoop)
     launch("guide", FN.guideLoop)
