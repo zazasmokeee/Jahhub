@@ -1258,6 +1258,23 @@
 --   in that area (nearest first); jtPhoneThink walks to the next unvisited Spot
 --   with stopDist 2.2 and marks it reached within 6 studs. Spots already
 --   reached are skipped for that stage/pin; jtKey stays keyed on the pin name.
+--
+-- v1.2.4 (2027-01-01 ~16:07 ET) — forest stage 2 stalled for 5+ min at "Clear
+--   the hollow" with no pin, no stage curse and no mission entities; the hub
+--   waited at the dead Taproot spot (jtLastCursePos fallback). Manual test:
+--   moving to the Hollow MissionKit Spot10/Ravine (660,235,6560) spawned stage-2
+--   entity 7ee52282… at (281,273,6996) (and the Gray Walker came back), and the
+--   hub resumed hunting. Changes:
+--   * FN.JTRoute.zoneSpotsFor(rootPos): finds the current MissionKit Zone and
+--     returns that zone's Spots (nearest first). When there is no pin AND no
+--     live stage curse (hunt), jtPhoneThink tours the zone's unvisited Spots
+--     (stopDist 2.2) and marks them visited for that stage/zone, instead of
+--     waiting at the last curse position forever.
+--   * Tween-rewind false positive: a 4-stud steering step "4 studs off target"
+--     counted as a rewind and forced Humanoid walking; the threshold is now
+--     max(7 studs, 75% of the step).
+--   * Humanoid-walking progress watchdog: if the current waypoint isn't getting
+--     closer for ~2 s (16 calls), repath (was: oscillating in place for 8 s).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1270,7 +1287,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.3"
+local APP_VERSION = "1.2.4"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -9132,6 +9149,49 @@ function FN.JTRoute.searchSpotsFor(pinName, rootPos)
     return nil
 end
 
+-- v1.2.4: with no pin and no live stage curse (forest "hunt" phases), visiting
+-- the current Zone's remaining MissionKit Spots makes the game spawn the next
+-- hidden curse (live 16:04:41: moving to Spot10/Ravine spawned stage-2 entity
+-- 7ee52282… at (281,273,6996) after 5+ minutes of waiting at a dead curse spot).
+-- Return the current zone's Spots (nearest first) + the zone number.
+function FN.JTRoute.zoneSpotsFor(rootPos)
+    local locs = workspace:FindFirstChild("Locations")
+    if not locs or typeof(rootPos) ~= "Vector3" then return nil end
+    for _, loc in ipairs(locs:GetChildren()) do
+        local kit = loc:FindFirstChild("MissionKit")
+        local spotsF = kit and kit:FindFirstChild("Spots")
+        local zonesF = kit and kit:FindFirstChild("Zones")
+        if spotsF and zonesF then
+            local zone = nil
+            for _, z in ipairs(zonesF:GetChildren()) do
+                if z:IsA("BasePart") then
+                    local lo, hi = z.Position - z.Size / 2, z.Position + z.Size / 2
+                    if rootPos.X >= lo.X and rootPos.X <= hi.X and rootPos.Z >= lo.Z and rootPos.Z <= hi.Z then
+                        zone = tonumber(z:GetAttribute("Zone"))
+                        break
+                    end
+                end
+            end
+            if zone then
+                local spots = {}
+                for i, s in ipairs(spotsF:GetChildren()) do
+                    if s:IsA("BasePart") and tonumber(s:GetAttribute("Zone")) == zone then
+                        spots[#spots + 1] = {
+                            idx = i, name = tostring(s.Name), at = s.Position,
+                            d = FN.JTRoute.flatDist(rootPos, s.Position),
+                        }
+                    end
+                end
+                if #spots > 0 then
+                    table.sort(spots, function(a, b) return a.d < b.d end)
+                    return spots, zone
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function FN.JTRoute.computePath(fromPos, goalPos)
     local ok, wps = pcall(function()
         local path = game:GetService("PathfindingService"):CreatePath({
@@ -9204,6 +9264,27 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                         rr.CFrame = CFrame.new(P.safePos + Vector3.new(0, 1.2, 0))
                         P.stuck = 0
                         log("Jujutsu Tech route: unstuck — moved back to the last safe position")
+                    end
+                end
+            end
+            -- v1.2.4: Humanoid-walking progress watchdog — if the current waypoint
+            -- is not getting closer for ~2 s, repath instead of walking into a tree
+            -- (live 15:57: the char oscillated in place for 8 s with cfWalk=false).
+            if P.cfWalk == false and type(P.wps) == "table" then
+                local wwp = P.wps[P.index or 1]
+                if wwp then
+                    local wd = FN.JTRoute.flatDist(cur, wwp.Position)
+                    if wd < (P.wpBest or math.huge) - 1.0 then
+                        P.wpBest = wd
+                        P.wpStuck = 0
+                    else
+                        P.wpStuck = (P.wpStuck or 0) + 1
+                    end
+                    if (P.wpStuck or 0) >= 16 then
+                        P.repaths = (P.repaths or 0) + 1
+                        P.wpStuck = 0
+                        P.wpBest = nil
+                        needNew = true
                     end
                 end
             end
@@ -9444,7 +9525,7 @@ function FN.JTRoute.walkLeg(goal, stopDist)
                 local _, r1 = getChar()
                 if r1 then
                     local off = (r1.Position - targetCFPos).Magnitude
-                    if off > math.max(4.0, stepDist * 0.6) then
+                    if off > math.max(7.0, stepDist * 0.75) then
                         P.rewinds = (P.rewinds or 0) + 1
                         log("Jujutsu Tech route: tween step ended %.0f studs off target — the game rewound it (rewind %d)", off, P.rewinds)
                         if P.rewinds >= 2 then
@@ -10124,6 +10205,43 @@ local function jtPhoneThink(now, callState)
                         log("Jujutsu Tech job %s: no pin — hunting the job's own curse %s at (%.0f,%.0f,%.0f)%s",
                             id, tostring(fbName or "?"), fbPos.X, fbPos.Y, fbPos.Z,
                             via and string.format(" — via door %s → %s", tostring(via.Name), tostring(via.Object)) or "")
+                    end
+                end
+                -- v1.2.4: no pin and no live stage curse — tour this zone's
+                -- remaining MissionKit Spots; reaching one spawns the next hidden
+                -- curse (forest hunt). Visited spots are skipped for this stage/zone.
+                if not fbPos then
+                    local _, rZ = getChar()
+                    local zspots, znum = FN.JTRoute.zoneSpotsFor(rZ and rZ.Position or nil)
+                    if zspots and #zspots > 0 then
+                        local ztag = tostring(id) .. "|" .. tostring(mm.stage) .. "|" .. tostring(znum)
+                        if State.mission.jtZoneSpotTag ~= ztag then
+                            State.mission.jtZoneSpotTag = ztag
+                            State.mission.jtZoneSpotsDone = {}
+                        end
+                        local doneZ = State.mission.jtZoneSpotsDone or {}
+                        local zpick = nil
+                        for _, sp in ipairs(zspots) do
+                            local k = tostring(znum) .. "|" .. tostring(sp.name)
+                            if not doneZ[k] then
+                                if rZ and FN.JTRoute.flatDist(rZ.Position, sp.at) <= 6.0 then
+                                    doneZ[k] = os.clock()
+                                elseif not zpick then
+                                    zpick = sp
+                                end
+                            end
+                        end
+                        State.mission.jtZoneSpotsDone = doneZ
+                        if zpick then
+                            tracked = { kind = "searchspot", name = "search spot", at = zpick.at + Vector3.new(0, 2.0, 0), stopDist = 2.2, spotName = zpick.name }
+                            tpos = tracked.at
+                            local zk = tostring(id) .. "|spot|" .. tostring(zpick.name) .. "|" .. tostring(mm.stage)
+                            if State.mission.jtZoneSpotKey ~= zk then
+                                State.mission.jtZoneSpotKey = zk
+                                log("Jujutsu Tech search: no pin and no live stage curse — visiting zone %s spot %s at (%.0f,%.0f,%.0f)",
+                                    tostring(znum), tostring(zpick.name), zpick.at.X, zpick.at.Y, zpick.at.Z)
+                            end
+                        end
                     end
                 end
             end
