@@ -1122,6 +1122,55 @@
 --   * behindDirFor now keeps following the target's true behind side while the
 --     target is NOT facing us (the classic behavior), and only locks the flank
 --     point while the enemy is facing us (orbit prevention).
+--
+-- v1.1.94 (2027-01-01 ~15:18 ET) — user reports: "it get stuck in a wall fix
+--   that" and "auto grip isnt waiting for the grip / its pressing it over and
+--   over again stopping the grip".
+--   * CFrame path-follow (walkLeg) raycasts each hop at chest height; if a
+--     collidable wall/cliff is in the way, or the character is embedded, it
+--     switches that path to Humanoid walking and restores the last safe
+--     position (plus an unstick fallback when walking is wedged).
+--   * The legacy non-sewer CFrame travel follower (jtTravelSegment) raycasts
+--     its next 24-stud hop too; a wall/cliff ahead makes it walk with the
+--     Humanoid instead of CFrame-stepping through geometry.
+--   * downedExecuteLoop now waits for the grip: one Execute (Grip) press, then
+--     2.0 s for the grip to finish, then one E tap, then 1.2 s before the next
+--     attempt (was B/E every 0.55 s, interrupting the grip).
+--
+-- v1.1.95 (2027-01-01 ~15:30 ET) — user requests:
+--   "try tweening instead of cfraing" / "use tween for the movements wit the
+--   pathfinding stuff" / "and its following the wrong path fix it" /
+--   "make it so that if players start killing you, you go away from them during
+--   missions (real players)".
+--   * walkLeg (PathfindingService waypoint follower) now moves with TweenService
+--     linear tweens along each waypoint segment at 95 studs/s, chained for up to
+--     0.5 s per mission tick (was 8-stud instant CFrame snaps per tick). The
+--     v1.1.94 wall/cliff + embedded checks run before every tween.
+--   * The legacy JT travel follower (jtTravelSegment) and all JTRoute direct
+--     steps (doors, loot detours, ring) plus runTo travel (mission/guide/vouch/
+--     manual waypoint) are tweened too. Combat positioning (Auto-Farm attach,
+--     dodge, retreat, ritual) keeps the instant CFrame step unchanged.
+--   * Path-follow re-syncs the cached waypoint index to the character's ACTUAL
+--     position. The live forest run got rewound ~136 studs every 4-5 s while
+--     P.index kept advancing, so the follower then aimed at a waypoint far
+--     ahead and cut across the map; it now detects the pullback, resumes from
+--     the nearest waypoint, and after 2 rewinds switches that path (and new
+--     paths for 20 s) to Humanoid walking. Rewind checks run after each tween too.
+--   * Pin-stuck watchdog: only idle-at-pin time counts (no Auto-Farm target, no
+--     mission fight, no recent HP loss) and a FAR (>120 studs) stage curse needs
+--     22 s of idle before the hub leaves a live search pin. Live forest: it had
+--     reached "The south slope (search)", fought there, then after 6 s ran 400+
+--     studs back to The Hollow for "Crawling Hands" and had to walk back again.
+--     Sticky jtStageCurse resets on a stage/pin key change so the no-pin fallback
+--     re-picks the nearest curse.
+--   * Real-player threat escape during missions: if another Player (never an
+--     NPC/curse) damages us, or their combat visual swings at us, while a mission
+--     is running (PhoneState=job / mission call / active job / JT job), the
+--     mission brain spends its ticks tween-stepping directly away from them
+--     (wall + floor aware direction fan, Humanoid fallback) for 10 s after the
+--     last hit (extended while they stay within 35 studs) and Auto-Farm pauses
+--     so nothing glues us to a curse while escaping. Config: PlayerThreatAvoid
+--     (default true), PlayerThreatRange 75, PlayerThreatHold 10.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1134,7 +1183,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.92"
+local APP_VERSION = "1.1.95"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1515,6 +1564,12 @@ local DEFAULT_CONFIG = {
     -- Travel
     TravelStep = 20,
     TravelDelay = 0.16,
+    -- v1.1.95: real players attacking during a mission → run away from them.
+    -- Range = how close a real player must be when we lose HP; Hold = seconds
+    -- to keep escaping after the last hit (extended while they stay close).
+    PlayerThreatAvoid = true,
+    PlayerThreatRange = 75,
+    PlayerThreatHold = 10,
     UnderMapHover = false,
     UnderMapDepth = -20,
     UnderMapSpeed = 90,
@@ -1571,7 +1626,8 @@ local PROFILE_KEYS = {
     "FarmStepDelay", "FarmUseCritical", "FarmCritInterval", "FarmLowHPStop", "FarmLowHP",
     "AutoPickup", "PickupRange", "PickupCorpses", "PickupHeads",
     "AutoMission", "MissionAutoStart", "MissionDebtMode", "MissionPayReserve", "MissionAutoCalls",
-    "TravelStep", "TravelDelay", "UnderMapHover", "UnderMapDepth", "UnderMapSpeed",
+    "TravelStep", "TravelDelay", "PlayerThreatAvoid", "PlayerThreatRange", "PlayerThreatHold",
+    "UnderMapHover", "UnderMapDepth", "UnderMapSpeed",
     "PanicSafeZone",
 }
 
@@ -1942,6 +1998,24 @@ local State = {
     },
     chants = { pending = {}, status = "Idle", count = 0, last = "" },
     retreat = { active = false, startedAt = 0, targetName = "", reason = "", disableParryOnEnd = false },
+    -- v1.1.95: real-player threat during a mission. If another Player (not an
+    -- NPC/curse) damages us while a mission is running, the mission brain runs
+    -- away from them until they leave us alone.
+    playerThreat = {
+        lastHP = nil,
+        untilAt = 0,
+        since = 0,
+        lastHitAt = 0,
+        attacker = nil,
+        attackerName = "",
+        attackerPos = nil,
+        combatAt = 0,
+        combatPlayer = nil,
+        combatName = "",
+        combatPos = nil,
+        loggedName = "",
+        safeLogAt = 0,
+    },
     parry = {
         swings = 0,
         bursts = 0,
@@ -3066,22 +3140,51 @@ local function stepToward(goal, stopDist, owner, opts)
     if CONFIG.HiddenMode == true then
         return FN.hiddenStep(cur, goal, d, stopDist, owner, opts)
     end
-    if not claimMove(owner, (tonumber(opts.delay) or CONFIG.TravelDelay) + 0.3) then return d, "busy" end
     local step = clampf(tonumber(opts.step) or CONFIG.TravelStep, 10, 32)
     local travel = math.min(step, d - stopDist)
     if travel < 0.5 then travel = math.min(step, d) end
     local np = cur + delta.Unit * travel
     root.Anchored = false
     root.AssemblyLinearVelocity = Vector3.zero
+    -- v1.1.95: optional TweenService travel (user: "use tween for the movements
+    -- wit the pathfinding stuff" / "try tweening instead of cfraing"). Callers
+    -- doing path-finding / mission travel pass tween = true; the character then
+    -- glides to the step target over travel/speed seconds instead of snapping.
+    -- Combat positioning (Auto-Farm attach, dodge, ritual) does NOT opt in and
+    -- keeps the instant CFrame step exactly as before.
+    local tweenDur = nil
+    if opts.tween == true then
+        local speed = clampf(tonumber(opts.tweenSpeed) or 150, 20, 400)
+        tweenDur = clampf(travel / speed, 0.04, 0.6)
+    end
+    if not claimMove(owner, (tonumber(opts.delay) or CONFIG.TravelDelay) + 0.3 + (tweenDur or 0)) then return d, "busy" end
+    local targetCF
     if opts.face == false then
         -- v1.1.31: keep the current orientation when the caller asked us NOT
         -- to face the goal. "Above" attach holds a downward pitch; writing
         -- CFrame.new(np) here reset that pitch to flat/forward on every
         -- reposition step, so M1s that landed right after a step went
         -- forward/middle instead of down at the target.
-        root.CFrame = root.CFrame - root.CFrame.Position + np
+        targetCF = root.CFrame - root.CFrame.Position + np
     else
-        root.CFrame = CFrame.new(np)
+        targetCF = CFrame.new(np)
+    end
+    if tweenDur then
+        local okT, tween = pcall(function()
+            return TweenService:Create(root, TweenInfo.new(tweenDur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = targetCF })
+        end)
+        if okT and tween then
+            local okPlay = pcall(function() tween:Play() end)
+            if okPlay then
+                task.wait(tweenDur + 0.015)
+            else
+                root.CFrame = targetCF
+            end
+        else
+            root.CFrame = targetCF
+        end
+    else
+        root.CFrame = targetCF
     end
     if opts.face ~= false and d - travel <= (stopDist + 3) then facePosition(goal) end
     return d, "stepping"
@@ -3125,7 +3228,9 @@ local function runTo(goalFn, stopDist, timeout, owner)
         if CONFIG.FarmLowHPStop and hum.Health <= CONFIG.FarmLowHP then return false, "low HP" end
         local goal = type(goalFn) == "function" and goalFn() or goalFn
         if not goal then return false, "target lost" end
-        local d, reason = stepToward(goal, stopDist, owner, { face = false })
+        -- v1.1.95: travel is tweened now (the step itself takes travel/speed
+        -- seconds), so the old inter-step delay only needs to be a tiny settle.
+        local d, reason = stepToward(goal, stopDist, owner, { face = false, tween = true, tweenSpeed = 150 })
         lastReason = reason or lastReason
         if not d then return false, reason or "no goal" end
         if d <= stopDist then
@@ -3135,7 +3240,7 @@ local function runTo(goalFn, stopDist, timeout, owner)
         if reason == "busy" then
             task.wait(0.08)
         else
-            task.wait(CONFIG.TravelDelay)
+            task.wait(0.02)
         end
     end
     releaseMove(owner)
@@ -5986,6 +6091,26 @@ local function onCombatVisual(pkt)
         root = r
         if pos and root then distance = (pos - root.Position).Magnitude end
     end
+    -- v1.1.95: notice real players attacking us (used by the mission player-threat
+    -- escape). The combat packet carries the attacker character; a real player's
+    -- Swing/Indicator/HitFlash aimed at us is early warning even before the HP
+    -- drop lands. NPC/curse attackers are deliberately ignored here.
+    do
+        local atkChar = (typeof(attacker) == "Instance") and attacker or nil
+        local pl = atkChar and Players:GetPlayerFromCharacter(atkChar) or nil
+        if pl and pl ~= LocalPlayer then
+            local T = State.playerThreat
+            local _, lr = getChar()
+            local ap = atkChar and entityPos(atkChar) or nil
+            local pd = (ap and lr) and (ap - lr.Position).Magnitude or math.huge
+            if involvedLocal or pd <= 30 then
+                T.combatAt = os.clock()
+                T.combatPlayer = pl
+                T.combatName = string.format("%s (@%s)", tostring(pl.DisplayName), tostring(pl.Name))
+                T.combatPos = ap
+            end
+        end
+    end
     -- v1.1.33 (user request: "auto block shouldnt block the whole time make it
     -- so auto block ONLY blocks during an attack nearby on YOU"): open a short
     -- Block window only for an attack visual from a nearby hostile that is
@@ -6822,7 +6947,10 @@ local function farmLoop()
         local vouchPause = active and CONFIG.AutoVouch == true and FN.vouchStepActive()
         local shrinePause = active and FN.shrineStepActive()
         local carryPause = active and carryingMissionBody()
-        if not active or ritualPause or vouchPause or shrinePause or carryPause or playerDowned or healPause then
+        -- v1.1.95: real players attacking during a mission → Auto-Farm pauses so
+        -- the mission brain can run away from them (no chasing/gluing while fleeing).
+        local pvpPause = active and now < (State.playerThreat.untilAt or 0)
+        if not active or ritualPause or vouchPause or shrinePause or carryPause or pvpPause or playerDowned or healPause then
             State.farm.target = nil
             State.farm.missionFighting = false
             if playerDowned then
@@ -6837,6 +6965,8 @@ local function farmLoop()
                 State.farm.reason = "Paused: guide shrine step (kneeling at the shrine)"
             elseif carryPause then
                 State.farm.reason = "Paused: carrying the mission body (cannot fight — heading to the exit)"
+            elseif pvpPause then
+                State.farm.reason = "Paused: real player attacking during the mission — running away"
             else
                 State.farm.reason = ritualPause and "Paused: Ten Shadows ritual" or "Off"
             end
@@ -8805,7 +8935,29 @@ function FN.JTRoute.walkLeg(goal, stopDist)
             -- fall back to Humanoid walking for the rest of this path.
             if P.cfWalk ~= false and (P.stuck or 0) >= 3 then
                 P.cfWalk = false
-                log("Jujutsu Tech route: CFrame path-follow was rewound — walking the rest with the Humanoid")
+                M.jtTweenBlockedUntil = now + 20
+                log("Jujutsu Tech route: tween path-follow was rewound — walking the rest with the Humanoid")
+            end
+            -- v1.1.94: if walking gets wedged in geometry, return to the last
+            -- known safe position so the Humanoid can continue (forest walls).
+            if P.cfWalk == false and (P.stuck or 0) >= 5 and P.safePos then
+                local _, rr = getChar()
+                if rr then
+                    local op = OverlapParams.new()
+                    op.FilterType = Enum.RaycastFilterType.Exclude
+                    op.FilterDescendantsInstances = { LocalPlayer.Character }
+                    local blockedNow = false
+                    for _, part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(rr.Position), Vector3.new(2.0, 4.0, 2.0), op)) do
+                        if part.CanCollide then blockedNow = true break end
+                    end
+                    if blockedNow then
+                        rr.Anchored = false
+                        rr.AssemblyLinearVelocity = Vector3.zero
+                        rr.CFrame = CFrame.new(P.safePos + Vector3.new(0, 1.2, 0))
+                        P.stuck = 0
+                        log("Jujutsu Tech route: unstuck — moved back to the last safe position")
+                    end
+                end
             end
             if (P.stuck or 0) >= 10 then
                 P.repaths = (P.repaths or 0) + 1
@@ -8840,10 +8992,41 @@ function FN.JTRoute.walkLeg(goal, stopDist)
             return "no-path"
         end
         P = { wps = wps, index = 2, goal = goal, computedAt = now, lastPos = cur, stuck = 0, repaths = repaths }
+        -- v1.1.95: after repeated rewinds, keep new paths on Humanoid walking for
+        -- a short cool-down instead of immediately tweening again.
+        if now < (M.jtTweenBlockedUntil or 0) then P.cfWalk = false end
         M.jtPath = P
     end
     P = M.jtPath
     if not P or not P.wps then return "no-path" end
+    -- v1.1.95: re-sync the cached path index to where the character ACTUALLY is.
+    -- The old follower kept P.index while the server rewound the character dozens
+    -- of waypoints back; it then aimed at a far-away waypoint and cut across the
+    -- map ("its following the wrong path"). If the nearest waypoint is well
+    -- behind P.index, count a rewind and resume from there; after 2 rewinds hand
+    -- the rest of this path to the Humanoid (server-legit walking) instead of
+    -- tweening into another pullback.
+    if P.cfWalk ~= false and type(P.wps) == "table" and #P.wps >= 2 and P.index then
+        local nearIdx, nearD = P.index, math.huge
+        local lo = math.max(1, P.index - 40)
+        local hi = math.min(#P.wps, P.index + 12)
+        for ii = lo, hi do
+            local ww = P.wps[ii]
+            local dd = ww and FN.JTRoute.flatDist(cur, ww.Position) or math.huge
+            if dd < nearD then nearD = dd; nearIdx = ii end
+        end
+        if nearD <= 24 and nearIdx < P.index - 4 then
+            P.rewinds = (P.rewinds or 0) + 1
+            if P.rewinds >= 2 then
+                P.cfWalk = false
+                M.jtTweenBlockedUntil = now + 20
+                log("Jujutsu Tech route: path-follow was rewound %d times — walking the rest with the Humanoid", P.rewinds)
+            else
+                log("Jujutsu Tech route: character was pulled back along the path — re-syncing to waypoint %d (was %d)", nearIdx, P.index)
+            end
+            P.index = nearIdx
+        end
+    end
     local wp = P.wps[P.index]
     while wp and P.index < #P.wps and FN.JTRoute.flatDist(cur, wp.Position) <= 3.0 do
         P.index = P.index + 1
@@ -8856,48 +9039,144 @@ function FN.JTRoute.walkLeg(goal, stopDist)
         return "arrived"
     end
     State.moveLock = { owner = "jtphone", expires = now + 1.2 }
-    -- v1.1.88: follow the navmesh waypoints with unanchored CFrame steps instead
-    -- of slow Humanoid:MoveTo walking (user request: "why doesn't it just cframe
-    -- the walkable path / tween it so it goes faster"). Each tick advances up to
-    -- 8 studs along the waypoint polyline, through the waypoints in order (no
-    -- corner cutting). If the game rewinds the steps (stuck climbs while the
-    -- path is active), cfWalk becomes false and the Humanoid walks the rest.
+    -- v1.1.95: follow the navmesh waypoints with TweenService instead of the
+    -- instant CFrame snaps of v1.1.88 ("try tweening instead of cfraing" /
+    -- "use tween for the movements wit the pathfinding stuff"). Each waypoint
+    -- segment is one linear tween at PATH_SPEED studs/s; segments are chained
+    -- for up to PATH_BUDGET seconds per tick so movement stays continuous while
+    -- still returning to the mission brain often enough to react. The v1.1.94
+    -- wall/cliff + embedded checks run before every tween; a wall, being
+    -- embedded, or repeated server rewinds hand the rest of the path to the
+    -- Humanoid (server-legit walking) instead of tweening into geometry or a
+    -- pullback.
+    local PATH_SPEED, PATH_BUDGET = 95.0, 0.5
     if wp and P.cfWalk ~= false then
-        local np = cur
-        local budget = 8.0
-        local i = P.index
-        local moved = 0
-        while i <= #P.wps and budget > 0.05 do
-            local w = P.wps[i]
-            local target = w.Position + Vector3.new(0, 2.8, 0)
-            local seg = target - np
-            local d = seg.Magnitude
-            if d <= budget then
-                np = target
-                budget = budget - d
-                moved = moved + d
-                i = i + 1
-            else
-                if d > 0.01 then
-                    np = np + seg.Unit * budget
-                    moved = moved + budget
+        if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
+        local t0 = os.clock()
+        while State.running and (os.clock() - t0) < PATH_BUDGET do
+            local ch0, r0 = getChar()
+            if not (ch0 and r0) then break end
+            cur = r0.Position
+            if FN.JTRoute.flatDist(cur, goal) <= stopDist then
+                M.jtPath = nil
+                if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
+                return "arrived"
+            end
+            wp = P.wps[P.index]
+            while wp and P.index < #P.wps and FN.JTRoute.flatDist(cur, wp.Position) <= 3.0 do
+                P.index = P.index + 1
+                wp = P.wps[P.index]
+            end
+            if not wp then wp = P.wps[#P.wps]; P.index = #P.wps end
+            if P.index >= #P.wps and FN.JTRoute.flatDist(cur, wp.Position) <= 2.5 then
+                M.jtPath = nil
+                if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
+                return "arrived"
+            end
+            local target = wp.Position + Vector3.new(0, 2.8, 0)
+            local delta = target - cur
+            local d = delta.Magnitude
+            if d < 0.05 then
+                if P.index >= #P.wps then
+                    M.jtPath = nil
+                    return "arrived"
                 end
-                budget = 0
+                P.index = P.index + 1
+                continue
+            end
+            -- v1.1.94: wall/cliff + embedded checks before every tween.
+            local rp = RaycastParams.new()
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.FilterDescendantsInstances = { ch0 }
+            local hit = workspace:Raycast(cur + Vector3.new(0, 1.8, 0), delta, rp)
+            local wallAhead = hit ~= nil and hit.Instance ~= nil and hit.Instance.CanCollide
+                and hit.Distance < d - 0.25
+            local embedded = false
+            do
+                local op = OverlapParams.new()
+                op.FilterType = Enum.RaycastFilterType.Exclude
+                op.FilterDescendantsInstances = { ch0 }
+                for _, part in ipairs(workspace:GetPartBoundsInBox(CFrame.new(cur), Vector3.new(2.0, 4.0, 2.0), op)) do
+                    if part.CanCollide then embedded = true break end
+                end
+            end
+            if embedded then
+                P.embeddedTicks = (P.embeddedTicks or 0) + 1
+            else
+                P.embeddedTicks = 0
+                P.safePos = cur
+            end
+            if wallAhead or (P.embeddedTicks or 0) >= 2 then
+                P.cfWalk = false
+                M.jtTweenBlockedUntil = os.clock() + 12
+                if (P.embeddedTicks or 0) >= 2 and P.safePos then
+                    r0.Anchored = false
+                    r0.AssemblyLinearVelocity = Vector3.zero
+                    r0.CFrame = CFrame.new(P.safePos + Vector3.new(0, 1.2, 0))
+                    P.stuck = 0
+                    log("Jujutsu Tech route: character was inside geometry — moved back to the last safe position and walking the waypoints")
+                else
+                    log("Jujutsu Tech route: wall ahead on the tween path — walking the waypoints with the Humanoid")
+                end
                 break
             end
-        end
-        if moved > 0.05 then
-            P.index = math.min(i, #P.wps)
-            root.Anchored = false
-            root.AssemblyLinearVelocity = Vector3.zero
-            root.CFrame = CFrame.new(np)
+            -- Tween along this waypoint segment.
+            local dur = clampf(d / PATH_SPEED, 0.05, 0.5)
+            local targetCF = r0.CFrame - r0.CFrame.Position + target
+            r0.Anchored = false
+            r0.AssemblyLinearVelocity = Vector3.zero
+            local okT, tween = pcall(function()
+                return TweenService:Create(r0, TweenInfo.new(dur, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), { CFrame = targetCF })
+            end)
+            if okT and tween then
+                local okPlay = pcall(function() tween:Play() end)
+                if okPlay then
+                    task.wait(dur + 0.02)
+                else
+                    r0.CFrame = targetCF
+                    task.wait(0.02)
+                end
+            else
+                r0.CFrame = targetCF
+                task.wait(0.02)
+            end
+            State.moveLock = { owner = "jtphone", expires = os.clock() + 1.2 }
+            local _, r1 = getChar()
+            if r1 then
+                local off = (r1.Position - target).Magnitude
+                if off > math.max(4.0, d * 0.6) then
+                    P.rewinds = (P.rewinds or 0) + 1
+                    log("Jujutsu Tech route: tween step ended %.0f studs off target — the game rewound it (rewind %d)", off, P.rewinds)
+                    if P.rewinds >= 2 then
+                        P.cfWalk = false
+                        M.jtTweenBlockedUntil = os.clock() + 20
+                        log("Jujutsu Tech route: tween path-follow keeps getting rewound — walking the rest with the Humanoid")
+                    end
+                    break
+                end
+            end
             if P.index >= #P.wps and wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+            if P.index < #P.wps then
+                P.index = P.index + 1
+            else
+                M.jtPath = nil
+                if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
+                return "arrived"
+            end
+            -- a curse came into range while pathing — let the mission brain
+            -- (Auto-Farm / combat) take over on the next tick
+            if CONFIG.AutoFarm == true and State.farm.target ~= nil then break end
+        end
+        if P.cfWalk ~= false then
             return "walking"
         end
     end
     if wp then
-        if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-        hum:MoveTo(wp.Position)
+        local _, rF, hF = getChar()
+        if hF then
+            if wp.Action == Enum.PathWaypointAction.Jump then hF.Jump = true end
+            hF:MoveTo(wp.Position)
+        end
     end
     return "walking"
 end
@@ -9050,7 +9329,7 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
                     M.status = string.format("Jujutsu Tech job %s — %s: stepping to door %s → %s (%.0f studs)",
                         id, phase, tostring(via.Name), tostring(via.Object), pFlat)
                     State.moveLock = { owner = "jtphone", expires = now + 0.6 }
-                    stepToward(via.At, 2.8, "jtphone", { face = false, step = 8, delay = 0.12 })
+                    stepToward(via.At, 2.8, "jtphone", { face = false, step = 8, delay = 0.12, tween = true, tweenSpeed = 120 })
                     State.moveLock = { owner = "jtphone", expires = now + 0.6 }
                     return true
                 end
@@ -9064,7 +9343,7 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
             -- to the door like the legacy follower, then fire its prompt.
             M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (CFrame, %.0f studs)",
                 id, phase, tostring(via.Name), tostring(via.Object), pFlat)
-            stepToward(via.At, 2.6, "jtphone", { face = false, step = 24, delay = 0.06 })
+                    stepToward(via.At, 2.6, "jtphone", { face = false, step = 24, delay = 0.06, tween = true, tweenSpeed = 170 })
             State.moveLock = { owner = "jtphone", expires = now + 1.2 }
             w = "walking"
         end
@@ -9087,7 +9366,7 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
                 M.status = string.format("Jujutsu Tech job %s — %s: at door %s but prompt not reachable (%.1f studs) — stepping closer",
                     id, phase, tostring(via.Name), pd)
                 if part then
-                    stepToward(part.Position, 2.0, "jtphone", { face = false, step = 5, delay = 0.1 })
+                    stepToward(part.Position, 2.0, "jtphone", { face = false, step = 5, delay = 0.1, tween = true, tweenSpeed = 80 })
                 end
             end
             State.moveLock = { owner = "jtphone", expires = now + 1.2 }
@@ -9141,7 +9420,7 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
                 M.status = string.format("Jujutsu Tech job %s — %s: stepping to %s (%s) %.0f studs",
                     id, phase, tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"), dFlat)
                 State.moveLock = { owner = "jtphone", expires = now + 0.6 }
-                stepToward(trackedPos + Vector3.new(0, 1.5, 0), 3.0, "jtphone", { face = false, step = 6, delay = 0.1 })
+                    stepToward(trackedPos + Vector3.new(0, 1.5, 0), 3.0, "jtphone", { face = false, step = 6, delay = 0.1, tween = true, tweenSpeed = 80 })
                 State.moveLock = { owner = "jtphone", expires = now + 0.6 }
                 return true
             end
@@ -9221,11 +9500,49 @@ local function jtTravelSegment(goalFn, stopDist, budget)
             local _, r0 = getChar()
             startPos = r0 and r0.Position or nil
         end
-        local d, reason = stepToward(goal, stopDist or 4.5, "jtphone", { face = false, step = 24, delay = 0.06 })
+        -- v1.1.94: never CFrame straight through forest cliffs/walls. Raycast
+        -- the next hop; if a collidable part blocks it, walk with the Humanoid
+        -- instead (the legacy CFrame follower wedged the character in a wall).
+        local wallAhead = false
+        do
+            local _, rn = getChar()
+            if rn and typeof(goal) == "Vector3" then
+                local toGoal = goal - rn.Position
+                local gd = toGoal.Magnitude
+                local stepLen = math.min(24.0, math.max(0.0, gd - (stopDist or 4.5)))
+                if stepLen > 0.6 then
+                    local rp = RaycastParams.new()
+                    rp.FilterType = Enum.RaycastFilterType.Exclude
+                    rp.FilterDescendantsInstances = { LocalPlayer.Character }
+                    local hit = workspace:Raycast(rn.Position + Vector3.new(0, 1.8, 0), toGoal.Unit * (stepLen + 1.2), rp)
+                    if hit and hit.Instance and hit.Instance.CanCollide then wallAhead = true end
+                end
+            end
+        end
+        if wallAhead then
+            local _, rn2, hn2 = getChar()
+            if rn2 and hn2 then
+                if type(goalFn) == "function" then goal = goalFn() or goal end
+                if typeof(goal) == "Vector3" then hn2:MoveTo(goal) end
+            end
+            last = "wall-walk"
+            if os.clock() - (State.mission.jtWallLogAt or 0) > 3 then
+                State.mission.jtWallLogAt = os.clock()
+                log("Jujutsu Tech travel: wall/cliff ahead — walking with the Humanoid instead of CFrame-stepping through it")
+            end
+            if startPos then
+                local _, r1 = getChar()
+                if r1 then maxD = math.max(maxD, (r1.Position - startPos).Magnitude) end
+            end
+            task.wait(0.1)
+            continue
+        end
+        -- v1.1.95: legacy travel follower steps are tweened now (was CFrame snap).
+        local d, reason = stepToward(goal, stopDist or 4.5, "jtphone", { face = false, step = 24, delay = 0.06, tween = true, tweenSpeed = 170 })
         last = tostring(reason or last)
         if not d then return last end
         if d <= (stopDist or 4.5) then return "arrived" end
-        if reason == "busy" then task.wait(0.07) else task.wait(0.06) end
+        if reason == "busy" then task.wait(0.07) else task.wait(0.03) end
         if startPos then
             local _, r1 = getChar()
             if r1 then maxD = math.max(maxD, (r1.Position - startPos).Magnitude) end
@@ -9372,6 +9689,10 @@ local function jtPhoneThink(now, callState)
                 State.mission.jtAtPinSince = nil
                 State.mission.jtPinHuntKey = nil
                 State.mission.jtNoNav = nil
+                -- v1.1.95: a new stage/pin means the old sticky stage-curse pick
+                -- (possibly a far-away leftover from the pin watchdog) must not
+                -- hijack the no-pin fallback — re-pick the nearest stage curse.
+                State.mission.jtStageCurse = nil
                 if via then
                     State.mission.jtWalkMode = id
                     State.mission.jtDoorAt = 0
@@ -9413,27 +9734,42 @@ local function jtPhoneThink(now, callState)
             if tpos and State.mission.jtPinHuntKey ~= pinKey and (phaseLow == "investigate" or phaseLow == "hunt") then
                 local _, r0 = getChar()
                 local atPin = r0 and FN.JTRoute.flatDist(r0.Position, tpos) <= 9.0
-                if atPin then
+                -- v1.1.95: do NOT abandon a live search pin while fighting there.
+                -- Live forest: the hub reached "The south slope (search)", fought
+                -- curses at the pin, then after only 6 s jumped to "Crawling Hands"
+                -- 400+ studs away in The Hollow — walking back and forth across the
+                -- map ("its following the wrong path"). Only idle-at-pin time counts
+                -- (no Auto-Farm target, no mission fight, no recent HP loss), and a
+                -- FAR stage curse needs a much longer idle wait before leaving the
+                -- pin; a close one still switches at 6 s as before.
+                local busyAtPin = (State.farm and State.farm.target ~= nil)
+                    or (State.farm and State.farm.missionFighting == true)
+                    or (now < (State.mission.underAttackUntil or 0))
+                if atPin and not busyAtPin then
                     State.mission.jtAtPinSince = State.mission.jtAtPinSince or now
-                else
+                elseif not atPin then
                     State.mission.jtAtPinSince = nil
                 end
-                if atPin and (now - (State.mission.jtAtPinSince or now)) > 6.0 then
+                if atPin and not busyAtPin and (now - (State.mission.jtAtPinSince or now)) > 6.0 then
                     local fbPin, fbPinPos, fbPinName = FN.JTRoute.stageCurse(id, tonumber(mm.stage) or 0)
                     if fbPin and fbPinPos and FN.JTRoute.flatDist(fbPinPos, tpos) > 12 then
-                        local pinName = tostring(tracked and tracked.name or "?")
-                        State.mission.jtPinHuntKey = pinKey
-                        State.mission.jtFbKey = pinKey
-                        tracked = { kind = "jobcurse", name = fbPinName or "job curse", at = fbPinPos }
-                        tpos = fbPinPos
-                        local _, rV = getChar()
-                        if rV and (rV.Position.Y - fbPinPos.Y) > 18 then
-                            local doorVia = FN.JTRoute.findDoorForCurse(fbPinPos)
-                            if doorVia then via = doorVia end
+                        local farCurse = FN.JTRoute.flatDist(fbPinPos, tpos) > 120
+                        local idleFor = now - (State.mission.jtAtPinSince or now)
+                        if not farCurse or idleFor > 22.0 then
+                            local pinName = tostring(tracked and tracked.name or "?")
+                            State.mission.jtPinHuntKey = pinKey
+                            State.mission.jtFbKey = pinKey
+                            tracked = { kind = "jobcurse", name = fbPinName or "job curse", at = fbPinPos }
+                            tpos = fbPinPos
+                            local _, rV = getChar()
+                            if rV and (rV.Position.Y - fbPinPos.Y) > 18 then
+                                local doorVia = FN.JTRoute.findDoorForCurse(fbPinPos)
+                                if doorVia then via = doorVia end
+                            end
+                            log("Jujutsu Tech job %s: idle at pin %s for %.0fs — going for the job's own curse %s at (%.0f,%.0f,%.0f)%s",
+                                id, pinName, idleFor, tostring(fbPinName or "?"), fbPinPos.X, fbPinPos.Y, fbPinPos.Z,
+                                via and string.format(" — via door %s → %s", tostring(via.Name), tostring(via.Object)) or "")
                         end
-                        log("Jujutsu Tech job %s: stuck at pin %s for 6s — going for the job's own curse %s at (%.0f,%.0f,%.0f)%s",
-                            id, pinName, tostring(fbPinName or "?"), fbPinPos.X, fbPinPos.Y, fbPinPos.Z,
-                            via and string.format(" — via door %s → %s", tostring(via.Name), tostring(via.Object)) or "")
                     end
                 end
             elseif not tpos then
@@ -9545,7 +9881,7 @@ local function jtPhoneThink(now, callState)
                             if FN.JTRoute.isSewerJob(id) then
                                 FN.JTRoute.walkLeg(lpPos, 3.5)
                             else
-                                stepToward(lpPos, 3.5, "jtphone", { face = false, step = 24, delay = 0.06 })
+                                stepToward(lpPos, 3.5, "jtphone", { face = false, step = 24, delay = 0.06, tween = true, tweenSpeed = 170 })
                             end
                         end
                         State.moveLock = { owner = "jtphone", expires = now + 1.2 }
@@ -9593,7 +9929,7 @@ local function jtPhoneThink(now, callState)
             State.mission.jtRing = (State.mission.jtRing or 0) + 1
             local ang = State.mission.jtRing * 0.45
             local goal = Vector3.new(tpos.X + math.cos(ang) * 5, tpos.Y, tpos.Z + math.sin(ang) * 5)
-            stepToward(goal, 2.0, "jtphone", { face = false, step = 10, delay = 0.14 })
+            stepToward(goal, 2.0, "jtphone", { face = false, step = 10, delay = 0.14, tween = true, tweenSpeed = 100 })
             return true
         end
         State.mission.phase = "jt_wait"
@@ -9717,6 +10053,168 @@ local function jtPhoneThink(now, callState)
     return false
 end
 
+-- ────────────────────────────────────────────────────────────────────────────
+-- v1.1.95: real-player threat escape during missions
+-- User: "make it so that if players start killing you, you go away from them
+-- during missions (real players)". Other Players (never NPCs/curses) that
+-- damage us, or swing at us, while a mission is running become the threat. The
+-- mission brain then spends its ticks tween-stepping directly AWAY from the
+-- attacker (wall/floor-aware direction pick, Humanoid fallback) and Auto-Farm
+-- pauses so nothing glues us to a curse while escaping.
+-- ────────────────────────────────────────────────────────────────────────────
+
+function FN.nearestRealPlayer(root)
+    local best, bestD, bestPos = nil, math.huge, nil
+    if not root then return nil, math.huge, nil end
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LocalPlayer and pl.Character then
+            local hrp = pl.Character:FindFirstChild("HumanoidRootPart")
+            local hum = pl.Character:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local d = (hrp.Position - root.Position).Magnitude
+                if d < bestD then best, bestD, bestPos = pl, d, hrp.Position end
+            end
+        end
+    end
+    return best, bestD, bestPos
+end
+
+function FN.missionRunningNow()
+    if LocalPlayer:GetAttribute("PhoneState") == "job" then return true end
+    if LocalPlayer:GetAttribute("MissionCall") ~= nil then return true end
+    if State.mission.jt ~= nil or State.mission.job ~= nil then return true end
+    local okJ, job = pcall(getJob)
+    return okJ and job ~= nil
+end
+
+-- Update the threat from HP drops + combat-visual warnings. Returns true while a
+-- real-player threat is active (flee now).
+function FN.playerThreatUpdate(now, hum, root)
+    local T = State.playerThreat
+    if CONFIG.PlayerThreatAvoid == false then
+        T.lastHP = hum.Health
+        T.untilAt = 0
+        T.attacker = nil
+        T.attackerName = ""
+        T.attackerPos = nil
+        return false
+    end
+    if not FN.missionRunningNow() then
+        T.lastHP = hum.Health
+        T.untilAt = 0
+        T.attacker = nil
+        T.attackerName = ""
+        T.attackerPos = nil
+        return false
+    end
+    local hp = hum.Health
+    local drop = (T.lastHP and (T.lastHP - hp)) or 0
+    T.lastHP = hp
+    local nearPl, nearD, nearPos = FN.nearestRealPlayer(root)
+    local thresh = clampf(tonumber(CONFIG.PlayerThreatRange) or 75, 30, 250)
+    local hold = clampf(tonumber(CONFIG.PlayerThreatHold) or 10, 4, 30)
+    local function open(pname, ppos, why)
+        local was = now < (T.untilAt or 0)
+        T.untilAt = math.max(T.untilAt or 0, now + hold)
+        T.attackerName = pname
+        T.attackerPos = ppos or T.attackerPos
+        T.lastHitAt = now
+        State.mission.underAttackUntil = math.max(State.mission.underAttackUntil or 0, now + hold)
+        if not was then
+            T.since = now
+            local pd = (ppos and root) and (ppos - root.Position).Magnitude or -1
+            log("PvP during mission: real player %s %s at %.0f studs (HP %d/%d) — going away from them",
+                pname, why, pd, math.floor(hp), math.floor(hum.MaxHealth or 100))
+        end
+    end
+    -- (1) damage taken while a real player is within range (or their attack visual just played)
+    if drop > 0.4 and nearPl and (nearD <= thresh or (now - (T.combatAt or 0)) < 1.5) then
+        T.attacker = nearPl
+        open(string.format("%s (@%s)", tostring(nearPl.DisplayName), tostring(nearPl.Name)), nearPos, "is damaging us")
+    end
+    -- (2) a real player's swing/hit visual aimed at us — react before the HP drop
+    if (now - (T.combatAt or 0)) < 1.5 and T.combatPlayer and T.combatPlayer.Parent then
+        local cpos = T.combatPos
+        if not cpos and T.combatPlayer.Character then
+            local hrp = T.combatPlayer.Character:FindFirstChild("HumanoidRootPart")
+            cpos = hrp and hrp.Position or nil
+        end
+        local cd = (cpos and root) and (cpos - root.Position).Magnitude or math.huge
+        if cd <= thresh then
+            T.attacker = T.combatPlayer
+            open(T.combatName ~= "" and T.combatName or tostring(T.combatPlayer.Name), cpos, "is swinging at us")
+        end
+    end
+    -- (3) while being attacked, keep the attacker position fresh
+    if T.attacker then
+        local ach = T.attacker.Character
+        if ach then
+            local hrp = ach:FindFirstChild("HumanoidRootPart")
+            local ah = ach:FindFirstChildOfClass("Humanoid")
+            T.attackerPos = (hrp and ah and ah.Health > 0) and hrp.Position or nil
+        else
+            T.attackerPos = nil
+        end
+    end
+    -- keep running while the attacker is still right next to us (even after the hold expires)
+    local ad = (T.attackerPos and root) and (T.attackerPos - root.Position).Magnitude or math.huge
+    if now >= (T.untilAt or 0) and ad <= 35 then
+        T.untilAt = now + 2.0
+    end
+    return now < (T.untilAt or 0)
+end
+
+-- One flee tick: tween-step directly away from the attacking real player,
+-- picking a direction that has no wall and has floor under the landing spot.
+function FN.playerThreatStep(now, root, hum)
+    local T = State.playerThreat
+    local apos = T.attackerPos
+    if not apos then
+        local ax, axD, axPos = FN.nearestRealPlayer(root)
+        if ax and axD <= 80 then apos = axPos; T.attacker = ax; T.attackerPos = axPos end
+    end
+    if not apos then
+        T.untilAt = 0
+        return false
+    end
+    local flat = Vector3.new(root.Position.X - apos.X, 0, root.Position.Z - apos.Z)
+    if flat.Magnitude < 0.6 then
+        flat = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5)
+        if flat.Magnitude < 0.05 then flat = Vector3.new(1, 0, 0) end
+    end
+    local away = flat.Unit
+    local range = 26.0
+    local rp = RaycastParams.new()
+    rp.FilterType = Enum.RaycastFilterType.Exclude
+    rp.FilterDescendantsInstances = { LocalPlayer.Character }
+    local bestDir, bestFree = away, -1
+    for _, ang in ipairs({ 0, 0.55, -0.55, 1.1, -1.1, 1.75, -1.75, 2.5, -2.5 }) do
+        local cosA, sinA = math.cos(ang), math.sin(ang)
+        local dir = Vector3.new(away.X * cosA - away.Z * sinA, 0, away.X * sinA + away.Z * cosA)
+        local hit = workspace:Raycast(root.Position + Vector3.new(0, 1.6, 0), dir * range, rp)
+        local free = hit and math.max(0, hit.Distance - 1.5) or range
+        local endPos = root.Position + dir * math.min(range, math.max(free, 3.0))
+        local floorHit = workspace:Raycast(endPos + Vector3.new(0, 6, 0), Vector3.new(0, -16, 0), rp)
+        if floorHit and floorHit.Instance and floorHit.Instance.CanCollide then
+            if free > bestFree + 0.5 then bestFree, bestDir = free, dir end
+            if free >= range - 1.0 then bestDir, bestFree = dir, free break end
+        end
+    end
+    local dist = 18.0
+    if bestFree >= 0 and bestFree < 12 then dist = math.max(6.0, bestFree * 0.75) end
+    State.moveLock = { owner = "playerthreat", expires = now + 0.8 }
+    local goal = Vector3.new(root.Position.X + bestDir.X * 40, root.Position.Y, root.Position.Z + bestDir.Z * 40)
+    local d = stepToward(goal, 0.5, "playerthreat", { face = false, step = dist, delay = 0.04, tween = true, tweenSpeed = 85 })
+    if not d and hum then pcall(function() hum:MoveTo(goal) end) end
+    State.moveLock = { owner = "playerthreat", expires = os.clock() + 0.8 }
+    State.mission.phase = "player_threat"
+    State.mission.status = string.format("PvP: running away from %s (%.0f studs, HP %d/%d)",
+        T.attackerName ~= "" and T.attackerName or "a real player",
+        (T.attackerPos and root) and (T.attackerPos - root.Position).Magnitude or -1,
+        math.floor(hum.Health), math.floor(hum.MaxHealth or 100))
+    return true
+end
+
 local function missionThink()
     local now = os.clock()
     local ch, root, hum = getChar()
@@ -9736,6 +10234,25 @@ local function missionThink()
         State.mission.underAttackUntil = now + 4.0
     end
     State.mission.lastHP = hum.Health
+    -- v1.1.95: real players attacking us during a mission → run away from them
+    -- first (before mission travel / fight / phone logic). Auto-Farm is paused
+    -- for the duration by farmLoop's pvpPause.
+    if FN.playerThreatUpdate(now, hum, root) then
+        if FN.playerThreatStep(now, root, hum) then return true end
+    elseif (State.playerThreat.untilAt or 0) > 0 then
+        local T = State.playerThreat
+        T.untilAt = 0
+        T.attacker = nil
+        T.attackerPos = nil
+        T.combatAt = 0
+        T.combatPlayer = nil
+        T.combatName = ""
+        T.combatPos = nil
+        log("PvP during mission: %s is no longer attacking — resuming the mission",
+            T.attackerName ~= "" and T.attackerName or "the player")
+        T.attackerName = ""
+        releaseMove("mission")
+    end
     handleMissionCallState(now)
     -- v1.1.43: Auto Jujutsu Tech phone gets first claim when enabled; when it
     -- has nothing to do (or is OFF) the Kagemura/Contractor Auto-Mission logic
@@ -13064,7 +13581,7 @@ function FN.guideLoop()
                                     -- works at ~6.5 studs, so only try to close a bigger gap.
                                     if (pd or 0) > 6.5 and pp then
                                         releaseMove("guide")
-                                        stepToward(pp, 2.2, "guide", { face = true, step = math.min(CONFIG.TravelStep, 10), delay = CONFIG.TravelDelay })
+                                        stepToward(pp, 2.2, "guide", { face = true, step = math.min(CONFIG.TravelStep, 10), delay = CONFIG.TravelDelay, tween = true, tweenSpeed = 100 })
                                         G.status = string.format("At guide pin: %s — approaching talk prompt (%.0f studs)", title, pd or 0)
                                     else
                                         releaseMove("guide")
@@ -13807,33 +14324,36 @@ function FN.downedExecuteLoop()
                     local now = os.clock()
                     local playerGripped = LocalPlayer:GetAttribute("Gripped") == true
                     local castPause = State.abilities and State.abilities.pauseAttackUntil and now < State.abilities.pauseAttackUntil
+                    -- v1.1.94: wait for the grip. The old loop pressed Execute (Grip)
+                    -- and E every 0.55 s; each new press cancelled the grip that was
+                    -- still playing (user: "auto grip isnt waiting for the grip" /
+                    -- "its pressing it over and over again stopping the grip").
+                    -- New flow: 1) one Execute/Grip press, then wait GRIP_WAIT s for
+                    -- the game's grip to finish; 2) one E tap, then wait EXEC_WAIT s;
+                    -- 3) only then start another grip attempt if still downed.
+                    local GRIP_WAIT, EXEC_WAIT = 2.0, 1.2
                     if playerGripped then
-                        -- v1.1.56: the game's own grip animation is running —
-                        -- do not press anything or move; let it finish.
-                        State.farm.reason = "Gripping downed target — holding still"
+                        -- the game's own grip animation is running — hold still.
+                        State.farm.reason = "Gripping downed target — holding still for the game's grip"
                     elseif now >= (State.farm.nextExecuteAt or 0) and not castPause then
-                        State.farm.nextExecuteAt = now + 0.55
-                        State.farm.executeAttempts = (State.farm.executeAttempts or 0) + 1
                         local nm = tostring(t:GetAttribute("CurseUserName") or t.Name)
-                        if State.farm.executeAttempts % 2 == 1 then
-                            -- v1.1.56: hold Grip a bit longer (0.30 s) — the game's
-                            -- Grip card shows a hold, and 0.1 s taps were often
-                            -- interrupted/cancelled (live 11:42-11:43: 50 s of retries).
-                            tapVirtual("Execute", 0.3)
-                            log("Auto-Farm: Execute on downed %s (attempt %d, %.0f studs)", nm, State.farm.executeAttempts, d)
+                        if State.farm.gripPhase ~= "grip" then
+                            State.farm.gripPhase = "grip"
+                            State.farm.nextExecuteAt = now + GRIP_WAIT
+                            State.farm.executeAttempts = (State.farm.executeAttempts or 0) + 1
+                            tapVirtual("Execute", 0.45)
+                            log("Auto-Farm: grip downed %s (attempt %d, %.0f studs) — waiting %.1fs for the grip", nm, State.farm.executeAttempts, d, GRIP_WAIT)
                         else
-                            if FN.tapKeyCode then
-                                local okK = pcall(FN.tapKeyCode, Enum.KeyCode.E, 0.08)
-                                if not okK then tapVirtual("M1", 0.075) end
-                            else
-                                tapVirtual("M1", 0.075)
-                            end
-                            log("Auto-Farm: E on downed %s (attempt %d, %.0f studs)", nm, State.farm.executeAttempts, d)
+                            State.farm.gripPhase = "idle"
+                            State.farm.nextExecuteAt = now + EXEC_WAIT
+                            if FN.tapKeyCode then pcall(FN.tapKeyCode, Enum.KeyCode.E, 0.08) else tapVirtual("M1", 0.075) end
+                            log("Auto-Farm: E on downed %s (attempt %d, %.0f studs) — waiting %.1fs before retrying", nm, State.farm.executeAttempts, d, EXEC_WAIT)
                         end
                     end
                 elseif State.farm.executeAttempts and State.farm.executeAttempts > 0 then
                     State.farm.executeAttempts = 0
                     State.farm.nextExecuteAt = 0
+                    State.farm.gripPhase = "idle"
                 end
             end
         end
