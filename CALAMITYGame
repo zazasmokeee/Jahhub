@@ -467,6 +467,21 @@
 --   along the tracked surface Y (a ~0.55 rad angle advance each step). It
 --   returns to attack only when the serpent resurfaces. No waiting, no
 --   stop-hp override; the low-HP stop is left as the user set it (OFF here).
+--
+-- v1.1.37 (2026-12-31 ~22:00 ET) — user feedback: "when it burrows it keeps
+-- just waiting for it to come up"; "make it so the player goes away and it
+-- comes back after it misses".
+--   * v1.1.36's orbit still waited for the serpent's Y to return before
+--     re-engaging, and the 21:55 run ended without a tame while it was still
+--     burrowed. v1.1.37 evades away/circles at ~12 studs only for the attack
+--     window: after at least 0.85 s once no red zone is active on the player
+--     (or 1.6 s at the latest), it logs "Great Serpent attack missed —
+--     returning to the snake", holds a 1.4 s surface-level return at the
+--     snake's XZ (aimPos uses the tracked surface Y, not the underground Y,
+--     so it does not dive under), and attacks/wait there. If the serpent is
+--     still underground after that, it evades again; when it resurfaces the
+--     normal behind/above attack resumes. attachLoop keeps skipping the glue
+--     hold while the target is underground.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -479,7 +494,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.36"
+local APP_VERSION = "1.1.37"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -3732,7 +3747,7 @@ local function buildUI()
     State.ui.ritualStatus = Zenin:Paragraph({ Title = "Ritual monitor", Desc = "Off." })
     registerToggle("AutoZeninRitual", Zenin, {
         Title = "Auto Zen'in Ten Shadows ritual",
-        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles. v1.1.34: allowed at Lives <= 1 even with LastLifeGuard ON — low-HP ritual stop and AutoHeal still apply. v1.1.35+: against Great Serpent, when it burrows the character keeps circling away at ~20 studs until it resurfaces/misses, then returns to attack.",
+        Desc = "Starts the taming ritual for an untamed shikigami tool in your backpack: taps its hotbar key once, waits for 'X is untamed - press again for the ritual' (TSUntamed, 4s), taps again, then fights/dodges the prime. Stops Auto-Mission/Farm/Pickup/Hover when a ritual starts so nothing else moves you; Auto-Block stays as set. Never touches the camera. Default OFF; a saved ON is restored on reload like other toggles. v1.1.34: allowed at Lives <= 1 even with LastLifeGuard ON — low-HP ritual stop and AutoHeal still apply. v1.1.37: against Great Serpent, when it burrows the character moves away/circles for the attack window, then returns to the snake's spot after the attack misses and re-engages.",
         Value = CONFIG.AutoZeninRitual == true,
         Callback = function(v)
             if State.uiSyncing then return end
@@ -8756,6 +8771,7 @@ function FN.ritualLoop()
                 R.burrowCount = 0
                 R.evadeDirX = nil
                 R.evadeDirZ = nil
+                R.burrowIgnoreUntil = 0
                 R.phase = "active"
                 FN.ritualStopConflicts()
                 log("Ten Shadows ritual active: %s", ritualName)
@@ -8788,51 +8804,71 @@ function FN.ritualLoop()
                     -- clear the evade and let the normal return/attack logic run.
                     local serpent = ritualName == "Great Serpent"
                     if type(R.surfaceY) ~= "number" then R.surfaceY = root.Position.Y end
+                    local sy = tonumber(R.surfaceY) or root.Position.Y
                     if serpent and not R.burrowEvade and math.abs(tpos.Y - root.Position.Y) <= 5 then
                         R.surfaceY = root.Position.Y
+                        sy = R.surfaceY
                     end
-                    local burrowed = serpent and tpos.Y < (tonumber(R.surfaceY) or root.Position.Y) - 6
-                    if burrowed then
-                        R.phase = "burrow_evade"
-                        R.burrowEvade = true
-                        if not R.burrowSince then
-                            R.burrowSince = now
-                            R.burrowCount = (R.burrowCount or 0) + 1
-                            log("Great Serpent burrowed — circling away until it resurfaces")
-                        end
-                        local sy = tonumber(R.surfaceY) or root.Position.Y
-                        local rx, rz = root.Position.X - tpos.X, root.Position.Z - tpos.Z
-                        local rd = math.sqrt(rx * rx + rz * rz)
-                        -- v1.1.36: keep moving for the whole burrow — never stop
-                        -- and wait at a fixed radius. If very close to the burrow,
-                        -- push directly away; otherwise orbit the snake at ~20
-                        -- studs, continuously advancing around it at surface Y.
-                        local evadeGoal
-                        if rd < 6 then
-                            local ax, az = rx, rz
-                            if rd < 0.5 then
-                                ax, az = R.evadeDirX or 1, R.evadeDirZ or 0
-                            else
-                                ax, az = ax / rd, az / rd
+                    local underground = serpent and tpos.Y < sy - 6
+                    local aimPos = tpos
+                    if underground then
+                        -- v1.1.37: go away only for the attack window, then come
+                        -- back even if the snake is still under. It must not wait
+                        -- for the snake to resurface. Return after ≥0.85 s once no
+                        -- red-zone is active on us (or at 1.6 s at the latest), stay
+                        -- at the surface near the snake for 1.4 s, then dodge again
+                        -- if it is still underground.
+                        local elapsed = R.burrowEvade and (now - (R.burrowSince or now)) or 0
+                        local dangerNow = State.danger and State.danger.activeNow == true
+                        local attackOver = R.burrowEvade and elapsed >= 0.85 and (elapsed >= 1.6 or not dangerNow)
+                        local canStart = (not R.burrowEvade) and now >= (R.burrowIgnoreUntil or 0)
+                        if canStart or (R.burrowEvade and not attackOver) then
+                            if not R.burrowEvade then
+                                R.burrowEvade = true
+                                R.burrowSince = now
+                                R.burrowCount = (R.burrowCount or 0) + 1
+                                log("Great Serpent burrowed — moving away; will return after its attack misses")
                             end
-                            R.evadeDirX, R.evadeDirZ = ax, az
-                            evadeGoal = Vector3.new(root.Position.X + ax * 12, sy, root.Position.Z + az * 12)
-                        else
-                            local theta = math.atan2(rz, rx) + 0.55
-                            R.evadeDirX, R.evadeDirZ = math.cos(theta), math.sin(theta)
-                            evadeGoal = Vector3.new(tpos.X + math.cos(theta) * 20, sy, tpos.Z + math.sin(theta) * 20)
+                            R.phase = "burrow_evade"
+                            local rx, rz = root.Position.X - tpos.X, root.Position.Z - tpos.Z
+                            local rd = math.sqrt(rx * rx + rz * rz)
+                            local evadeGoal
+                            if rd < 6 then
+                                local ax, az = rx, rz
+                                if rd < 0.5 then
+                                    ax, az = R.evadeDirX or 1, R.evadeDirZ or 0
+                                else
+                                    ax, az = ax / rd, az / rd
+                                end
+                                R.evadeDirX, R.evadeDirZ = ax, az
+                                evadeGoal = Vector3.new(root.Position.X + ax * 10, sy, root.Position.Z + az * 10)
+                            else
+                                local theta = math.atan2(rz, rx) + 0.55
+                                R.evadeDirX, R.evadeDirZ = math.cos(theta), math.sin(theta)
+                                evadeGoal = Vector3.new(tpos.X + math.cos(theta) * 12, sy, tpos.Z + math.sin(theta) * 12)
+                            end
+                            R.status = string.format("Ritual Great Serpent — it burrowed; moving away (%.0f studs, returning after it misses)", rd)
+                            if not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
+                                stepToward(evadeGoal, 1.0, "ritual", { face = false, step = 8, delay = 0.08 })
+                                R.nextMoveAt = now + 0.08
+                            end
+                            task.wait(0.06)
+                            continue
+                        elseif attackOver then
+                            R.burrowEvade = false
+                            R.burrowSince = nil
+                            R.evadeDirX, R.evadeDirZ = nil, nil
+                            R.burrowIgnoreUntil = now + 1.4
+                            log("Great Serpent attack missed — returning to the snake")
                         end
-                        R.status = string.format("Ritual Great Serpent — it burrowed; circling away (%.0f studs from snake, %.0f HP)", rd, thum.Health)
-                        if not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
-                            stepToward(evadeGoal, 1.0, "ritual", { face = false, step = 14, delay = 0.08 })
-                            R.nextMoveAt = now + 0.05
-                        end
-                        task.wait(0.06)
-                        continue
+                        -- Aim at the surface spot above the snake while it is still
+                        -- under, so the return does not dive underground with it.
+                        aimPos = Vector3.new(tpos.X, sy, tpos.Z)
                     elseif R.burrowEvade then
                         R.burrowEvade = false
                         R.burrowSince = nil
                         R.evadeDirX, R.evadeDirZ = nil, nil
+                        R.burrowIgnoreUntil = 0
                         log("Great Serpent resurfaced — returning to attack")
                     end
                     R.phase = "combat"
@@ -8860,34 +8896,34 @@ function FN.ritualLoop()
                         R.positionTarget = target
                         R.positionSince = now
                     end
-                    local goal, goalStop = tpos, engage
+                    local goal, goalStop = aimPos, engage
                     local attackOK = tdist <= engage
-                    if posMode == "behind" and tpos and target then
+                    if posMode == "behind" and aimPos and target then
                         local hrp = target:FindFirstChild("HumanoidRootPart")
                         local lv = hrp and hrp.CFrame.LookVector or target:GetPivot().LookVector
                         local fx, fz = lv.X, lv.Z
                         local fm = math.sqrt(fx * fx + fz * fz)
                         if fm < 0.05 then fx, fz = 1, 0 else fx, fz = fx / fm, fz / fm end
-                        goal = Vector3.new(tpos.X - fx * 3.2, tpos.Y, tpos.Z - fz * 3.2)
+                        goal = Vector3.new(aimPos.X - fx * 3.2, aimPos.Y, aimPos.Z - fz * 3.2)
                         goalStop = 2.0
                         local gd = (root.Position - goal).Magnitude
-                        local behind = ((root.Position.X - tpos.X) * fx + (root.Position.Z - tpos.Z) * fz) < -0.5
+                        local behind = ((root.Position.X - aimPos.X) * fx + (root.Position.Z - aimPos.Z) * fz) < -0.5
                         local fallback = (now - (R.positionSince or now)) > 3.5
                         attackOK = (((gd <= 2.8 and behind) or fallback) and tdist <= 11)
-                    elseif posMode == "above" and tpos then
-                        goal = Vector3.new(tpos.X, tpos.Y + 8.0, tpos.Z)
+                    elseif posMode == "above" and aimPos then
+                        goal = Vector3.new(aimPos.X, aimPos.Y + 8.0, aimPos.Z)
                         goalStop = 1.5
-                        local horiz = math.sqrt((root.Position.X - tpos.X) ^ 2 + (root.Position.Z - tpos.Z) ^ 2)
-                        attackOK = (root.Position.Y - tpos.Y) >= 4.5 and horiz <= 4.5 and tdist <= 11
+                        local horiz = math.sqrt((root.Position.X - aimPos.X) ^ 2 + (root.Position.Z - aimPos.Z) ^ 2)
+                        attackOK = (root.Position.Y - aimPos.Y) >= 4.5 and horiz <= 4.5 and tdist <= 11
                     end
                     -- Default: move to the camera-facing side of the prime (camera read
                     -- only) so its M1s travel toward the target without aiming the camera.
-                    if posMode ~= "behind" and posMode ~= "above" and tpos then
-                        local camGoal, camFwd = FN.cameraAlignedGoal(tpos, 4.2)
+                    if posMode ~= "behind" and posMode ~= "above" and aimPos then
+                        local camGoal, camFwd = FN.cameraAlignedGoal(aimPos, 4.2)
                         if camFwd then
                             goal = camGoal
                             goalStop = 1.6
-                            attackOK = tdist <= math.max(engage, 9.5) and FN.cameraAlignedTo(tpos, root.Position, 0.4)
+                            attackOK = tdist <= math.max(engage, 9.5) and FN.cameraAlignedTo(aimPos, root.Position, 0.4)
                         end
                     end
                     -- v1.1.31: reposition FIRST, then aim and M1. Previously the
@@ -8899,7 +8935,7 @@ function FN.ritualLoop()
                         if posMode == "behind" then
                             R.status = string.format("Ritual %s — moving behind %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
                         elseif posMode == "above" then
-                            R.status = string.format("Ritual %s — rising above %s (%.0f HP, %.1f studs up)", ritualName, tname, thum.Health, root.Position.Y - tpos.Y)
+                            R.status = string.format("Ritual %s — rising above %s (%.0f HP, %.1f studs up)", ritualName, tname, thum.Health, root.Position.Y - aimPos.Y)
                         elseif FN.cameraFlatForward() then
                             R.status = string.format("Ritual %s — aligning %s in view (camera untouched; %.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
                         else
@@ -8920,7 +8956,7 @@ function FN.ritualLoop()
                     local chNow = LocalPlayer.Character
                     if chNow and chNow:GetAttribute("HasWeapon") ~= true then weaponReady = false end
                     if weaponReady then
-                        if posMode == "above" then facePositionPitched(tpos) else facePosition(tpos) end
+                        if posMode == "above" then facePositionPitched(aimPos) else facePosition(aimPos) end
                         if now >= (R.nextAttackAt or 0) then
                             tapVirtual("M1", 0.075)
                             R.m1Taps = (R.m1Taps or 0) + 1
@@ -8971,6 +9007,7 @@ function FN.ritualLoop()
             R.burrowSince = nil
             R.evadeDirX = nil
             R.evadeDirZ = nil
+            R.burrowIgnoreUntil = 0
             local tamedNow = FN.ritualShadowTamed(endedName, tamed)
             if not tamedNow then
                 for _ = 1, 8 do
