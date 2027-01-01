@@ -747,6 +747,28 @@
 --     route door (route.via); other maps keep the legacy CFrame travel, and a
 --     no-path result falls back to it (unless the map rewinds, which turns
 --     walk mode back on).
+--
+-- v1.1.54 (2027-01-01 ~11:45 ET) — two user requests:
+--   * "make it kill the curse that needs to be killed in the job its just
+--     fighting any curse": during an active Jujutsu Tech mission, Auto-Farm
+--     now only accepts the job's own targets — mission curses tagged
+--     Mission=<job> with MissionStage matching the current MissionMarkers
+--     stage, CurseUser bosses tagged MissionTarget/MissionCrowd=<MissionWith>,
+--     or (as fallbacks) curses standing on the tracked pin, or curses
+--     attacking us within 35 studs. Later-stage and ordinary world curses are
+--     not chased. Mission targets get a big score preference near the pin.
+--     (Live forest 11:35: Auto-Farm chased a MissionStage=2 curse down into
+--     The Hollow while the mission was still stage 1 at The north terrace.)
+--   * "when you need a vouch to automatically get the vouch add that as a
+--     toggle too": new CONFIG.AutoVouch toggle (default ON, Progression
+--     tab). When Grade EXP is full the game's GuideNext shows "Get a vouch" /
+--     "Ask {name} for a vouch" (vouch / vouchwho). Auto-Vouch runs that step
+--     between jobs: walks to the Grade 2+ sorcerer, opens the talk prompt and
+--     picks the "vouch" dialogue choice (AutoGuide's matcher, v1.1.6), while
+--     JT auto Clock In, Auto-Mission work and Auto-Farm movement are held.
+--     When the guide advances to "Clock in for your assessment" (assess), the
+--     normal auto Clock In takes over and runs the assessment. Works even if
+--     AutoGuide is OFF.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -759,7 +781,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.53"
+local APP_VERSION = "1.1.54"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -1086,6 +1108,7 @@ local DEFAULT_CONFIG = {
 
     -- Category 3: missions / progression helpers
     AutoGuide = false,
+    AutoVouch = true, -- v1.1.54: when Grade EXP is full, run the GuideNext vouch step between jobs
     InvestPriority = "Strength,Agility,Defense,Reserves,Output,Barrier,Intelligence",
     AutoInvest = true,
     AutoStillThere = false,
@@ -1533,7 +1556,7 @@ local State = {
         headsIncome = 0,
         boughtCount = 0,
     },
-    guide = { status = "Off", lastEntryId = "", lastWalkAt = 0 },
+    guide = { status = "Off", lastEntryId = "", lastWalkAt = 0, vouchActive = false, vouchLastLogAt = 0 },
     invest = { status = "Off", total = 0, lastAt = 0, lastStat = "", errors = 0 },
     codex = { status = "Off", ready = 0, total = 0, exp = 0, found = 0, claims = 0, lastClaimAt = 0, lastOpenAt = 0, dataAt = 0, hooked = false, lastResult = "" },
     shrines = { status = "Idle", busy = false, total = 0, known = 0, unlocked = 0 },
@@ -1662,6 +1685,9 @@ local State = {
         jtRecoverAt = 0,
         jtRecoverCount = 0,
         jtNoPathAt = 0,
+        -- v1.1.54: current Jujutsu Tech MissionMarkers snapshot for Auto-Farm
+        -- job-target filtering (job name, stage, tracked pin)
+        jtMM = nil,
     },
     hover = {
         active = false,
@@ -4613,6 +4639,12 @@ Combat:Section({ Title = "Auto abilities (hotbar rotation)", Opened = true })
         Value = CONFIG.AutoGuide == true,
         Callback = function(v) if not State.uiSyncing then setOption("AutoGuide", v == true) end end,
     })
+    registerToggle("AutoVouch", Progression, {
+        Title = "Auto-Vouch — automatically get grade vouches when the game asks",
+        Desc = "ON by default (v1.1.54). When Grade EXP is full the game's GuideNext offers 'Get a vouch' / 'Ask {name} for a vouch' (any Grade 2+ sorcerer; the Journal says 'Get 1 more vouch from a Grade 2 sorcerer or higher'). While that step is showing and no job is active, Auto-Vouch walks to the sorcerer, opens their talk prompt and chooses the 'vouch' dialogue option, while holding JT auto Clock In, Auto-Mission work and Auto-Farm movement. Once the guide advances to 'Clock in for your assessment', normal auto Clock In takes over and runs the assessment. Works even when AutoGuide is OFF; it only runs the vouch/vouchwho steps (or a nearby Grade 2+ Kaisen sorcerer if the step has no pin).",
+        Value = CONFIG.AutoVouch == true,
+        Callback = function(v) if not State.uiSyncing then setOption("AutoVouch", v == true) end end,
+    })
     Progression:Paragraph({
         Title = "GuideNext notes",
         Desc = "GuideNext is read from the replicated LocalPlayer attribute (each entry carries Text, Sub, PinKind, Id, optional Who and a 3-number Pin). Steps without a pin (e.g. waiting for a call) are shown in the monitor but cannot be walked to. The autopilot re-reads the list every 0.3s, so when the game advances the step it turns toward the new pin. If you walk away mid-step it will walk you back until Auto Guide is turned OFF.",
@@ -5886,7 +5918,7 @@ function FN.refreshFarmPickList(force)
     return list
 end
 
-local function farmTargetAllowed(model, job)
+local function farmTargetAllowed(model, job, rootPos)
     if not model:IsA("Model") then return false, false end
     local hum = model:FindFirstChildOfClass("Humanoid")
     if not hum or hum.Health <= 0 then return false, false end
@@ -5920,6 +5952,37 @@ local function farmTargetAllowed(model, job)
         end
         if nm ~= string.lower(tostring(pick.name or "")) then return false, curse end
         return true, curse
+    end
+    -- v1.1.54: during an active Jujutsu Tech mission, Auto-Farm must fight the
+    -- curse(s) the JOB needs — not any curse in range. Live 11:35 forest:
+    -- Auto-Farm chased a MissionStage=2 curse down into The Hollow while the
+    -- mission was still stage 1 at "The north terrace". Mission curses carry
+    -- Mission=<job name> (e.g. "forest") + MissionStage=<n>; CurseUser bosses
+    -- carry MissionTarget/MissionCrowd=<MissionWith> (handled via missionEnemy
+    -- below). Other-stage or ordinary world curses are skipped unless they are
+    -- attacking us up close (<=35 studs) or standing on the tracked pin.
+    local jt = State.mission and State.mission.jtMM
+    if jt and jt.on == true and jt.job ~= nil and not isMissionEnemy(model) then
+        local jobName = tostring(jt.job)
+        local mmJob = model:GetAttribute("Mission")
+        if mmJob ~= nil and tostring(mmJob) == jobName then
+            local ms = tonumber(model:GetAttribute("MissionStage")) or 0
+            local stage = tonumber(jt.stage) or 0
+            if stage > 0 and ms > 0 and ms ~= stage then return false, curse end
+            return curse, curse
+        end
+        if curse then
+            local pos = entityPos(model)
+            local aggro = model:GetAttribute("InCombat") == true
+                or model:GetAttribute("KaisenAggro") == LocalPlayer.UserId
+                or (model.Parent and model.Parent:GetAttribute("InCombat") == true)
+            local dUs = (rootPos and pos) and (pos - rootPos).Magnitude or math.huge
+            if aggro and dUs <= 35 then return true, curse end
+            local pin = jt.trackedAt
+            if pin and pos and (pos - pin).Magnitude <= 30 then return true, curse end
+            return false, curse
+        end
+        return false, curse
     end
     -- Jujutsu Tech mission enemies (live 06:10 "The Takeover") are Faction=
     -- "CurseUser" + MissionTarget=<MissionWith> + MissionStage=<n>; "The crowd"
@@ -5955,7 +6018,7 @@ local function selectFarmTarget(rootPos, job)
     local best, bestScore, bestPos, bestHum, bestName, bestDist = nil, math.huge, nil, nil, "", 0
     for _, model in ipairs(ents:GetChildren()) do
         if model:IsA("Model") then
-            local allow, curse = farmTargetAllowed(model, job)
+            local allow, curse = farmTargetAllowed(model, job, rootPos)
             if allow then
                 local pos = entityPos(model)
                 local hum = model:FindFirstChildOfClass("Humanoid")
@@ -5973,9 +6036,27 @@ local function selectFarmTarget(rootPos, job)
                             local aggro = model:GetAttribute("KaisenAggro") == LocalPlayer.UserId
                                 or model:GetAttribute("InCombat") == true
                                 or (model.Parent and model.Parent:GetAttribute("InCombat") == true)
-                            if aggro then score = score * 0.3 end
-                        end
-                        -- Mission jobs: strongly prefer the job's own target.
+                if aggro then score = score * 0.3 end
+            end
+            -- v1.1.54: JT job targets — prefer the current stage's mission
+            -- curses near the tracked pin and mission bosses over everything.
+            local jt = State.mission and State.mission.jtMM
+            if jt and jt.on == true and jt.job ~= nil then
+                if isMissionEnemy(model) then
+                    score = score * 0.05
+                elseif model:GetAttribute("Mission") ~= nil and tostring(model:GetAttribute("Mission")) == tostring(jt.job) then
+                    local pin = jt.trackedAt
+                    if pin then
+                        local pd = (pos - pin).Magnitude
+                        if pd <= 20 then score = score * 0.08
+                        elseif pd <= 60 then score = score * 0.2
+                        else score = score * 0.45 end
+                    else
+                        score = score * 0.35
+                    end
+                end
+            end
+            -- Mission jobs: strongly prefer the job's own target.
                         if job and CONFIG.AutoMission then
                             local pin = job.PinVector
                             if pin then
@@ -6145,11 +6226,16 @@ local function farmLoop()
         local offensiveOn = CONFIG.AutoFarm == true or missionAuto
         local active = offensiveOn and not lastLife
         local ritualPause = State.ritual.active and CONFIG.AutoZeninRitual == true
-        if not active or ritualPause then
+        -- v1.1.54: let the Auto-Vouch errand run without Auto-Farm chasing
+        -- curses / gluing the character while Auto-Vouch walks to the sorcerer.
+        local vouchPause = active and CONFIG.AutoVouch == true and FN.vouchStepActive()
+        if not active or ritualPause or vouchPause then
             State.farm.target = nil
             State.farm.missionFighting = false
             if lastLife and offensiveOn then
                 State.farm.reason = "LAST LIFE — Auto-Farm blocked (LastLifeGuard; defence only)"
+            elseif vouchPause then
+                State.farm.reason = "Paused: Auto-Vouch errand (getting a grade vouch)"
             else
                 State.farm.reason = ritualPause and "Paused: Ten Shadows ritual" or "Off"
             end
@@ -7728,6 +7814,7 @@ local function jtPhoneThink(now, callState)
     local callId = tostring(LocalPlayer:GetAttribute("MissionCallId") or "")
     local mm = jtMissionState()
     local active = (mm and mm.on == true and mm.job ~= nil) or missionWith ~= nil or phoneState == "job"
+    if not (mm and mm.on) then State.mission.jtMM = nil end
     -- v1.1.52: Tengen's Domain is the last-life-ended / rebirth flow. While
     -- there (or with 0 lives left) do not clock in or start missions: the
     -- character has to get back from Tengen first. Also drop any stale
@@ -7735,6 +7822,7 @@ local function jtPhoneThink(now, callState)
     if LocalPlayer:GetAttribute("InTengen") == true or (tonumber(LocalPlayer:GetAttribute("Lives")) or 3) <= 0 then
         State.mission.phase = "jt_tengen"
         State.mission.status = "In Tengen's Domain (rebirth) — JT clock-in paused until the character is back"
+        State.mission.jtMM = nil
         releaseMove("mission")
         releaseMove("jtphone")
         FN.clearStaleLivingPick("in Tengen's Domain")
@@ -7754,6 +7842,8 @@ local function jtPhoneThink(now, callState)
             State.mission.jt = { id = id, startedAt = now }
             State.mission.jtKey = ""
             State.mission.jtRing = 0
+            State.farm.target = nil
+            State.farm.missionFighting = false
             log("Jujutsu Tech job active: %s (PhoneState=%s MissionWith=%s)", id, phoneState, tostring(missionWith))
             FN.clearStaleLivingPick("when the job started")
         end
@@ -7795,6 +7885,18 @@ local function jtPhoneThink(now, callState)
                 State.mission.status = string.format("Jujutsu Tech job %s — %s: waiting for the next marker", id, tostring(mm.phase or "job"))
                 return true
             end
+            -- v1.1.54: publish the current JT job/stage/pin so Auto-Farm only
+            -- targets this job's required curses (farmTargetAllowed/selectFarmTarget).
+            State.mission.jtMM = {
+                on = true,
+                job = id,
+                stage = tonumber(mm.stage) or 0,
+                phase = tostring(mm.phase or ""),
+                trackedAt = tpos,
+                trackedName = tracked and tracked.name or nil,
+                trackedKind = tracked and tracked.kind or nil,
+                updatedAt = now,
+            }
             local _, root, hum = getChar()
             local d = root and (tpos - root.Position).Magnitude or math.huge
             local dFlat = root and FN.JTRoute.flatDist(root.Position, tpos) or math.huge
@@ -7857,6 +7959,9 @@ local function jtPhoneThink(now, callState)
         State.mission.jtRecoverAt = 0
         State.mission.jtRecoverCount = 0
         State.mission.jtNoPathAt = 0
+        State.mission.jtMM = nil
+        State.farm.target = nil
+        State.farm.missionFighting = false
         releaseMove("jtphone")
         State.mission.jtDoneAt = now
         log("Jujutsu Tech job ended: %s (%.0fs) — Lv %s exp %s/%s CP %s Yen %s", tostring(done.id), now - (done.startedAt or now),
@@ -7888,6 +7993,14 @@ local function jtPhoneThink(now, callState)
         return true
     end
     if CONFIG.MissionAutoStart and callState == nil and phoneState == "off" and missionWith == nil and not (mm and mm.on) then
+        -- v1.1.54: if the game is asking for a grade vouch, get the vouch first
+        -- (Auto-Vouch) instead of clocking in for another job. Once the guide
+        -- advances to "Clock in for your assessment" (assess), this hold ends
+        -- and the normal Clock In runs the assessment.
+        if CONFIG.AutoVouch == true and FN.vouchStepActive() then
+            State.mission.status = "Jujutsu Tech phone: holding Clock In — Auto-Vouch is getting a grade vouch first"
+            return true
+        end
         if now >= (State.mission.nextJtClockAt or 0) then
             local phone = jtPhoneRemote()
             if phone then
@@ -7933,6 +8046,15 @@ local function missionThink()
     if CONFIG.PhoneAutoJT == true then
         local callStateNow = LocalPlayer:GetAttribute("MissionCall")
         if jtPhoneThink(now, callStateNow) then return end
+    end
+    -- v1.1.54: Auto-Vouch owns movement between jobs while a grade-vouch
+    -- GuideNext step is active, even if PhoneAutoJT is OFF — do not let the
+    -- Kagemura/Contractor Auto-Mission logic walk off to ask for work instead.
+    if CONFIG.AutoVouch == true and FN.vouchStepActive() then
+        State.mission.phase = "auto_vouch"
+        State.mission.status = "Auto-Vouch: getting a grade vouch first (Auto-Mission paused)"
+        releaseMove("mission")
+        return true
     end
     if CONFIG.AutoMission ~= true then
         State.mission.phase = "idle"
@@ -10484,6 +10606,76 @@ end
 
 FN.GUIDE_TALK_GUIS = { "PlaceTalk", "KaisenTalk", "Standing", "MissionUI", "Dialogue", "Story", "TutorialCaveTalk" }
 
+-- v1.1.54 — grade vouches.
+-- When Grade EXP is full the game's GuideNext offers:
+--   Id="vouch"    Text="Get a vouch"     Sub="You're ready for {next}{more}. Ask any
+--                  {grade} sorcerer or higher{head}"
+--   Id="vouchwho" Text="Ask {name} for a vouch"  Who=<NPC>  Pin=<NPC position>
+-- and afterwards Id="assess" ("Clock in for your assessment", Key=N). The
+-- JournalPage says "Get N more vouch(es) from a Grade 2 sorcerer or higher" and
+-- lists "VOUCHES x / y"; NPC sorcerers carry KaisenName + KaisenGrade (2, 3...).
+-- The guide-dialogue matcher already puts a "vouch" choice first when the step
+-- mentions vouch (v1.1.6 live fix), so Auto-Vouch only has to run the normal
+-- guide walk/talk flow for these steps between jobs.
+function FN.findGradeVoucher(rootPos)
+    if not rootPos then return nil, nil end
+    local best, bestPos, bestD = nil, nil, math.huge
+    local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+    if ents then
+        for _, m in ipairs(ents:GetChildren()) do
+            if m:IsA("Model") and m ~= LocalPlayer.Character then
+                local grade = tonumber(m:GetAttribute("KaisenGrade"))
+                local hum = m:FindFirstChildOfClass("Humanoid")
+                local pos = entityPos(m)
+                if grade and grade >= 2 and hum and hum.Health > 0 and pos then
+                    local f = tostring(m:GetAttribute("Faction") or "")
+                    if f == "Kaisen" or m:GetAttribute("KaisenName") ~= nil then
+                        local d = (pos - rootPos).Magnitude
+                        if d < bestD then
+                            best = tostring(m:GetAttribute("KaisenName") or m.Name)
+                            bestPos = pos
+                            bestD = d
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestPos
+end
+
+-- True when a grade-vouch GuideNext step is actionable and the character is
+-- between jobs (Auto-Vouch should run now). Used by jtPhoneThink (hold auto
+-- Clock In), missionThink (skip Auto-Mission work), farmLoop (pause farming)
+-- and guideLoop (drive the vouch step even while AutoFarm/AutoMission are ON).
+function FN.vouchStepActive()
+    if CONFIG.AutoVouch ~= true then return false end
+    if LocalPlayer:GetAttribute("InTengen") == true then return false end
+    if (tonumber(LocalPlayer:GetAttribute("Lives")) or 3) <= 0 then return false end
+    if tostring(LocalPlayer:GetAttribute("PhoneState") or "off") == "job" then return false end
+    if LocalPlayer:GetAttribute("MissionWith") ~= nil then return false end
+    if State.mission.jt and State.mission.jt.id then return false end
+    if State.retreat and State.retreat.active then return false end
+    local entry = FN.guideCurrentEntry()
+    if type(entry) ~= "table" then return false end
+    local id = string.lower(tostring(entry.Id or ""))
+    local words = string.lower(tostring(entry.Text or "") .. " " .. tostring(entry.Sub or ""))
+    if not (id == "vouch" or id == "vouchwho" or words:find("vouch", 1, true) ~= nil) then return false end
+    -- Actionable if the guide names the sorcerer or gives a pin; for a generic
+    -- "Get a vouch" step, require a Grade 2+ Kaisen sorcerer to be present so
+    -- the hub does not hold Clock In forever in an empty area.
+    local pin = nil
+    local pt = entry.Pin
+    if type(pt) == "table" then
+        local x, y, z = tonumber(pt[1]), tonumber(pt[2]), tonumber(pt[3])
+        if x and y and z then pin = Vector3.new(x, y, z) end
+    end
+    if pin or (type(entry.Who) == "string" and entry.Who ~= "") then return true end
+    local _, root = getChar()
+    if not root then return false end
+    return FN.findGradeVoucher(root.Position) ~= nil
+end
+
 function FN.tapKeyCode(key, hold)
     local k = key
     if type(key) == "string" then k = Enum.KeyCode[key] end
@@ -10658,27 +10850,47 @@ end
 function FN.guideLoop()
     local lp = LocalPlayer
     while State.running do
-        task.wait(CONFIG.AutoGuide and 0.3 or 0.8)
+        task.wait((CONFIG.AutoGuide or CONFIG.AutoVouch) and 0.3 or 0.8)
         local G = State.guide
         if not G.talk then
             G.talk = { attempts = 0, lastAttemptAt = 0, entryId = "", active = false, presses = 0, lastKeyAt = 0 }
         end
         local T = G.talk
         local now = os.clock()
-        if not CONFIG.AutoGuide then
+        -- v1.1.54: Auto-Vouch — run the GuideNext vouch/vouchwho step even
+        -- while AutoFarm/AutoMission are ON and even if AutoGuide is OFF.
+        local peek, peekPin = FN.guideCurrentEntry()
+        local peekId = peek and string.lower(tostring(peek.Id or "")) or ""
+        local peekWords = peek and string.lower(tostring(peek.Text or "") .. " " .. tostring(peek.Sub or "")) or ""
+        local vouchMode = peek ~= nil
+            and (peekId == "vouch" or peekId == "vouchwho" or peekWords:find("vouch", 1, true) ~= nil)
+            and FN.vouchStepActive()
+        G.vouchActive = vouchMode == true
+        if not CONFIG.AutoGuide and not vouchMode then
             if T.active then pcall(FN.tapKeyCode, Enum.KeyCode.Q, 0.07) end
             T.active = false
             T.entryId = ""
-            G.status = "Off"
+            G.status = "Off" .. (CONFIG.AutoVouch == true and " (Auto-Vouch watching GuideNext)" or "")
             releaseMove("guide")
-        elseif CONFIG.AutoMission or CONFIG.AutoFarm then
+        elseif (CONFIG.AutoMission or CONFIG.AutoFarm) and not vouchMode then
             G.status = "Paused: Auto-Mission/Auto-Farm is active (guide walking yields the move lock)"
             releaseMove("guide")
         elseif CONFIG.UnderMapHover or State.hover.active or State.hover.returning then
             G.status = "Paused: under-map hover"
             releaseMove("guide")
         else
-            local entry, pin = FN.guideCurrentEntry()
+            local entry, pin = peek, peekPin
+            if vouchMode and entry and (not pin or not (type(entry.Who) == "string" and entry.Who ~= "")) then
+                -- Generic "Get a vouch" step with no pinned NPC: pick the
+                -- nearest Grade 2+ Kaisen sorcerer ourselves.
+                local _, root = getChar()
+                local npc, npcPos = nil, nil
+                if root then npc, npcPos = FN.findGradeVoucher(root.Position) end
+                if npc and npcPos then
+                    entry = { Id = "vouchwho", Text = "Ask " .. npc .. " for a vouch", Sub = tostring(entry.Sub or ""), Who = npc, PinKind = "talk", Pin = { npcPos.X, npcPos.Y, npcPos.Z } }
+                    pin = npcPos
+                end
+            end
             local id = entry and tostring(entry.Id or "") or ""
             if T.entryId ~= id then
                 if T.active then pcall(FN.tapKeyCode, Enum.KeyCode.Q, 0.07) end
