@@ -1065,6 +1065,14 @@
 --   trying to recover") instead of using the non-sewer legacy travel follower.
 --   isSewerJob now checks an explicit sewer id or the live Area (sewer rooms)
 --   and no longer assumes all cu_* jobs are in the sewers.
+--
+-- v1.1.87 (2027-01-01 ~14:48 ET) — live 14:45 undercity stage 2 (user saw the
+--   character "keep going in the door and out of it"): MissionMarkers route.via
+--   2-cycled PlazaCanteen ("Go in" → The canteen) ↔ CanteenDoor ("Go out" →
+--   The plaza) every ~2 s while the tracked target was "The guild room".
+--   JTRoute.via now prefers a mission door whose prompt Object names the
+--   tracked room on the character's own floor (PlazaGuild → The guild room),
+--   so the hub takes the direct door instead of ping-ponging.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -1077,7 +1085,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.86"
+local APP_VERSION = "1.1.87"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7875,11 +7883,67 @@ function FN.JTRoute.flatDist(a, b)
     return math.sqrt(dx * dx + dz * dz)
 end
 
+-- v1.1.87: when the tracked target is a named room (e.g. "The guild room"), a
+-- mission door whose prompt Object names that same room is the direct way in.
+-- Live 14:45 undercity stage 2: MissionMarkers route.via flip-flopped between
+-- PlazaCanteen ("Go in" → The canteen) and CanteenDoor ("Go out" → The plaza),
+-- so the hub walked in and out of the canteen every 2 s. The real door to the
+-- guild room was PlazaGuild ("Go in" → The guild room) on the plaza floor.
+-- Only override when the direct door is on the character's own floor, so the
+-- hub still exits a room via the route's door when it is on another level.
+function FN.JTRoute.directDoorForTarget(mm)
+    if type(mm) ~= "table" then return nil end
+    local target = nil
+    for _, t in ipairs(mm.targets or {}) do
+        if type(t) == "table" and t.tracked then target = t break end
+    end
+    if not target or type(target.name) ~= "string" then return nil end
+    local tname = string.lower(trim(target.name))
+    if tname == "" then return nil end
+    local curArea = string.lower(trim(tostring(LocalPlayer:GetAttribute("Area") or "")))
+    if curArea ~= "" and (curArea == tname or curArea:find(tname, 1, true) ~= nil or tname:find(curArea, 1, true) ~= nil) then
+        return nil
+    end
+    local world = workspace:FindFirstChild("World")
+    local missions = world and world:FindFirstChild("Missions")
+    if not missions then return nil end
+    local _, root = getChar()
+    if not root then return nil end
+    local best, bestD = nil, math.huge
+    for _, folder in ipairs(missions:GetChildren()) do
+        local doors = folder:FindFirstChild("Doors")
+        if doors then
+            for _, d in ipairs(doors:GetChildren()) do
+                local part = d:IsA("BasePart") and d or d:FindFirstChildWhichIsA("BasePart", true)
+                if part and math.abs(part.Position.Y - root.Position.Y) <= 28 then
+                    local prompt = nil
+                    for _, x in ipairs(d:GetDescendants()) do
+                        if x:IsA("ProximityPrompt") and x.Enabled then prompt = x break end
+                    end
+                    local obj = string.lower(trim(prompt and tostring(prompt.ObjectText or "") or ""))
+                    if prompt and obj ~= "" and (obj == tname or obj:find(tname, 1, true) ~= nil or tname:find(obj, 1, true) ~= nil) then
+                        local dist = (part.Position - root.Position).Magnitude
+                        if dist < bestD then
+                            best = { At = part.Position, Kind = "door", Name = tostring(d.Name), Object = tostring(prompt.ObjectText or "") }
+                            bestD = dist
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
 function FN.JTRoute.via(mm)
     if type(mm) ~= "table" then return nil, nil end
     local route = mm.route
     if type(route) ~= "table" or route.ok ~= true then return nil, route end
     local via = route.via
+    local direct = FN.JTRoute.directDoorForTarget(mm)
+    if direct and (type(via) ~= "table" or tostring(via.Name or "") ~= tostring(direct.Name or "")) then
+        via = direct
+    end
     if type(via) == "table" and typeof(via.At) == "Vector3" then
         return via, route
     end
