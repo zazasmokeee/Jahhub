@@ -819,6 +819,12 @@
 --   standing within 9 studs of a search/hunt pin for 6 s with the stage/phase
 --   unchanged, the follower goes for the job's own current-stage curse (and
 --   keeps hunting it for that pin until the stage advances).
+--
+-- v1.1.59 (2027-01-01 ~12:00 ET) — live 11:57: the v1.1.58 watchdog picked the
+--   stage-3 curse "What They Sealed" 641 studs away, but the legacy travel's
+--   goalFn re-read jtTracked() (the pin under the character), so jtTravelSegment
+--   returned "arrived" and the character never moved. The legacy travel now
+--   walks toward the resolved tpos (watchdog/fallback target included).
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -831,7 +837,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.58"
+local APP_VERSION = "1.1.59"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -8273,12 +8279,13 @@ local function jtPhoneThink(now, callState)
             State.mission.status = string.format("Jujutsu Tech job %s — %s: %s (%s) %.0f studs", id, tostring(mm.phase or "job"),
                 tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"), d)
             if d > 6 and not sewerMode then
-                local goalFn = function()
-                    local st2 = jtMissionState()
-                    if not (st2 and st2.on) then return nil end
-                    local t2 = jtTracked(st2)
-                    return t2 and t2.at or nil
-                end
+                -- v1.1.59: travel toward the RESOLVED tpos (which may be the
+                -- pin-stuck watchdog's or no-pin fallback's job-curse position),
+                -- not a fresh jtTracked() pin. Live 11:57: the watchdog selected
+                -- "What They Sealed" 641 studs away, but this goalFn returned
+                -- the pin under the character, so jtTravelSegment returned
+                -- "arrived" every tick and the character never moved.
+                local goalFn = function() return tpos end
                 local r = jtTravelSegment(goalFn, 4.5, 0.9)
                 if r == "lost" then
                     State.mission.status = string.format("Jujutsu Tech job %s: marker changed — re-reading", id)
