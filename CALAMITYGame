@@ -934,6 +934,18 @@
 --   Grade-trial steps now have priority over ordinary pins:
 --   vouchwho > vouch > assess > assesswait. This also fixes Auto-Vouch when a
 --   generic "Get a vouch" entry coexists with the shrine/shop pins.
+--
+-- v1.1.72 (2027-01-01 ~13:20 ET) — live 13:05-13:08: the Grade 2 assessment
+--   failed because the character was downed, and a "Watch wants you" bounty
+--   appeared after the hospital mission. Auto-Heal was starting a 3-5 s healing
+--   channel while enemies were actively hitting (pausing Auto-Farm's attacks),
+--   so every channel was interrupted and the character stood still until downed.
+--   Auto-Heal now starts a channel only when no live/downed-free curse is
+--   within 26 studs and the current farm target is dead/downed; otherwise it
+--   reports "enemies nearby; fighting before healing" and lets Auto-Farm keep
+--   attacking. Auto-Abilities are skipped while an assessor, ally, civilian or
+--   Kaisen NPC is within 22 studs of the player or farm target, to avoid the
+--   friendly fire that fails assessments / triggers the Watch.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -946,7 +958,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.71"
+local APP_VERSION = "1.1.72"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -11852,6 +11864,41 @@ function FN.gradeTrialPending()
     return lvl >= needLvl and gexp >= math.max(needExp, gnext)
 end
 
+-- v1.1.72: true when a protected NPC (assessor, escort ally, civilian, or
+-- Kaisen/watch NPC) is near the player or the farm target. Auto-Abilities are
+-- skipped to avoid friendly fire that fails assessments or puts the Watch on us.
+function FN.friendlyNearby(pos, radius, targetPos)
+    if typeof(pos) ~= "Vector3" then return false, nil end
+    radius = tonumber(radius) or 22
+    local world = workspace:FindFirstChild("World")
+    local ents = world and world:FindFirstChild("Entities")
+    if not ents then return false, nil end
+    local mw = LocalPlayer:GetAttribute("MissionWith")
+    local tgt = State.farm and State.farm.target
+    for _, m in ipairs(ents:GetChildren()) do
+        if m:IsA("Model") and m ~= LocalPlayer.Character and m ~= tgt then
+            local h = m:FindFirstChildOfClass("Humanoid")
+            local p = entityPos(m)
+            if h and h.Health > 0 and p then
+                local near = (p - pos).Magnitude <= radius
+                    or (typeof(targetPos) == "Vector3" and (p - targetPos).Magnitude <= radius)
+                if near then
+                    local fac = tostring(m:GetAttribute("Faction") or "")
+                    local protected = m:GetAttribute("Assessor") ~= nil
+                        or m:GetAttribute("EscortKind") ~= nil
+                        or m:GetAttribute("KaisenFolk") == true
+                        or fac == "Civilian" or fac == "Ally" or fac == "Kaisen"
+                        or m:GetAttribute("KaisenName") ~= nil
+                    if protected and not isMissionEnemy(m, mw) then
+                        return true, m
+                    end
+                end
+            end
+        end
+    end
+    return false, nil
+end
+
 function FN.tapKeyCode(key, hold)
     local k = key
     if type(key) == "string" then k = Enum.KeyCode[key] end
@@ -12689,6 +12736,14 @@ function FN.abilityLoop()
             local inMenu = LocalPlayer:GetAttribute("InMenu") == true or LocalPlayer:GetAttribute("InDialogue") == true
             local ritual = State.ritual and State.ritual.active and CONFIG.AutoZeninRitual == true
             local fighting = State.farm.target ~= nil and (CONFIG.AutoFarm == true or (CONFIG.AutoMission == true and CONFIG.MissionAutoFight == true))
+            -- v1.1.72: never cast an AoE/ability while an assessor, ally, civilian
+            -- or Kaisen NPC is close to us or to the current target.
+            local friendlyNear = false
+            if fighting and root then
+                local tp = State.farm.target and entityPos(State.farm.target) or nil
+                local _, fm = FN.friendlyNearby(root.Position, 22, tp)
+                friendlyNear = fm ~= nil
+            end
             -- v1.1.44/45: verify the cast 1.6 s after the key tap (the game can
             -- take ~0.5-1.2 s to move from Call into Cooldown; a 1.0 s check
             -- sometimes hit the gap and falsely raised the cost). If a Ten
@@ -12793,6 +12848,9 @@ function FN.abilityLoop()
                     if charging then
                         A.status = string.format("Waiting for CE charge: %s needs %.0f CE (have %.0f)", tostring(A.chargeNeed and A.chargeNeed.name or "skill"), tonumber(A.chargeNeed and A.chargeNeed.cost) or 0, ce)
                     elseif #ready > 0 then
+                        if friendlyNear then
+                            A.status = "Skills paused: protected NPC nearby (avoid friendly fire)"
+                        else
                         local pick = ready[1]
                         local blockHeld = State.parry and State.parry.autoDown == true
                         if now >= (A.nextAt or 0) and not A.pending and not blockHeld then
@@ -12842,6 +12900,7 @@ function FN.abilityLoop()
                             end
                         elseif blockHeld then
                             A.status = "Waiting for Auto-Block to release before casting"
+                        end
                         end
                     else
                         local bits = {}
@@ -13135,6 +13194,52 @@ function FN.healLoop()
             elseif os.clock() - (H.lastAt or 0) < clampf(CONFIG.AutoHealInterval, 1, 15) then
                 -- cooldown between attempts
             else
+                -- v1.1.72: a channeled heal takes 3-5 s and any hit interrupts it.
+                -- Starting one while a live curse is on us pauses Auto-Farm and
+                -- gets interrupted repeatedly (the 13:05 death spiral). Fight
+                -- first; heal as soon as the target/area is clear for a moment.
+                local fightThreat, threatName = false, nil
+                do
+                    local tgt = State.farm and State.farm.target
+                    if tgt and tgt.Parent then
+                        local th = tgt:FindFirstChildOfClass("Humanoid")
+                        local downedT = tgt:GetAttribute("KnockedDown") == true
+                            or tgt:GetAttribute("Limp") == true
+                            or tgt:GetAttribute("FistDown") == true
+                            or tgt:GetAttribute("Ragdolled") == true
+                            or tgt:GetAttribute("Gripped") == true
+                        if th and th.Health > 0 and not downedT then
+                            fightThreat = true
+                            threatName = tostring(State.farm.targetName or tgt.Name)
+                        end
+                    end
+                    if not fightThreat then
+                        local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
+                        if ents then
+                            for _, m in ipairs(ents:GetChildren()) do
+                                if m:IsA("Model") and m ~= LocalPlayer.Character and isCurse(m) then
+                                    local mh = m:FindFirstChildOfClass("Humanoid")
+                                    local mp = entityPos(m)
+                                    local md = m:GetAttribute("KnockedDown") == true
+                                        or m:GetAttribute("Limp") == true
+                                        or m:GetAttribute("FistDown") == true
+                                        or m:GetAttribute("Ragdolled") == true
+                                        or m:GetAttribute("Gripped") == true
+                                    if mh and mh.Health > 0 and mp and not md and (mp - root.Position).Magnitude <= 26 then
+                                        fightThreat = true
+                                        threatName = tostring(m:GetAttribute("CurseName") or m.Name)
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                if fightThreat then
+                    H.status = string.format("HP %d/%d — fighting %s first; healing waits for a safe gap",
+                        math.floor(hp), math.floor(maxHP), tostring(threatName or "enemies"))
+                    H.lastAt = os.clock() - 10
+                else
                 local rem = API.UseItemRemote
                 if not rem then
                     H.status = "UseItem remote not found"
@@ -13221,6 +13326,7 @@ function FN.healLoop()
                             end
                         end
                     end
+                end
                 end
             end
         end
