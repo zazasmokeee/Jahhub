@@ -719,6 +719,19 @@
 --     Auto-Farm/Auto-Mission positioning and the Zen'in ritual positioning.
 --     The behind attack-range check scales with the chosen distance so a
 --     larger offset still attacks from that spot.
+--
+-- v1.1.52 (2027-01-01 ~11:35 ET) — fixes after the cu_sewer win (Lv 23,
+--   Grade 2, CP 4, Yen 2,315; job ended 11:23:02 in 111 s):
+--   * Live 11:23-11:26: the "Tatsuya Hayami · alive" auto-kill pick lingered
+--     after cu_sewer ended. Auto-Farm then waited for a boss that no longer
+--     existed while the next JT school job ran, and the character lost its
+--     last life there (now in Tengen's Domain, Lives 0). FN.clearStaleLivingPick
+--     now clears a "living" pick that is no longer in the world when a JT job
+--     starts or ends (the Lua byte-string suffix is matched by pattern, not
+--     sub(-8) — "·" is two bytes).
+--   * While InTengen == true (or Lives <= 0) the JT worker no longer clocks
+--     in or starts missions; it waits in "jt_tengen" until the character is
+--     back from the Tengen's Domain rebirth flow, and clears the stale pick.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -731,7 +744,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.1.51"
+local APP_VERSION = "1.1.52"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -7597,8 +7610,11 @@ end
 -- Clear the pick when no living entity with that display name exists.
 function FN.clearStaleLivingPick(why)
     local raw = trim(tostring(CONFIG.FarmPick or ""))
-    if raw == "" or raw:sub(-8) ~= " · alive" then return false end
-    local name = raw:sub(1, -9)
+    if raw == "" then return false end
+    -- NOTE: Lua strings are byte strings and "·" (U+00B7) is two bytes, so
+    -- slice by pattern, not by sub(-8) (the suffix " · alive" is 9 bytes).
+    local name = raw:match("^(.-) · alive$")
+    if not name or name == "" then return false end
     local alive = false
     local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
     if ents then
@@ -7664,6 +7680,18 @@ local function jtPhoneThink(now, callState)
     local callId = tostring(LocalPlayer:GetAttribute("MissionCallId") or "")
     local mm = jtMissionState()
     local active = (mm and mm.on == true and mm.job ~= nil) or missionWith ~= nil or phoneState == "job"
+    -- v1.1.52: Tengen's Domain is the last-life-ended / rebirth flow. While
+    -- there (or with 0 lives left) do not clock in or start missions: the
+    -- character has to get back from Tengen first. Also drop any stale
+    -- "living" auto-kill pick left over from the ended mission.
+    if LocalPlayer:GetAttribute("InTengen") == true or (tonumber(LocalPlayer:GetAttribute("Lives")) or 3) <= 0 then
+        State.mission.phase = "jt_tengen"
+        State.mission.status = "In Tengen's Domain (rebirth) — JT clock-in paused until the character is back"
+        releaseMove("mission")
+        releaseMove("jtphone")
+        FN.clearStaleLivingPick("in Tengen's Domain")
+        return true
+    end
     if active then
         local jt = State.mission.jt
         local id = tostring((mm and mm.job) or callId)
