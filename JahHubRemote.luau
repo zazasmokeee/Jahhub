@@ -400,14 +400,14 @@ pcall(function() if setthreadcaps then setthreadcaps(8) end end)
 -- (limbo) automation: talk to Tengen, pick The Crucible + Face it, Auto-Farm fights the 5
 -- strongest things you put down (faction Ritual) with the attach glue; ritual/boss-hunt paused
 -- in Tengen's Domain.
--- 2.6.102: pins Field Kit v1.2.22 (commit 5878fea49aeddf692b1421a2eb07c927c992557a): Auto Zenin whole-tree taming —
+-- 2.6.102: pins Field Kit v1.2.22 (commit 9c123bd00cae1e241a5af36d1cc1bb52885f298b): Auto Zenin whole-tree taming —
 -- auto-retry + cycle every untamed shikigami, auto-learn the 9 Ten Shadows skill-tree taming
 -- nodes (TreeBuy), auto-hotbar loadout (SetHotbar) with restore, rotating summons of ALL tamed
 -- shikigami using their real Behavior cooldowns + cast windows + CE-cost learning, low-HP ritual
 -- evacuation + heal gate + auto-resume, taming sessions that pause/resume leveling & guide and
 -- relocate to proven wild spots, plus guide 'Got it.' choice + kneel/Charge-conflict fixes and
 -- auto-learned Toad/Rabbit Escape/Nue live on the new character (Rabbit Escape tamed 18:53:14).
--- 2.6.103: pins Field Kit v1.2.23 (commit 5878fea49aeddf692b1421a2eb07c927c992557a): mission/ritual fixes —
+-- 2.6.103: pins Field Kit v1.2.23 (commit 9c123bd00cae1e241a5af36d1cc1bb52885f298b): mission/ritual fixes —
 -- JT objective prompts (full HoldDuration holds, e.g. 'Seal it' 3.0s) with pulse gaps; hard
 -- no-ritual-during-jobs gate (any non-off PhoneState + 3s post-job grace, 220s force-start
 -- removed); power gate for taming (min level = node Curse+2, stop after 2 fails at the current
@@ -417,7 +417,7 @@ pcall(function() if setthreadcaps then setthreadcaps(8) end end)
 -- Escape and prioritise Divine Dogs/Nue/Toad; undercity multi-level door routing (Locations
 -- To-map twins, level-checked entries, hop doors like LiftHallN→LiftPlaza, 3D prompt range
 -- and door-walk level check) fixing the LiftPlaza 'Go down' loop from under the floor.
--- 2.6.104: pins Field Kit v1.2.24 (commit 5878fea49aeddf692b1421a2eb07c927c992557a): Auto-Mission task-first — fight tasks
+-- 2.6.104: pins Field Kit v1.2.24 (commit 9c123bd00cae1e241a5af36d1cc1bb52885f298b): Auto-Mission task-first — fight tasks
 -- (hunt/boss/tracked enemy, hit/collection/cleanup/put-down rows) keep full range; all other tasks
 -- only engage adjacent threats, and escorts are lead-first (no Auto-Mission fights while an escort
 -- ally exists — only 8-stud self-defence while the player is hit; ally detection no longer needs
@@ -438,7 +438,7 @@ local PIXEL_LEGENDS_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/
 -- menu planner (CALAMITY file) is retired as of 2.6.9 — it kept showing up in
 -- the main menu (stale 2.6.7 autoexec, 12:30 ET) and crashed building its
 -- window before LocalPlayer existed. The pin is Field Kit v1.2.23 (commit
--- 5878fea49aeddf692b1421a2eb07c927c992557a): v1.1.10's panic-retreat fixes,
+-- 9c123bd00cae1e241a5af36d1cc1bb52885f298b): v1.1.10's panic-retreat fixes,
 -- v1.1.11's sticky Above/Behind attack hold + get-work walk-close fix,
 -- v1.1.12's option persistence (chosen toggles saved & restored; safety stops
 -- saved as OFF), v1.1.13's face-down Above attach and v1.1.14's stable
@@ -467,7 +467,7 @@ local PIXEL_LEGENDS_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/
 -- heavy-attack window, v1.1.41's Critical landing reliability, v1.1.42's
 -- hold-position Critical window against red zones, and v1.1.43's cooldown
 -- skills / CE charging / Auto Jujutsu Tech phone, plus v1.1.44's fixes.
-local CALAMITY_GAME_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/5878fea49aeddf692b1421a2eb07c927c992557a/"
+local CALAMITY_GAME_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/9c123bd00cae1e241a5af36d1cc1bb52885f298b/"
 local REGISTRY = {}
 
 REGISTRY[10773648168] = {
