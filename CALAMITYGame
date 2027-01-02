@@ -1789,6 +1789,50 @@
 --          stood there, but no boss entity existed within 120 studs; the spot tour
 --          (which spawns hidden curses) was skipped because fbPos was set.
 
+-- v1.2.24 (2027-01-02 ~05:25 ET) — Auto-Mission task-first + taming/guide gates
+--   (user: "please work on auto missions and fix bugs", "make sure it works with
+--   no bugs at all if you see that it needs to do a task make it do a task first
+--   before fighting unless the task is fighting or something", "for example it
+--   needed to go to the entrance but it kept fighting and the guy was low hp
+--   cause of it"):
+--     1. Auto-Mission task-first (selectMissionAutoTarget):
+--        - JT jobs: a FIGHT task = phase hunt/boss or tracked kind jobcurse/curse/
+--          curseuser/boss. Only then does Auto-Mission chase at full range
+--          (34 studs player / 40 ally). For every other task (escort to exit,
+--          investigate/search, onward, item/seal/pickup, talk, deliver, lift) only
+--          a curse right on the player (<= 14 studs, 20 while taking hits) or on
+--          the escort ally (<= 12) may interrupt — the character keeps leading /
+--          walking / sealing instead of stopping to fight (live 05:18 esc_tundra:
+--          the old 40/34-stud escort rule made the char stop and fight while the
+--          task was "leading Kyohei Imai to The entrance"; the ally was downed 3x).
+--          Escorts are lead-first: while an escort ally exists Auto-Mission picks
+--          NO fight targets at all (the escort handler leads/revives; Auto-Farm is
+--          the opt-in for fighting in escorts). Only 8-stud self-defence while the
+--          PLAYER is being hit is allowed — live 05:29 esc_hospital the char was
+--          attacking a 39 HP curse 8 studs away while Rookie was at 10 HP, 3 studs
+--          from that curse, instead of leading him to The entrance.
+--        - Escort ally detection no longer requires MissionWith ~= nil (esc_tundra
+--          ran with PhoneState=job, MissionWith=nil, so the whole escort branch
+--          never ran and the sticky stage curse was chased instead).
+--        - Non-JT jobs: fight tasks = hit/collection/cleanup/"put down/kill/what
+--          comes for it" rows; every other job only engages enemies within 14
+--          studs (22 while under attack) instead of fightRange / 40.
+--        - Same-storey check (|dY| <= 18) on the JT curse/ally candidates.
+--     2. Taming vs guide progression: FN.guideErrandPending() detects a grade
+--        vouch (vouch/vouchwho), a guide assessment (assess/assesswait) or a shrine
+--        kneel from GuideNext, independent of the AutoVouch/AutoGuide toggles (a
+--        taming session pauses them). The ritual idle loop defers taming while an
+--        errand is pending and ends an active session so AutoGuide/AutoVouch run
+--        first. Live 05:20: GradeExp 2070/2070, "Ask Matsuo Inoue for a vouch"
+--        waiting, but a taming session had paused AutoMission/AutoGuide/AutoVouch
+--        at the Tundra and looped CE pre-charge 0→4→1/239.
+--     3. CE pre-charge can't raise CE → stop spinning: two consecutive 12 s
+--        timeouts end the taming session (restores leveling/guide), remember
+--        R.badChargeSpot (+ badChargeAt, 5 min) and back off 120 s; the idle loop
+--        defers sessions within 80 studs of that spot until the char moves (>120
+--        clears it). Counters reset in ritualBeginSession / manual re-enable and on
+--        a successful pre-charge.
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -1800,7 +1844,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.23"
+local APP_VERSION = "1.2.24"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2611,6 +2655,9 @@ local State = {
         skipUntil = {}, -- name -> os.clock() until which this shikigami is not picked
         failLevel = {}, -- v1.2.23: name -> character Level at which 2 attempts failed (retry after leveling)
         levelFails = {}, -- v1.2.23: name -> { level = N, n = failures at that level }
+        prechargeFails = 0, -- v1.2.24: consecutive 12 s CE pre-charge timeouts in this session
+        badChargeSpot = nil, -- v1.2.24: position where CE would not charge (defer retry there)
+        badChargeAt = 0,
         summonCost = {}, -- name -> live-measured CE cost
         summonReadyAt = {}, -- name -> os.clock() of the next allowed cast
         summonIdx = 0, -- round-robin cursor into the tamed shikigami list
@@ -8296,23 +8343,34 @@ selectMissionAutoTarget = function(rootPos, job, now)
     -- Fight the mission worker's current stage curse instead.
     if not job then
         local jtId = State.mission.jt and tostring(State.mission.jt.id) or nil
-        -- v1.2.9: escort missions (esc_undercity / esc_*): "Once he starts moving,
-        -- everything in there will come for him." The companion dies unless the
-        -- curses chasing HIM are killed — but the sticky stage curse is chosen
-        -- nearest to the PLAYER and, with Auto-Farm OFF, no other curse was fought.
-        -- Live 16:22 esc_undercity: Ryo Saito fell to 17 HP while the hub led him
-        -- along (user: "its supposed to escort it without him dying kill the curses
-        -- in this mission"). When an escort ally exists, target the hostile curse
-        -- nearest to the ALLY (within 40 studs) first, then a curse near the player
-        -- (within 34), before the sticky stage curse.
+        -- v1.2.24 (user: "if you see that it needs to do a task make it do a task
+        -- first before fighting unless the task is fighting or something" / "it
+        -- needed to go to the entrance but it kept fighting and the guy was low hp
+        -- cause of it"): classify the current objective. Only a FIGHT task (hunt /
+        -- boss / tracked enemy) lets Auto-Mission chase targets at full range. For a
+        -- TASK (escort to exit, investigate/search, onward, item/seal/pickup, talk,
+        -- deliver, lift) only an enemy right on the player or the escort ally
+        -- (<= 12-14 studs) may interrupt it.
+        -- The old escort rule chased ANY curse within 40 studs of the ally / 34 of the
+        -- player: live 05:18 esc_tundra the char kept stopping to fight while the
+        -- objective was "leading Kyohei Imai to The entrance" and the ally was downed
+        -- three times. The old branch also required MissionWith ~= nil, which was nil
+        -- during esc_tundra (PhoneState=job, MissionWith=nil), so it never ran at all.
+        local jtM = State.mission.jtMM
+        local jtKind = string.lower(tostring(jtM and jtM.trackedKind or ""))
+        local jtPhase = string.lower(tostring(jtM and jtM.phase or ""))
+        local fightTask = jtPhase == "hunt" or jtPhase == "boss"
+            or jtKind == "jobcurse" or jtKind == "curse" or jtKind == "curseuser" or jtKind == "boss"
+        local underAtk = State.mission.underAttackUntil and now and now < State.mission.underAttackUntil
+        local playerR = fightTask and 34 or (underAtk and 20 or 14)
         local ents0 = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
         local mwNow = LocalPlayer:GetAttribute("MissionWith")
-        if ents0 and jtId and mwNow ~= nil then
+        if ents0 and jtId then
             local ally, allyPos = nil, nil
             for _, m in ipairs(ents0:GetChildren()) do
                 if m:IsA("Model") and m ~= LocalPlayer.Character then
                     local esc = m:GetAttribute("MissionEscort")
-                    if m:GetAttribute("EscortKind") ~= nil or (esc ~= nil and tostring(esc) == tostring(mwNow)) then
+                    if m:GetAttribute("EscortKind") ~= nil or (mwNow ~= nil and esc ~= nil and tostring(esc) == tostring(mwNow)) then
                         ally = m
                         allyPos = entityPos(m)
                         break
@@ -8320,39 +8378,46 @@ selectMissionAutoTarget = function(rootPos, job, now)
                 end
             end
             if ally and allyPos then
-                local best, bestPos, bestHum, bestName, bestScore = nil, nil, nil, "", math.huge
-                for _, m in ipairs(ents0:GetChildren()) do
-                    if m:IsA("Model") and m ~= LocalPlayer.Character and m ~= ally then
-                        local hum = m:FindFirstChildOfClass("Humanoid")
-                        local pos = entityPos(m)
-                        local isFolk = m:GetAttribute("CivilianName") ~= nil or tostring(m:GetAttribute("Faction") or "") == "Civilian"
-                        local hostile = isCurse(m) or isMissionEnemy(m) or m:GetAttribute("Faction") == "CurseUser"
-                            or m:GetAttribute("CurseUser") == true or isKaisenHostile(m)
-                        if hum and hum.Health > 0 and pos and hostile and not isFolk
-                            and m:GetAttribute("Assessor") == nil and not safeZoneAt(pos) then
-                            local da = (pos - allyPos).Magnitude
-                            local dp = (pos - rootPos).Magnitude
-                            local score = nil
-                            if da <= 40 then score = da end
-                            if dp <= 34 then
-                                local s2 = dp + 6
-                                if not score or s2 < score then score = s2 end
-                            end
-                            if score and score < bestScore then
-                                best, bestPos, bestHum, bestScore = m, pos, hum, score
-                                bestName = tostring(m:GetAttribute("CurseName") or m:GetAttribute("CurseUserName") or m:GetAttribute("KaisenName") or m.Name)
+                -- v1.2.24 (user: "its still doing it instead of leading them out"):
+                -- an escort is a LEAD task. While an escort ally exists Auto-Mission
+                -- picks NO fight targets — the escort handler leads the ally to the
+                -- exit, helps him up when downed and revives him. Live 05:29
+                -- esc_hospital: the char was attacking a 39 HP curse 8 studs away
+                -- while the ally (Rookie) was at 10 HP, 3 studs from that curse, and
+                -- the objective was "leading Tsumugi Tsuchiya to The entrance" — the
+                -- char never got the ally out. Fighting in an escort is opt-in via
+                -- Auto-Farm; the only exception here is self-defence: the PLAYER is
+                -- taking hits and the attacker is right on top of them (<= 8 studs).
+                if underAtk then
+                    local best, bestPos, bestHum, bestName, bestD = nil, nil, nil, "", 8
+                    for _, m in ipairs(ents0:GetChildren()) do
+                        if m:IsA("Model") and m ~= LocalPlayer.Character and m ~= ally then
+                            local hum = m:FindFirstChildOfClass("Humanoid")
+                            local pos = entityPos(m)
+                            local isFolk = m:GetAttribute("CivilianName") ~= nil or tostring(m:GetAttribute("Faction") or "") == "Civilian"
+                            local hostile = isCurse(m) or isMissionEnemy(m) or m:GetAttribute("Faction") == "CurseUser"
+                                or m:GetAttribute("CurseUser") == true or isKaisenHostile(m)
+                            if hum and hum.Health > 0 and pos and hostile and not isFolk
+                                and m:GetAttribute("Assessor") == nil and not safeZoneAt(pos)
+                                and math.abs(pos.Y - rootPos.Y) <= 18 then
+                                local dp = (pos - rootPos).Magnitude
+                                if dp <= bestD then
+                                    best, bestPos, bestHum, bestD = m, pos, hum, dp
+                                    bestName = tostring(m:GetAttribute("CurseName") or m:GetAttribute("CurseUserName") or m:GetAttribute("KaisenName") or m.Name)
+                                end
                             end
                         end
                     end
+                    if best then return best, bestPos, bestHum, bestName, (bestPos - rootPos).Magnitude end
                 end
-                if best then return best, bestPos, bestHum, bestName, (bestPos - rootPos).Magnitude end
+                return nil
             end
         end
         local C = State.mission.jtStageCurse
         if jtId and C and C.target and C.target.Parent and tostring(C.job) == jtId then
             local hum = C.target:FindFirstChildOfClass("Humanoid")
             local pos = entityPos(C.target)
-            if hum and hum.Health > 0 and pos then
+            if hum and hum.Health > 0 and pos and math.abs(pos.Y - rootPos.Y) <= 18 then
                 local d = (pos - rootPos).Magnitude
                 -- v1.2.2: while a live mission pin is tracked (search/onward/exit/
                 -- ally/body) only auto-fight the stage curse when it is actually
@@ -8368,12 +8433,30 @@ selectMissionAutoTarget = function(rootPos, job, now)
                 if pinned and d > 55 then
                     return nil
                 end
+                -- v1.2.24: a non-fight task only yields to the sticky curse when it
+                -- is right on top of the character.
+                if not fightTask and d > playerR then
+                    return nil
+                end
                 return C.target, pos, hum, tostring(C.name or C.target.Name), d
             end
         end
         return nil
     end
     local kind = string.lower(tostring(job.Kind or ""))
+    -- v1.2.24 task-first classification (non-JT jobs): hit / collection / cleanup /
+    -- "put down ..." rows are fight tasks and keep the full fight range. Every other
+    -- job (lift, item, drop, talk, delivery, escort...) is a TASK: only an enemy
+    -- right on the character (<= 14 studs, 22 while taking hits) may interrupt it.
+    local rowText = string.lower(tostring(missionFirstRow(job) or ""))
+    local rowWantsDown = rowText:find("put down", 1, true) ~= nil
+        or rowText:find("put the curse down", 1, true) ~= nil
+        or rowText:find("put the escort down", 1, true) ~= nil
+        or rowText:find("kill", 1, true) ~= nil
+        or rowText:find("what comes for it", 1, true) ~= nil
+    local taskFight = kind == "hit" or kind == "collection" or kind == "cleanup" or rowWantsDown
+    local underAtk = now and State.mission.underAttackUntil and now < State.mission.underAttackUntil
+    local immediateR = underAtk and 22 or 14
     local function pack(model, pos, hum, nameOverride)
         if not (model and pos and hum and hum.Health > 0) then return nil end
         local name = nameOverride or tostring(model:GetAttribute("KaisenName") or model:GetAttribute("CurseName") or model.Name)
@@ -8407,12 +8490,7 @@ selectMissionAutoTarget = function(rootPos, job, now)
         end
     end
     local fightRange = clampf(CONFIG.MissionFightRange, 30, 250)
-    local rowText = string.lower(tostring(missionFirstRow(job) or ""))
-    local rowWantsDown = rowText:find("put down", 1, true) ~= nil
-        or rowText:find("put the curse down", 1, true) ~= nil
-        or rowText:find("put the escort down", 1, true) ~= nil
-        or rowText:find("kill", 1, true) ~= nil
-        or rowText:find("what comes for it", 1, true) ~= nil
+    local scanR = taskFight and fightRange or immediateR
     local ents = workspace:FindFirstChild("World") and workspace.World:FindFirstChild("Entities")
     -- Kaisen NPCs currently squared up to / fighting the local player.
     if ents then
@@ -8424,7 +8502,7 @@ selectMissionAutoTarget = function(rootPos, job, now)
                 if pos and hum and hum.Health > 0 and not safeZoneAt(pos)
                     and math.abs(pos.Y - rootPos.Y) <= 18 then
                     local d = (pos - rootPos).Magnitude
-                    if d <= fightRange and d < bestD then
+                    if d <= scanR and d < bestD then
                         best, bestPos, bestHum, bestD = model, pos, hum, d
                         bestName = tostring(model:GetAttribute("KaisenName") or model.Name)
                     end
@@ -8437,7 +8515,7 @@ selectMissionAutoTarget = function(rootPos, job, now)
     local jt, jtp, jth = findKaisenTarget(job)
     if jt and jtp and jth and jth.Health > 0 and not isKaisenYielded(jt) then
         local jd = (jtp - rootPos).Magnitude
-        if isKaisenHostile(jt) or (rowWantsDown and jd <= fightRange) then
+        if (isKaisenHostile(jt) and (taskFight or jd <= immediateR)) or (rowWantsDown and jd <= fightRange) then
             return pack(jt, jtp, jth)
         end
     end
@@ -8472,7 +8550,7 @@ selectMissionAutoTarget = function(rootPos, job, now)
                 local pos = entityPos(model)
                 if pos and hum and hum.Health > 0 and not safeZoneAt(pos) then
                     local d = (pos - rootPos).Magnitude
-                    if d <= fightRange and d < mbestD then
+                    if d <= scanR and d < mbestD then
                         mbest, mbestPos, mbestHum, mbestD = model, pos, hum, d
                         mbestName = tostring(model:GetAttribute("CurseName") or model:GetAttribute("CurseUserName") or model.Name)
                     end
@@ -8483,10 +8561,10 @@ selectMissionAutoTarget = function(rootPos, job, now)
     end
     -- Curses close to us are threats; during a fight row use the full radius.
     local phase = tostring(State.mission.phase or "")
-    local curseRange = 40
+    local curseRange = taskFight and 40 or immediateR
     if phase == "waiting_step" or rowWantsDown then curseRange = fightRange end
-    if now and State.mission.underAttackUntil and now < State.mission.underAttackUntil then
-        curseRange = math.max(curseRange, fightRange)
+    if underAtk then
+        curseRange = math.max(curseRange, immediateR)
     end
     local c, cp, ch, cname = findCurseNear(rootPos, curseRange)
     if c and cp and ch and ch.Health > 0 then return pack(c, cp, ch, cname) end
@@ -14436,6 +14514,7 @@ function FN.ritualBeginSession(now, rootPos)
     R.sessionStartedAt = now
     R.sessionTried = {}
     R.startFails = 0
+    R.prechargeFails = 0
     R.deferredSince = nil
     R.pausedToggles = R.pausedToggles or {}
     local paused = {}
@@ -15460,6 +15539,9 @@ function FN.ritualLoop()
             R.skipUntil = {}
             R.failLevel = {}
             R.levelFails = {}
+            R.prechargeFails = 0
+            R.badChargeSpot = nil
+            R.badChargeAt = nil
             R.startFails = 0
             R.noToolsStop = false
             R.relocating = false
@@ -16345,6 +16427,7 @@ function FN.ritualLoop()
                 FN.setChargeKey(false)
                 R.phase = "idle"
                 R.chargeStartedAt = nil
+                R.prechargeFails = 0
                 R.nextStartAt = 0
                 log("Ritual pre-charge complete: CE %.0f/%.0f", ce2, maxCE2)
                 task.wait(0.1)
@@ -16353,9 +16436,24 @@ function FN.ritualLoop()
                 FN.setChargeKey(false)
                 R.phase = "idle"
                 R.chargeStartedAt = nil
-                R.nextStartAt = now + 2.0
-                R.lastResult = string.format("Cursed Energy charge timed out at %.0f/%.0f — retrying", ce2, maxCE2)
-                log("Ritual pre-charge timed out: CE %.0f/%.0f", ce2, maxCE2)
+                R.prechargeFails = (tonumber(R.prechargeFails) or 0) + 1
+                log("Ritual pre-charge timed out: CE %.0f/%.0f (attempt %d)", ce2, maxCE2, R.prechargeFails)
+                if R.prechargeFails >= 2 and R.sessionActive then
+                    -- v1.2.24: CE cannot be raised here (live 05:20 Tundra: 0→4→1 CE
+                    -- while holding C for 12 s twice). Do not spin for 7 minutes:
+                    -- end the session so Auto-Mission/AutoGuide resume, remember the
+                    -- spot and back off 2 minutes.
+                    R.badChargeSpot = root.Position
+                    R.badChargeAt = now
+                    R.lastResult = string.format("Cursed Energy would not charge here (CE %.0f/%.0f after 12s) — ending the taming session so leveling/guide resumes", ce2, maxCE2)
+                    R.status = R.lastResult
+                    FN.ritualEndSession("CE would not charge at this spot")
+                    R.nextStartAt = now + 120
+                    log("Auto Zen'in: Cursed Energy would not charge at this spot (CE %.0f/%.0f) — taming session ended; leveling/guide resumes and taming retries later", ce2, maxCE2)
+                else
+                    R.nextStartAt = now + 2.0
+                    R.lastResult = string.format("Cursed Energy charge timed out at %.0f/%.0f — retrying", ce2, maxCE2)
+                end
                 task.wait(0.2)
                 continue
             else
@@ -16446,6 +16544,36 @@ function FN.ritualLoop()
                 R.status = "Taming session timed out after 7 minutes — leveling resumes; taming will retry later"
                 task.wait(0.3)
                 continue
+            end
+            -- v1.2.24: guide errands (grade vouch / assessment / shrine kneel) come
+            -- before taming. A taming session pauses AutoGuide/AutoVouch and can park
+            -- the character in a place where Charge cannot raise CE (live 05:20 Tundra:
+            -- GradeExp 2070/2070, "Ask Matsuo Inoue for a vouch" waiting, pre-charge
+            -- CE 0→4→1 on loop). Defer taming until the errand is done; end an active
+            -- session so the guide resumes.
+            if not ritualLive then
+                local errand, why = FN.guideErrandPending()
+                if errand then
+                    if R.sessionActive then
+                        FN.ritualEndSession("guide errand pending: " .. tostring(why))
+                        R.nextStartAt = now + 4.0
+                    end
+                    R.status = string.format("Taming deferred — guide errand pending: %s (AutoGuide/AutoVouch first)", tostring(why))
+                    task.wait(0.5)
+                    continue
+                end
+                -- v1.2.24: clear / respect the "Charge would not rise here" spot.
+                if R.badChargeSpot and (root.Position - R.badChargeSpot).Magnitude > 120 then
+                    R.badChargeSpot = nil
+                    R.badChargeAt = nil
+                end
+                if R.badChargeSpot and (now - (R.badChargeAt or 0)) < 300
+                    and (root.Position - R.badChargeSpot).Magnitude < 80 then
+                    R.status = "Taming deferred — Cursed Energy would not charge at this spot; waiting for the character to move (jobs/guide first)"
+                    R.nextStartAt = now + 10.0
+                    task.wait(0.4)
+                    continue
+                end
             end
             if R.stopUntilReset then
                 -- v1.2.22: with Auto-retry ON the loop keeps watching the roster
@@ -16891,6 +17019,33 @@ function FN.shrineStepActive()
         if x and y and z then return true end
     end
     return false
+end
+
+-- v1.2.24: true when the guide has a progression errand that must come BEFORE a
+-- taming session: a grade vouch (vouch/vouchwho), an assessment the guide offers,
+-- or a shrine kneel. Independent of AutoVouch/AutoGuide because a taming session
+-- pauses those toggles. Live 05:20: the char finished esc_tundra in the Tundra
+-- with GradeExp 2070/2070 and GuideNext ["Kneel at a shrine", "Ask Matsuo Inoue
+-- for a vouch"]; the taming session started anyway, paused AutoMission/AutoGuide/
+-- AutoVouch and looped "Ritual pre-charge: holding Charge (CE 0→4→1/239)" where
+-- Charge could not raise CE — parking the Grade 2 vouch.
+function FN.guideErrandPending()
+    if LocalPlayer:GetAttribute("InTengen") == true then return false, "" end
+    if (tonumber(LocalPlayer:GetAttribute("Lives")) or 3) <= 0 then return false, "" end
+    local entry = FN.guideCurrentEntry()
+    if type(entry) ~= "table" then return false, "" end
+    local id = string.lower(tostring(entry.Id or ""))
+    local words = string.lower(tostring(entry.Text or "") .. " " .. tostring(entry.Sub or ""))
+    local pt = entry.Pin
+    local hasPin = type(pt) == "table" and tonumber(pt[1]) ~= nil and tonumber(pt[2]) ~= nil and tonumber(pt[3]) ~= nil
+    if id == "vouch" or id == "vouchwho" or words:find("vouch", 1, true) ~= nil then
+        if hasPin or (type(entry.Who) == "string" and entry.Who ~= "") then
+            return true, "grade vouch (" .. tostring(entry.PinName or entry.Who or entry.Text or "vouch") .. ")"
+        end
+    end
+    if id == "assess" or id == "assesswait" then return true, "grade assessment" end
+    if FN.guideEntryIsShrine(entry) and hasPin then return true, "shrine kneel" end
+    return false, ""
 end
 
 function FN.findShrineKneelPrompt(pin)
