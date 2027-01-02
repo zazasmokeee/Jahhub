@@ -1760,6 +1760,34 @@
 --          MaxActivationDistance in 3D (it used to fire from directly underneath
 --          and log ok=true forever). The else branch reports the 3D gap instead
 --          of stepping under an out-of-level door.
+--        - The pickAny door fallback (v1.1.65, end-of-stage boss with no live
+--          entities) is no longer used while a live stage curse exists — at
+--          01:18:14/01:19:33 stage 3 it sent the char to FreightLift (the vault
+--          lift) instead of recovering to the live Curtain-Twitter in the A wing.
+--          The door-pick diagnostic is rate-limited to 1 per 1.5 s (it spammed
+--          every tick while `via` flipped).
+--        - Same-storey combat guard: farmLoop/selectFarmTarget skip targets whose
+--          Y differs from the char by > 18, and attachLoop pauses glue ("level")
+--          for such targets. The undercity selector had been fighting A-wing
+--          curses (Y=28) from inside the vault (Y=-50) and dragging the char
+--          through the floor (live 01:20-01:22: Freefall at Y=-68).
+--        - allowedAreaTarget now searches only the Location nearest the char
+--          (was: first Location with an allowed-zone area, then break). At
+--          undercity stage 3 that was a boss-arena set 10,000 studs away (tatami
+--          ward / mortuary chapel at z=-6526); the hub chased those names and
+--          spammed "hunting the sealed boss ... via door GuildDoor" every tick
+--          while the real vault boss (What They Sealed) was in the char's map.
+--          The undercity's own Zones.Vault marker is now used when the vault
+--          Areas are streamed out.
+--        - allowedAreaTarget no longer excludes the character's current zone: the
+--          stage-3 boss is in it (The Vault), and the old "a.zone ~= curZone" test
+--          made the target flip every tick between "the vault's hall" and
+--          "District 2's west towers" (log spam 01:23-01:25, boss never reached).
+--        - Stage-3 boss with no live entity: the zone MissionKit Spot tour now
+--          runs before the allowedAreaTarget fallback. Live 01:25-01:27: the hub
+--          fabricated "the sealed boss in the vault's hall" at the area centre and
+--          stood there, but no boss entity existed within 120 studs; the spot tour
+--          (which spawns hidden curses) was skipped because fbPos was set.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -7641,6 +7669,16 @@ local function attachLoop()
             if th and th.Health > 0 and p then target, tpos = t, p end
         end
     end
+    -- v1.2.23: never glue the character to a target on another storey. The smooth
+    -- CFrame glue chased targets 50-80 studs above/below in the multi-level
+    -- undercity and dragged the char through floors (live 01:20-01:22: char
+    -- falling at Y=-68 under the vault while the selected curse stood at Y=28).
+    if target and tpos and math.abs(tpos.Y - root.Position.Y) > 18 then
+        A.active = false
+        A.paused = "level"
+        A.target = nil
+        continue
+    end
     -- v1.1.56: never drag the character around while the target is downed or
     -- being gripped. The downedExecuteLoop owns the Grip (B) + E presses, and
     -- the 30 ms sticky CFrame hold was moving the character every tick ("flying
@@ -7917,6 +7955,15 @@ local function farmLoop()
                     end
                 else
                     target, pos, thum, name, dist = selectFarmTarget(root.Position, job)
+                end
+                -- v1.2.23: never fight a target on another storey. The undercity is a
+                -- multi-level map; the mission selector picked A-wing curses at Y=28
+                -- while the char was in the vault at Y=-50, and the glue/attack dragged
+                -- the char through the floor (live 01:20-01:22: falling at Y=-68 under
+                -- the vault with the selected curse 80 studs above). Same-level fights
+                -- only; the mission worker handles level changes via doors.
+                if target and pos and math.abs(pos.Y - root.Position.Y) > 18 then
+                    target, pos, thum, name, dist = nil, nil, nil, nil, nil
                 end
                 if not target then
                     State.farm.target = nil
@@ -8374,7 +8421,8 @@ selectMissionAutoTarget = function(rootPos, job, now)
             if model:IsA("Model") and isKaisen(model) and not isKaisenYielded(model) and isKaisenHostile(model) then
                 local hum = model:FindFirstChildOfClass("Humanoid")
                 local pos = entityPos(model)
-                if pos and hum and hum.Health > 0 and not safeZoneAt(pos) then
+                if pos and hum and hum.Health > 0 and not safeZoneAt(pos)
+                    and math.abs(pos.Y - rootPos.Y) <= 18 then
                     local d = (pos - rootPos).Magnitude
                     if d <= fightRange and d < bestD then
                         best, bestPos, bestHum, bestD = model, pos, hum, d
@@ -9591,52 +9639,71 @@ function FN.JTRoute.allowedAreaTarget(job, stage)
     -- Areas are small, precise rooms; MissionKit.Zones holds one coarse marker
     -- per zone. At boss phase the game removes the zone-4 Areas (vault) from the
     -- Areas folder, but Zones.Vault remains — use Zones per-zone as a fallback.
-    local areas, haveAreaZone = {}, {}
-    local locs = workspace:FindFirstChild("Locations")
-    if locs then
-        for _, loc in ipairs(locs:GetChildren()) do
-            local mk = loc:FindFirstChild("MissionKit")
-            local ar = mk and mk:FindFirstChild("Areas")
-            local zf = mk and mk:FindFirstChild("Zones")
-            local added = 0
-            if ar then
-                for _, a in ipairs(ar:GetChildren()) do
-                    if a:IsA("BasePart") then
-                        local zn = tonumber(a:GetAttribute("Zone")) or 0
-                        if allowed[zn] then
-                            areas[#areas + 1] = {
-                                part = a, zone = zn,
-                                name = tostring(a:GetAttribute("Name") or a.Name),
-                            }
-                            haveAreaZone[zn] = true
-                            added = added + 1
-                        end
-                    end
-                end
-            end
-            if zf then
-                for _, z in ipairs(zf:GetChildren()) do
-                    if z:IsA("BasePart") then
-                        local zn = tonumber(z:GetAttribute("Zone")) or 0
-                        if allowed[zn] and not haveAreaZone[zn] then
-                            areas[#areas + 1] = {
-                                part = z, zone = zn,
-                                name = tostring(z:GetAttribute("Name") or z.Name),
-                                coarse = true,
-                            }
-                            haveAreaZone[zn] = true
-                            added = added + 1
-                        end
-                    end
-                end
-            end
-            if added > 0 then break end
-        end
-    end
-    if #areas == 0 then return nil end
     local _, root = getChar()
     if not root then return nil end
     local pos = root.Position
+    -- v1.2.23: only search the Location the character is actually in. The old loop
+    -- walked all Workspace.Locations, took the first one with an allowed-zone area
+    -- and broke. At undercity stage 3 (live 01:23) that was a boss-arena set 10,000
+    -- studs away — "the sealed boss in the tatami ward / mortuary chapel" at
+    -- z=-6526 — while the real boss What They Sealed was in the vault at
+    -- (3973,-48,3813) in the character's own map. The hub then chased those names
+    -- and spammed "hunting the sealed boss ... via door GuildDoor" every tick.
+    local locs = workspace:FindFirstChild("Locations")
+    if not locs then return nil end
+    local bestLoc, bestLocD = nil, math.huge
+    for _, loc in ipairs(locs:GetChildren()) do
+        local mk0 = loc:FindFirstChild("MissionKit")
+        local minD = math.huge
+        for _, folderName in ipairs({ "Areas", "Zones" }) do
+            local f = mk0 and mk0:FindFirstChild(folderName)
+            if f then
+                for _, a in ipairs(f:GetChildren()) do
+                    if a:IsA("BasePart") then
+                        local dx, dz = a.Position.X - pos.X, a.Position.Z - pos.Z
+                        local d = math.sqrt(dx * dx + dz * dz)
+                        if d < minD then minD = d end
+                    end
+                end
+            end
+        end
+        if minD < bestLocD then bestLoc, bestLocD = loc, minD end
+    end
+    if not bestLoc then return nil end
+    local areas, haveAreaZone = {}, {}
+    local mk = bestLoc:FindFirstChild("MissionKit")
+    local ar = mk and mk:FindFirstChild("Areas")
+    local zf = mk and mk:FindFirstChild("Zones")
+    if ar then
+        for _, a in ipairs(ar:GetChildren()) do
+            if a:IsA("BasePart") then
+                local zn = tonumber(a:GetAttribute("Zone")) or 0
+                if allowed[zn] then
+                    areas[#areas + 1] = {
+                        part = a, zone = zn,
+                        name = tostring(a:GetAttribute("Name") or a.Name),
+                    }
+                    haveAreaZone[zn] = true
+                end
+            end
+        end
+    end
+    if zf then
+        for _, z in ipairs(zf:GetChildren()) do
+            if z:IsA("BasePart") then
+                local zn = tonumber(z:GetAttribute("Zone")) or 0
+                if allowed[zn] and not haveAreaZone[zn] then
+                    areas[#areas + 1] = {
+                        part = z, zone = zn,
+                        name = tostring(z:GetAttribute("Name") or z.Name),
+                        coarse = true,
+                    }
+                    haveAreaZone[zn] = true
+                end
+            end
+        end
+    end
+    if #areas == 0 then return nil end
     local function inside(a)
         local rel = a.part.CFrame:PointToObjectSpace(pos)
         return math.abs(rel.X) <= a.part.Size.X * 0.5 + 2.0
@@ -9659,12 +9726,16 @@ function FN.JTRoute.allowedAreaTarget(job, stage)
     end
     local best, bestD = nil, math.huge
     for _, a in ipairs(areas) do
-        if curZone == nil or a.zone ~= curZone then
-            local dx = a.part.Position.X - pos.X
-            local dz = a.part.Position.Z - pos.Z
-            local d = math.sqrt(dx * dx + dz * dz)
-            if d < bestD then best, bestD = a, d end
-        end
+        -- v1.2.23: do NOT exclude the character's current zone. The stage-3 boss is
+        -- usually in it (The Vault): with the old "a.zone ~= curZone" filter the
+        -- target alternated every tick between the vault's hall (when the Area
+        -- attribute was unknown) and District 2's west towers (when Area=The Vault)
+        -- — "hunting the sealed boss in the vault's hall ... / District 2's west
+        -- towers ..." spammed live 01:23-01:25 and the char never reached the boss.
+        local dx = a.part.Position.X - pos.X
+        local dz = a.part.Position.Z - pos.Z
+        local d = math.sqrt(dx * dx + dz * dz)
+        if d < bestD then best, bestD = a, d end
     end
     if not best then return nil end
     return best.part.Position, best.name, best.zone
@@ -11679,6 +11750,12 @@ local function jtPhoneThink(now, callState)
                 -- so the character goes and kills it instead of idling forever.
                 local stageNum = tonumber(mm.stage) or 0
                 local fb, fbPos, fbName = FN.JTRoute.stageCurse(id, stageNum)
+                -- v1.2.23: remember whether this target is a real live curse. The
+                -- pickAny door fallback below exists for the END-of-stage boss phase
+                -- when the game has emptied World.Entities; using it while a live
+                -- stage-3 curse was up sent the char to FreightLift (the vault lift)
+                -- instead of recovering to the curse's A-wing level (live 01:18).
+                local liveStageCurse = (fb ~= nil and fbPos ~= nil)
                 local bossPhase = phaseLow == "boss" or phaseLow == "hunt" or phaseLow == "investigate"
                 if not (fb and fbPos) and bossPhase then
                     -- v1.1.65: at boss phase the game emptied World.Entities and
@@ -11691,10 +11768,34 @@ local function jtPhoneThink(now, callState)
                         fbPos = lastPos
                         fbName = State.mission.jtLastCurseName or "sealed boss"
                     else
-                        local zonePos, zoneName = FN.JTRoute.allowedAreaTarget(id, stageNum)
-                        if typeof(zonePos) == "Vector3" then
-                            fbPos = zonePos
-                            fbName = "the sealed boss in " .. tostring(zoneName or "the next area")
+                        -- v1.2.23: before guessing a boss area centre, let the zone
+                        -- spot-tour run (reaching a MissionKit Spot spawns the hidden
+                        -- boss/curse — the forest hunt already does this). Live 01:25-01:27
+                        -- undercity stage 3: the fabricated "sealed boss in the vault's
+                        -- hall" target had NO entity anywhere near it (nearby<120 was just
+                        -- the player) and the hub stood on the area centre forever because
+                        -- the spot-tour branch is only reached when fbPos is nil.
+                        local _, rZ = getChar()
+                        local zspots, znum = rZ and FN.JTRoute.zoneSpotsFor(rZ.Position) or nil
+                        local hasRemaining = false
+                        if zspots and #zspots > 0 then
+                            local ztag = tostring(id) .. "|" .. tostring(stageNum) .. "|" .. tostring(znum)
+                            if State.mission.jtZoneSpotTag ~= ztag then
+                                State.mission.jtZoneSpotTag = ztag
+                                State.mission.jtZoneSpotsDone = {}
+                            end
+                            local doneZ = State.mission.jtZoneSpotsDone or {}
+                            for _, sp in ipairs(zspots) do
+                                local k = tostring(znum) .. "|" .. tostring(sp.name)
+                                if not doneZ[k] then hasRemaining = true break end
+                            end
+                        end
+                        if not hasRemaining then
+                            local zonePos, zoneName = FN.JTRoute.allowedAreaTarget(id, stageNum)
+                            if typeof(zonePos) == "Vector3" then
+                                fbPos = zonePos
+                                fbName = "the sealed boss in " .. tostring(zoneName or "the next area")
+                            end
                         end
                     end
                 end
@@ -11704,12 +11805,17 @@ local function jtPhoneThink(now, callState)
                     local _, rV = getChar()
                     if rV and math.abs(rV.Position.Y - fbPos.Y) > 18 then
                         local doorVia = FN.JTRoute.findDoorForCurse(fbPos)
-                        if not doorVia and bossPhase then doorVia = FN.JTRoute.findDoorForCurse(nil) end
+                        if not doorVia and bossPhase and not liveStageCurse then doorVia = FN.JTRoute.findDoorForCurse(nil) end
                         if doorVia then via = doorVia end
                     end
                     if (via and via.Name or "") ~= tostring(State.mission.jtViaName or "") then
                         State.mission.jtViaName = via and via.Name or ""
-                        log("Jujutsu Tech door pick: %s | %s", via and tostring(via.Name) or "none", tostring(FN.JTRoute._doorDebug or ""))
+                        -- v1.2.23: rate-limit this diagnostic (it spammed every tick
+                        -- while `via` flipped between the route hint and the picker).
+                        if now - (State.mission.jtDoorLogAt or 0) >= 1.5 then
+                            State.mission.jtDoorLogAt = now
+                            log("Jujutsu Tech door pick: %s | %s", via and tostring(via.Name) or "none", tostring(FN.JTRoute._doorDebug or ""))
+                        end
                     end
                     local fbKey = id .. "|" .. tostring(fbName) .. "|" .. tostring(mm.stage)
                     if State.mission.jtFbKey ~= fbKey then
