@@ -1656,6 +1656,111 @@
 --       toggles for Auto-retry, Auto-learn, Auto-hotbar and a retry-delay
 --       slider. The Ritual monitor paragraph shows the progress line too.
 
+-- v1.2.23 (2027-01-02 ~00:45 ET) — fixes for the two live bugs the user reported
+--   at 00:36 ("it js spawned a ritual during a mission and now its circling
+--   around the objective" / "look at what its doing rn its still bugged"):
+--     1. Circling around the mission objective (item_apartment "Seal the
+--        lacquered box"): the JT worker had NO objective-prompt handling — it
+--        walked to the tracked pin and then orbited it at 5 studs (jtRing).
+--        The box's ItemPrompt needs InputHoldBegin for HoldDuration = 3.00 s
+--        ("HOLD E — A BLOW STOPS IT"); a manual 3.4 s hold sealed it and
+--        advanced the mission (H235), while mission.lastPromptAt stayed 0 for
+--        minutes. Now jtPhoneThink finds mission prompts at the tracked pin
+--        (findMissionPrompt), holds them for their FULL HoldDuration, stays
+--        still during the hold, and spaces pulses by hold + 1.2 s.
+--     2. pulsePrompt clamped every hold to 1.0 s (a 3 s prompt could never
+--        complete) and the mission prompt re-fire gates used fixed 1.3–1.8 s
+--        gaps that restarted holds mid-way. Clamp is now 6.0 s; the Kagemura,
+--        cleanup-pickup, KaisenGreet and pin-prompt gates use
+--        FN.promptPulseGap(prompt, base) = max(base, HoldDuration + 1.2).
+--     3. Ritual spawned DURING a mission: the ritual loop's job gate had a
+--        220 s "stuck job" bypass that force-started a taming session anyway.
+--        With the mission stuck at the 3 s seal, it spawned Great Serpent every
+--        220 s (attempt 42), evac'd at HP 1, restored leveling, stuck again.
+--        The bypass is gone: while FN.ritualJobActive() (job/call/waiting,
+--        MissionWith, UnderworldJob, MissionCall, running JT job) taming NEVER
+--        starts, and a session that is somehow active is stopped. Jobs always
+--        win; taming waits for the job to really end.
+--     4. Great Serpent spam at Lv 12: power gate for taming —
+--        FN.ritualToolBlock(name) requires Level >= node Curse + 2 (Great
+--        Serpent 12 → 14, Ox 16 → 18, Elephant 20 → 22, Deer 22 → 24,
+--        Mahoraga 43 → 45, Nue 8 → 10, Toad 3 → 5, Rabbit 5 → 7) and after 2
+--        failed/evac attempts at the current level (FN.ritualNoteFail) the tool
+--        is not picked again until the character levels up. Gated tools are
+--        skipped by ritualNextTool; the idle status shows "Waiting for more
+--        power to tame: … (needs Lv N / failed twice at Lv N)" and ends the
+--        session so Auto-Mission keeps leveling. Gates clear on tame and on a
+--        manual Auto Zen'in off/on.
+--     5. Great Serpent burrow evade rewritten (user: "snake burrow fix doesnt
+--        work" / "it keeps going into the burrow instead of out"). The old
+--        evade picked an orbit point at radius 12 around the burrow whenever it
+--        was >6 studs away (walking back IN) and returned to the snake after
+--        0.85–1.6 s even while it was still underground (aimPos = the burrow's
+--        surface point). Now: the serpent's own above-ground Y is tracked
+--        (R.serpentGroundY); underground = Y < groundY - 6; the evade is sticky
+--        and only clears after the serpent has been at surface height for
+--        0.30 s continuously; while underground the char always moves AWAY
+--        (retreat to 24 studs, then circle tangentially at >= 24 studs, never
+--        closer, for the whole burrow); after it surfaces the char holds 0.35 s
+--        for the eruption to land before re-engaging. attachLoop also pauses
+--        during the post-resurface hold and uses R.serpentGroundY.
+--     6. Follow-up live feedback at 01:06-01:08 ("it keeps circling around even
+--        when its not in burrow", "while the snake is in burrow make it so you
+--        charge your cursed energy", "no make it so it doesnt block i dont want
+--        it to block during serpant"):
+--        - Burrow detection fix: the 01:03 fight spent its last 60 s in
+--          burrow-evade while the serpent was UP because the tracked surface
+--          reference drifted (-70.3 -> -56.6 when it moved up a level, then back
+--          to -70.3 = 13.7 below the stale reference). Reference is now updated
+--          whenever the serpent is within 14 studs of the char, and the evade
+--          also exits when the serpent has RISEN >= 18 from its burrow minimum
+--          for 0.30 s (re-anchoring the reference). No more false-burrow orbit.
+--        - While burrowed: retreat straight away to 26 studs, then STOP and hold
+--          Charge (C) to refill CE for the next summons (no tangential orbit).
+--          Charge is released on resurface / evac / low HP / job override /
+--          session end / toggle off; chargeLoop now respects R.burrowCharging
+--          instead of releasing the key as "stuck".
+--        - Auto-Block is disabled for the whole Great Serpent ritual (parryLoop,
+--          onCombatVisual and dangerTick all skip it; an open window is cleared).
+--        - Red-zone escapes now hold the char OUT until impact + 0.30 s
+--          (D.escapeHoldUntil) so the attach glue cannot pull it back into the
+--          zone mid-telegraph (the old bounce: moved 12 out, 3, 9, 3 ...). The
+--          Block window for non-serpent fights covers the same hold.
+--     7. Summons (user: "it should be using divine dogs nue and toad more",
+--        "make it so it doesnt use rabbit escape because rabbit escape does no
+--        damage"): Rabbit Escape is excluded from the ritual assist rotation;
+--        Divine Dogs, Nue and Toad are tried first (in that order), other tamed
+--        shikigami after them. Summon ready gate shortened 2.0 -> 1.2 s.
+--     8. Mission gate hardening (user: "again make it so during missions it
+--        doesnt do rituals"): FN.ritualJobActive now treats any non-off
+--        PhoneState as busy and adds a 3 s post-job grace (lastSeenJobAt /
+--        jtDoneAt) so a taming session can't start the instant a job clears
+--        while the phone is about to clock the next job. (The launcher was also
+--        still pinned to v1.2.22 — reloading from autoexec brought the old 220 s
+--        force-start back; v1.2.23 is pushed + re-pinned in this round.)
+--     9. Undercity multi-level mission routing (user: "also look at this mission
+--        what is it doing fix this" — 01:08-01:12 undercity job: the char stood on
+--        the lower-city floor (Y≈16) firing LiftPlaza's "Go down" every 5 s; the
+--        prompt is on the main level (Y=63.7) and out of range; the follower
+--        looped "reversed route has an upward jump ... legacy travel follower").
+--        - findDoorForCurse now learns door twins from the Locations
+--          MissionKit.Doors parts (To/Action/Object). An entry is valid only when
+--          its twin exit is near the curse in XZ (<=240) AND on the curse's level
+--          (|dY| <= 28); the old XZ-only test let LiftPlaza match deep curses via
+--          LiftHallN (129 flat but 56 above). GuildDoor/CanteenDoor exits carry
+--          Object="The plaza" so Object-text pairing failed — the To map fixes it.
+--        - Same-level entries are preferred. If every valid entry is on another
+--          level, pick a HOP door on the char's level whose twin is on the entry's
+--          level (lower city: LiftHallN "Go up" → LiftPlaza; guild room: GuildDoor
+--          "Go out" → PlazaGuild), then the next tick walks to the entry itself.
+--        - The door pick now runs for targets ABOVE the char too
+--          (math.abs(dY) > 18, was charY - targetY > 18).
+--        - walkLeg(goal, stopDist, needY): door walks require |dY| <= 8 to count
+--          as "arrived"; the door fire check now requires the prompt to be within
+--          MaxActivationDistance in 3D (it used to fire from directly underneath
+--          and log ok=true forever). The else branch reports the 3D gap instead
+--          of stepping under an out-of-level door.
+
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -1667,7 +1772,7 @@ local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local APP_NAME = "CALAMITY — Field Kit"
-local APP_VERSION = "1.2.22"
+local APP_VERSION = "1.2.23"
 local OPTIONS_FILE = "CalamityGameHub_options.json"
 local LOG_FILE = "CalamityGameHub.log"
 local DIAG_FILE = "CalamityGameHub_diag.txt"
@@ -2476,6 +2581,8 @@ local State = {
         -- v1.2.22: whole-tree taming
         attempts = {}, -- name -> failed ritual count (reset on a tame or manual re-enable)
         skipUntil = {}, -- name -> os.clock() until which this shikigami is not picked
+        failLevel = {}, -- v1.2.23: name -> character Level at which 2 attempts failed (retry after leveling)
+        levelFails = {}, -- v1.2.23: name -> { level = N, n = failures at that level }
         summonCost = {}, -- name -> live-measured CE cost
         summonReadyAt = {}, -- name -> os.clock() of the next allowed cast
         summonIdx = 0, -- round-robin cursor into the tamed shikigami list
@@ -3210,13 +3317,26 @@ end
 
 local function pulsePrompt(prompt, hold)
     if typeof(prompt) ~= "Instance" then return false end
-    hold = clampf(hold or prompt.HoldDuration or 0, 0, 1.0)
+    -- v1.2.23: hold the prompt for its FULL HoldDuration. The old 1.0 s clamp
+    -- made every longer hold impossible: live 00:38 the item_apartment "Seal it"
+    -- prompt (HoldDuration 3.00) never completed, and the mission worker kept
+    -- re-approaching the Lacquered box (a manual 3.4 s hold sealed it and
+    -- advanced the mission). 6 s cap keeps spam/runaway prompts bounded.
+    hold = clampf(tonumber(hold) or tonumber(prompt.HoldDuration) or 0, 0, 6.0)
     local ok = pcall(function() prompt:InputHoldBegin() end)
     if not ok then return false end
-    task.delay(hold + 0.12, function()
+    task.delay(hold + 0.15, function()
         pcall(function() prompt:InputHoldEnd() end)
     end)
     return true
+end
+
+-- v1.2.23: minimum time between two pulses of the same prompt. A pulse holds
+-- for the prompt's full HoldDuration; re-pulsing sooner restarts the hold
+-- mid-way (a 3 s hold re-pulsed every 1.6 s never completes).
+function FN.promptPulseGap(prompt, base)
+    local hold = clampf(tonumber(prompt and prompt.HoldDuration) or 0, 0, 6.0)
+    return math.max(tonumber(base) or 1.6, hold + 1.2)
 end
 
 local function firePromptHelper(prompt)
@@ -6748,7 +6868,10 @@ local function onCombatVisual(pkt)
     -- Block window only for an attack visual from a nearby hostile that is
     -- aimed at / targeting the local player. No attack visual -> blockUntil
     -- expires -> Block is released (so charging and normal play are free).
-    if isAttackVisual and enemyOK and CONFIG.AutoParry == true and root then
+    -- v1.2.23 (user): "make it so it doesnt block i dont want it to block during
+    -- serpant" — never open a Block window while the Great Serpent ritual is live.
+    local serpentNoBlock = State.ritual and State.ritual.active and State.ritual.name == "Great Serpent"
+    if isAttackVisual and enemyOK and CONFIG.AutoParry == true and root and not serpentNoBlock then
         local range = clampf(CONFIG.ParryRange, 6, 60)
         if distance <= range then
             local targeted = involvedLocal == true
@@ -6841,8 +6964,16 @@ local function parryLoop()
         local alive = ch ~= nil and hum ~= nil and hum.Health > 0
         local now = os.clock()
         local threat = CONFIG.AutoParry == true and (P.blockUntil or 0) > now
+        -- v1.2.23 (user): no Auto-Block during the Great Serpent ritual. Force any
+        -- open window closed and release Block immediately (the char moves/attacks
+        -- instead of blocking).
+        local serpentNoBlock = State.ritual and State.ritual.active and State.ritual.name == "Great Serpent"
+        if serpentNoBlock then
+            P.blockUntil = 0
+            threat = false
+        end
         local active = CONFIG.AutoParry == true and IS_GAMEPLAY and not CONFIG.UnderMapHover
-            and State.running and alive and threat
+            and State.running and alive and threat and not serpentNoBlock
         if active then
             -- Re-assert Block every 0.12s while the incoming-attack window is
             -- open (our own M1 taps / a dropped guard state must not leave it
@@ -7570,15 +7701,16 @@ local function attachLoop()
         -- ritual loop moves the character away along the surface until the
         -- snake resurfaces; the position hold must not drag it underground.
         if target and tpos and R and R.active and R.name == "Great Serpent" then
-            local sy = tonumber(R.surfaceY) or root.Position.Y
-            if tpos.Y < sy - 6 or R.burrowEvade == true then
+            local sy = tonumber(R.serpentGroundY) or tonumber(R.surfaceY) or root.Position.Y
+            if tpos.Y < sy - 6 or R.burrowEvade == true or (R.serpentReturnAt and now < R.serpentReturnAt) then
                 A.active = false
                 A.paused = "burrow"
                 A.target = nil
                 continue
             end
         end
-        local dodgeBusy = (State.danger and State.danger.activeNow == true)
+        local dodgeBusy = (State.danger and (State.danger.activeNow == true
+                or (State.danger.escapeHoldUntil and now < State.danger.escapeHoldUntil)))
             or (D and D.at ~= nil)
             or (D and D.lastEscapeAt and (now - D.lastEscapeAt) < 0.3)
             or (R and R.active and R.dodgeAt ~= nil)
@@ -8649,7 +8781,7 @@ end
 local function openKagemuraTurnIn(job, pin, root, now)
     local prompt, d = findKagemuraPrompt(root.Position)
     if prompt and d <= 22 then
-        if now - State.mission.lastPromptAt >= 1.8 then
+        if now - State.mission.lastPromptAt >= FN.promptPulseGap(prompt, 1.8) then
             State.mission.lastPromptAt = now
             pulsePrompt(prompt, prompt.HoldDuration or 0)
             task.delay(0.18, function()
@@ -9815,8 +9947,41 @@ function FN.JTRoute.findDoorForCurse(cursePos)
     -- through their live prompt (viaPrompt rescans by name).
     local mem = FN.JTRoute._doorMem
     if type(mem) ~= "table" or mem.mission ~= tostring(mw) then
-        mem = { mission = tostring(mw), doors = {} }
+        mem = { mission = tostring(mw), doors = {}, twins = {}, meta = {} }
         FN.JTRoute._doorMem = mem
+    end
+    -- v1.2.23: learn the door graph from the Locations MissionKit.Doors parts:
+    -- each part carries To=<twin door>, Action=<Go in/Go out/Go up/Go down> and
+    -- Object=<room>. The mission prompts have no To, and an exit's Object is
+    -- "The plaza" while its entry's Object is "The guild room" — so pairing by
+    -- Object text failed on the undercity. Live 01:08-01:12: the char stood on
+    -- the lower-city floor (Y≈16) under LiftPlaza (Y=63.7) and fired its "Go down"
+    -- prompt every 5 s for 70+ s — out of range vertically — because LiftPlaza's
+    -- lift-hall twin is "near" deep curses in XZ though it is 56 studs above them.
+    do
+        local locsRoot = workspace:FindFirstChild("Locations")
+        if locsRoot then
+            for _, loc in ipairs(locsRoot:GetChildren()) do
+                local mkD = loc:FindFirstChild("MissionKit") and loc.MissionKit:FindFirstChild("Doors")
+                if mkD then
+                    for _, dp in ipairs(mkD:GetChildren()) do
+                        if dp:IsA("BasePart") then
+                            local to = dp:GetAttribute("To")
+                            if to ~= nil then
+                                local nmD = tostring(dp.Name)
+                                mem.twins[nmD] = tostring(to)
+                                mem.meta[nmD] = {
+                                    At = dp.Position, Name = nmD,
+                                    Object = tostring(dp:GetAttribute("Object") or ""),
+                                    act = string.lower(tostring(dp:GetAttribute("Action") or "")),
+                                    zone = zoneAt(dp.Position),
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end
     for _, door in ipairs(doors:GetChildren()) do
         for _, d in ipairs(door:GetDescendants()) do
@@ -9828,10 +9993,14 @@ function FN.JTRoute.findDoorForCurse(cursePos)
                     mem.doors[nm] = {
                         At = pos, Name = nm, Object = tostring(d.ObjectText or ""), prompt = d,
                         zone = zoneAt(pos), act = act, enabled = d.Enabled == true,
+                        twin = mem.twins[nm],
                     }
                 end
             end
         end
+    end
+    for nm, rec in pairs(mem.doors) do
+        if rec.twin == nil then rec.twin = mem.twins[nm] end
     end
     local entries, exits = {}, {}
     for _, rec in pairs(mem.doors) do
@@ -9842,15 +10011,42 @@ function FN.JTRoute.findDoorForCurse(cursePos)
             exits[#exits + 1] = rec
         end
     end
-    local function exitNearCurse(obj)
-        if pickAny then return false end
-        for _, e in ipairs(exits) do
-            if e.Object == obj then
-                local dx, dz = e.At.X - cursePos.X, e.At.Z - cursePos.Z
-                if math.sqrt(dx * dx + dz * dz) <= 240 then return true end
+    local function recOf(name)
+        return mem.doors[name] or mem.meta[name]
+    end
+    local function twinRec(rec)
+        if rec and rec.twin then return recOf(rec.twin) end
+        return nil
+    end
+    -- v1.2.23: an entry is valid when its EXIT (twin) is near the curse in XZ AND
+    -- on the curse's level. The old XZ-only test let LiftPlaza match deep curses
+    -- via LiftHallN (129 studs flat but 56 studs above them).
+    local function exitNear(rec)
+        if pickAny then return false, nil, 0 end
+        local e = twinRec(rec)
+        if e and typeof(e.At) == "Vector3" then
+            local dx, dz = e.At.X - cursePos.X, e.At.Z - cursePos.Z
+            local fd = math.sqrt(dx * dx + dz * dz)
+            local vd = math.abs(e.At.Y - cursePos.Y)
+            return fd <= 240 and vd <= 28, e, fd
+        end
+        -- fallback: old Object-text pairing (maps with no Locations To map)
+        local bestE, bestFD = nil, math.huge
+        for _, ex in ipairs(exits) do
+            if ex.Object == rec.Object then
+                local dx, dz = ex.At.X - cursePos.X, ex.At.Z - cursePos.Z
+                local fd = math.sqrt(dx * dx + dz * dz)
+                local vd = math.abs(ex.At.Y - cursePos.Y)
+                if fd <= 240 and vd <= 28 and fd < bestFD then bestE, bestFD = ex, fd end
             end
         end
-        return false
+        return bestE ~= nil, bestE, bestFD
+    end
+    local charY = charPos and charPos.Y or 0
+    local function flatTo(pos)
+        if not (charPos and pos) then return 1e6 end
+        local dx, dz = pos.X - charPos.X, pos.Z - charPos.Z
+        return math.sqrt(dx * dx + dz * dz)
     end
     -- v1.1.62: prefer entries in the CURRENT STAGE's allowed zones (from the job
     -- definition: undercity stage 3 Zones={3,4} — east districts + the vault).
@@ -9880,34 +10076,68 @@ function FN.JTRoute.findDoorForCurse(cursePos)
     local alist = {}
     for z in pairs(allowed) do alist[#alist + 1] = tostring(z) end
     table.sort(alist)
-    local dbg = { "area=" .. areaName, "charZone=" .. tostring(charZone), "allowed=" .. table.concat(alist, ",") }
-    local best, bestScore = nil, math.huge
+    local dbg = { "area=" .. areaName, "charZone=" .. tostring(charZone), "charY=" .. string.format("%.0f", charY), "allowed=" .. table.concat(alist, ",") }
+    local cands = {}
     for _, e in ipairs(entries) do
-        local near = (not pickAny) and exitNearCurse(e.Object)
         local zoneOK
         if haveAllowed then
             zoneOK = e.zone ~= nil and allowed[e.zone] == true
         else
             zoneOK = (charZone ~= nil and e.zone == charZone)
         end
+        local near, ex, exitFD = exitNear(e)
         -- v1.1.65: pickAny admits entries even when their twin exit prompt is
         -- not visible, but still strongly prefers a stage-allowed zone.
         if pickAny or near then
-            local d = 1e6
-            if charPos then
-                local dx, dz = e.At.X - charPos.X, e.At.Z - charPos.Z
-                d = math.sqrt(dx * dx + dz * dz)
-            end
-            local score = d + (zoneOK and 0 or 1e5)
-            dbg[#dbg + 1] = string.format("%s(z=%s,ok=%s,%s,d=%.0f)", tostring(e.Name), tostring(e.zone), tostring(zoneOK), pickAny and "any" or "near", d)
-            if score < bestScore then best, bestScore = e, score end
+            local d = flatTo(e.At)
+            local onLevel = charPos ~= nil and math.abs(e.At.Y - charY) <= 24
+            cands[#cands + 1] = { rec = e, exit = ex, exitFD = exitFD, d = d, onLevel = onLevel, zoneOK = zoneOK }
+            dbg[#dbg + 1] = string.format("%s(z=%s,ok=%s,%s,d=%.0f,dy=%.0f,exit=%.0f%s)", tostring(e.Name), tostring(e.zone), tostring(zoneOK),
+                pickAny and "any" or "near", d, e.At.Y - charY, exitFD or -1, onLevel and ",same" or "")
         else
             dbg[#dbg + 1] = string.format("%s(skip:noExitNear)", tostring(e.Name))
         end
     end
-    dbg[#dbg + 1] = "chosen=" .. (best and tostring(best.Name) or "nil")
+    local function pickCand(list)
+        local best, bestScore = nil, math.huge
+        for _, c in ipairs(list) do
+            local efd = (c.exitFD and c.exitFD < 1e9) and c.exitFD or 0
+            local score = efd + c.d * 0.35
+            if haveAllowed and not c.zoneOK then score = score + 1e5 end
+            if score < bestScore then best, bestScore = c, score end
+        end
+        return best
+    end
+    local sameLevel = {}
+    for _, c in ipairs(cands) do if c.onLevel then sameLevel[#sameLevel + 1] = c end end
+    local chosen = pickCand(#sameLevel > 0 and sameLevel or cands)
+    local result = chosen and chosen.rec or nil
+    -- v1.2.23: multi-level routing. The char can be on the lower-city floor while
+    -- the only valid entry (PlazaGuild / PlazaCanteen or LiftPlaza) is on the main
+    -- level (Y≈63.7). Fire a HOP door on the char's own level whose twin is on
+    -- the chosen entry's level (undercity: LiftHallN "Go up" → LiftPlaza, or
+    -- GuildDoor "Go out" → PlazaGuild), then the next tick picks the entry itself.
+    if chosen and not chosen.onLevel and charPos then
+        local hop, hopD = nil, math.huge
+        for _, rec in pairs(mem.doors) do
+            if rec.Name ~= chosen.rec.Name and math.abs(rec.At.Y - charY) <= 24 then
+                local tr = twinRec(rec)
+                if tr and typeof(tr.At) == "Vector3" and math.abs(tr.At.Y - chosen.rec.At.Y) <= 24 then
+                    local d = flatTo(rec.At)
+                    if d <= 320 and d < hopD then hop, hopD = rec, d end
+                end
+            end
+        end
+        if hop then
+            dbg[#dbg + 1] = "hop=" .. tostring(hop.Name) .. "->" .. tostring(hop.twin or "?")
+            result = hop
+        else
+            dbg[#dbg + 1] = "hop=nil(for " .. tostring(chosen.rec.Name) .. ")"
+        end
+    end
+    dbg[#dbg + 1] = "chosen=" .. (result and tostring(result.Name) or "nil")
     FN.JTRoute._doorDebug = table.concat(dbg, " ")
-    if best then return best end
+    if result then return result end
     if pickAny then return nil end
     -- fallback: nearest entering door above the curse within 160 studs
     local bestOld, bestOldD = nil, math.huge
@@ -10336,13 +10566,17 @@ end
 -- One walking tick: PathfindingService path + Humanoid:MoveTo, cached in
 -- State.mission.jtPath. Holds the "jtphone" move lock so Auto-Farm yields
 -- while we walk. Returns "arrived" | "walking" | "no-path" | "no-character".
-function FN.JTRoute.walkLeg(goal, stopDist)
+function FN.JTRoute.walkLeg(goal, stopDist, needY)
     if typeof(goal) ~= "Vector3" then return "no-path" end
     local _, root, hum = getChar()
     if not (root and hum) or hum.Health <= 0 then return "no-character" end
     stopDist = stopDist or 5.0
     local cur = root.Position
-    if FN.JTRoute.flatDist(cur, goal) <= stopDist then
+    -- v1.2.23: optional vertical check for door walks. The old flat-only arrival
+    -- declared "arrived" under a door on another level (undercity LiftPlaza at
+    -- Y=63.7 while the char stood at Y=16.5) and then fired its prompt out of
+    -- range forever.
+    if FN.JTRoute.flatDist(cur, goal) <= stopDist and (not needY or math.abs(cur.Y - goal.Y) <= 8) then
         State.mission.jtPath = nil
         if hum.MoveDirection.Magnitude > 0.1 then pcall(function() hum:MoveTo(cur) end) end
         return "arrived"
@@ -10907,7 +11141,7 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
         if sewerJob then
             M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (%.0f studs)",
                 id, phase, tostring(via.Name), tostring(via.Object), pFlat)
-            w = FN.JTRoute.walkLeg(via.At, 3.2)
+            w = FN.JTRoute.walkLeg(via.At, 3.2, true)
             -- v1.1.84: same-room direct-step fallback when the sewer navmesh
             -- has no path to the door (live 14:33 body_sewer: GalleryDoor
             -- 70 studs away in the same WestBasin room; walkLeg no-path looped
@@ -10941,7 +11175,7 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
             -- is no navmesh (undercity, live 11:48 "PlazaGuild" no-path).
             M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (%.0f studs)",
                 id, phase, tostring(via.Name), tostring(via.Object), pFlat)
-            w = FN.JTRoute.walkLeg(via.At, 3.2)
+            w = FN.JTRoute.walkLeg(via.At, 3.2, true)
             if w == "no-path" or w == "no-character" then
                 M.status = string.format("Jujutsu Tech job %s — %s: walking to door %s → %s (CFrame, %.0f studs)",
                     id, phase, tostring(via.Name), tostring(via.Object), pFlat)
@@ -10955,7 +11189,10 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
             local pd = part and FN.JTRoute.flatDist(root.Position, part.Position) or math.huge
             local maxD = prompt and tonumber(prompt.MaxActivationDistance) or 10
             local reach = math.min(maxD or 10, 9.5)
-            if prompt and prompt.Enabled and pd <= reach then
+            -- v1.2.23: the prompt must actually be in reach in 3D, not just under
+            -- the char in XZ (out-of-range fires were reported ok=true and looped).
+            local d3 = part and (part.Position - root.Position).Magnitude or math.huge
+            if prompt and prompt.Enabled and pd <= reach and d3 <= (maxD or 10) + 1.0 then
                 M.jtDoorAt = now
                 M.jtDoorKey = doorKey
                 M.jtPath = nil
@@ -10966,9 +11203,10 @@ function FN.JTRoute.walk(mm, id, tracked, via, route, root, hum, dFlat, fighting
                 M.status = string.format("Jujutsu Tech job %s — %s: going through %s → %s",
                     id, phase, tostring(via.Name), tostring(via.Object))
             else
-                M.status = string.format("Jujutsu Tech job %s — %s: at door %s but prompt not reachable (%.1f studs) — stepping closer",
-                    id, phase, tostring(via.Name), pd)
-                if part then
+                local tooFarY = (prompt and prompt.Enabled and d3 > (maxD or 10) + 1.0)
+                M.status = string.format("Jujutsu Tech job %s — %s: at door %s but prompt not reachable (%.1f studs flat, %.1f in 3D%s)",
+                    id, phase, tostring(via.Name), pd, d3, tooFarY and " — needs a level-change door first" or "")
+                if part and not tooFarY then
                     stepToward(part.Position, 2.0, "jtphone", { face = false, step = 5, delay = 0.1, tween = true, tweenSpeed = 80 })
                 end
             end
@@ -11383,7 +11621,7 @@ local function jtPhoneThink(now, callState)
                     -- route through the mission's entering door instead of
                     -- CFrame-stepping against the zone rewind.
                     local _, rV = getChar()
-                    if rV and (rV.Position.Y - fbPPos.Y) > 18 then
+                    if rV and math.abs(rV.Position.Y - fbPPos.Y) > 18 then
                         local doorVia = FN.JTRoute.findDoorForCurse(fbPPos)
                         if doorVia then via = doorVia end
                     end
@@ -11422,7 +11660,7 @@ local function jtPhoneThink(now, callState)
                             tracked = { kind = "jobcurse", name = fbPinName or "job curse", at = fbPinPos }
                             tpos = fbPinPos
                             local _, rV = getChar()
-                            if rV and (rV.Position.Y - fbPinPos.Y) > 18 then
+                            if rV and math.abs(rV.Position.Y - fbPinPos.Y) > 18 then
                                 local doorVia = FN.JTRoute.findDoorForCurse(fbPinPos)
                                 if doorVia then via = doorVia end
                             end
@@ -11464,7 +11702,7 @@ local function jtPhoneThink(now, callState)
                     tracked = { kind = "jobcurse", name = fbName or "job curse", at = fbPos }
                     tpos = fbPos
                     local _, rV = getChar()
-                    if rV and (rV.Position.Y - fbPos.Y) > 18 then
+                    if rV and math.abs(rV.Position.Y - fbPos.Y) > 18 then
                         local doorVia = FN.JTRoute.findDoorForCurse(fbPos)
                         if not doorVia and bossPhase then doorVia = FN.JTRoute.findDoorForCurse(nil) end
                         if doorVia then via = doorVia end
@@ -11637,6 +11875,58 @@ local function jtPhoneThink(now, callState)
                     id, tostring(mm.phase or "job"), tostring(State.farm.targetName or "mission target"),
                     tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"))
                 return true
+            end
+            -- v1.2.23: mission OBJECTIVE prompts at the tracked pin (e.g.
+            -- item_apartment "Seal it" on the Lacquered box — HOLD E 3.0 s).
+            -- The JT worker used to ignore these and just orbit the pin at 5
+            -- studs ("circling around the objective", live 00:37, lastPromptAt
+            -- was still 0 after minutes). Pulse with the prompt's FULL
+            -- HoldDuration, do not move while the hold runs, and space pulses
+            -- by hold + 1.2 s so a re-pulse never restarts the hold mid-way.
+            do
+                local objPrompt, objDist = findMissionPrompt(tpos, root.Position, 14)
+                if objPrompt then
+                    -- Never treat escort / talk / bank prompts near the pin as the
+                    -- mission objective (escorts are driven by the escort handler,
+                    -- StandingTalk by the guide/turn-in code).
+                    local objActL = string.lower(tostring(objPrompt.ActionText or ""))
+                    local objPathL = string.lower(objPrompt:GetFullName())
+                    if objPathL:find("escort", 1, true) or objPathL:find("standingtalk", 1, true) or objPathL:find("standingthings", 1, true)
+                        or objActL:find("get up", 1, true) or objActL:find("help up", 1, true) or objActL:find("revive", 1, true)
+                        or objPrompt:GetAttribute("PlaceTalk") ~= nil or objPrompt:GetAttribute("KaisenPrompt") == true
+                        or objPrompt:GetAttribute("BankPrompt") ~= nil then
+                        objPrompt = nil
+                    end
+                end
+                if objPrompt and objDist <= math.min((tonumber(objPrompt.MaxActivationDistance) or 10) + 0.5, 12) then
+                    local holdDur = clampf(tonumber(objPrompt.HoldDuration) or 0, 0, 6.0)
+                    local gap = FN.promptPulseGap(objPrompt, 1.6)
+                    local objLabel = tostring(objPrompt.ObjectText ~= "" and objPrompt.ObjectText or tracked and tracked.name or "objective")
+                    local actLabel = tostring(objPrompt.ActionText ~= "" and objPrompt.ActionText or objPrompt.Name)
+                    if objPrompt:GetAttribute("LootPrompt") then
+                        if now - State.mission.lastPromptAt >= gap then
+                            State.mission.lastPromptAt = now
+                            triggerPickupPrompt(objPrompt)
+                            log("Jujutsu Tech objective: looting %s (%.1f studs)", objLabel, objDist)
+                        end
+                        State.mission.status = string.format("Jujutsu Tech job %s — %s: looting %s (%.1f studs)", id, tostring(mm.phase or "job"), objLabel, objDist)
+                    else
+                        if now - State.mission.lastPromptAt >= gap then
+                            State.mission.lastPromptAt = now
+                            if State.mission.jtPath then
+                                if FN.JTRoute.cancelPathTween then FN.JTRoute.cancelPathTween() end
+                                State.mission.jtPath = nil
+                            end
+                            State.mission.jtRing = 0
+                            releaseMove("jtphone")
+                            State.moveLock = { owner = "jtphone", expires = now + holdDur + 0.8 }
+                            pulsePrompt(objPrompt, holdDur)
+                            log("Jujutsu Tech objective: holding '%s' on %s for %.1fs (%.1f studs) — standing still", actLabel, objLabel, holdDur, objDist)
+                        end
+                        State.mission.status = string.format("Jujutsu Tech job %s — %s: holding '%s' on %s (%.1f studs, %.1fs hold)", id, tostring(mm.phase or "job"), actLabel, objLabel, objDist, holdDur)
+                    end
+                    return true
+                end
             end
             State.mission.status = string.format("Jujutsu Tech job %s — %s: %s (%s) %.0f studs", id, tostring(mm.phase or "job"),
                 tostring(tracked and tracked.name or "target"), tostring(tracked and tracked.kind or "?"), d)
@@ -12396,7 +12686,7 @@ local function missionThink()
                 State.mission.status = string.format("%s • %s • picking up the cursed object", tostring(job.Title), remainTxt)
             else
                 local mp, md = findMissionPrompt(pin, root.Position, 38)
-                if mp and now - State.mission.lastPromptAt >= 1.6 then
+                if mp and now - State.mission.lastPromptAt >= FN.promptPulseGap(mp, 1.6) then
                     State.mission.lastPromptAt = now
                     pulsePrompt(mp, mp.HoldDuration or 0)
                     State.mission.status = string.format("%s • %s • using mission prompt at the drop", tostring(job.Title), remainTxt)
@@ -12493,7 +12783,7 @@ local function missionThink()
             releaseMove("mission")
             local hrp = target:FindFirstChild("HumanoidRootPart")
             local prompt = hrp and hrp:FindFirstChild("KaisenGreet")
-            if prompt and prompt.Enabled and now - State.mission.lastPromptAt >= 1.3 then
+            if prompt and prompt.Enabled and now - State.mission.lastPromptAt >= FN.promptPulseGap(prompt, 1.3) then
                 State.mission.lastPromptAt = now
                 pulsePrompt(prompt, prompt.HoldDuration or 0)
                 log("Prompted KaisenGreet on %s at %.1f studs", State.mission.targetName, State.mission.targetDist)
@@ -12572,7 +12862,7 @@ local function missionThink()
             return
         end
         local prompt, pd = findMissionPrompt(pin, root.Position, 14)
-        if prompt and now - State.mission.lastPromptAt >= 1.6 then
+        if prompt and now - State.mission.lastPromptAt >= FN.promptPulseGap(prompt, 1.6) then
             State.mission.lastPromptAt = now
             if prompt:GetAttribute("LootPrompt") then
                 triggerPickupPrompt(prompt)
@@ -13264,6 +13554,58 @@ function FN.ritualShadowTamed(name, tamed)
     return string.find("," .. tostring(tamed or "") .. ",", "," .. name .. ",", 1, true) ~= nil
 end
 
+-- v1.2.23: power gate for taming. A prime is not beatable right at its node's
+-- Curse level (live 00:36: Great Serpent 520 HP at Lv 12 / Curse 12 — 42
+-- attempts, every one ended in a low-HP evac to 1 HP). Require two character
+-- levels above the node's Curse requirement, and after two failed/evac'd
+-- attempts at the current level do not pick that tool again until the
+-- character levels up. Returns reason, kind, neededLevel.
+function FN.ritualToolBlock(name)
+    local lv = tonumber(LocalPlayer:GetAttribute("Level")) or 1
+    local minLv = 1
+    for _, spec in ipairs(FN.TEN_SHADOWS_TREE) do
+        if spec.name == name then
+            minLv = (tonumber(spec.curse) or 0) + 2
+            break
+        end
+    end
+    if lv < minLv then
+        return string.format("needs Lv %d (now Lv %d)", minLv, lv), "level", minLv
+    end
+    local R = State.ritual
+    local fl = tonumber(R.failLevel and R.failLevel[name]) or 0
+    if fl > 0 and lv <= fl then
+        return string.format("failed twice at Lv %d — waiting for Lv %d (now Lv %d)", fl, fl + 1, lv), "fails", fl + 1
+    end
+    return nil
+end
+
+-- Count a failed / evac'd ritual attempt against the current level. Two
+-- failures at Lv N gate the tool until Lv N+1 (see FN.ritualToolBlock).
+function FN.ritualNoteFail(name)
+    if type(name) ~= "string" or name == "" then return end
+    local R = State.ritual
+    local lv = tonumber(LocalPlayer:GetAttribute("Level")) or 1
+    R.levelFails = R.levelFails or {}
+    R.failLevel = R.failLevel or {}
+    local e = R.levelFails[name]
+    if type(e) ~= "table" or e.level ~= lv then
+        e = { level = lv, n = 0 }
+        R.levelFails[name] = e
+    end
+    e.n = (tonumber(e.n) or 0) + 1
+    if e.n >= 2 and (tonumber(R.failLevel[name]) or 0) < lv then
+        R.failLevel[name] = lv
+        log("Ritual power gate: %s failed %d time(s) at Lv %d — pausing it until the character levels up", tostring(name), e.n, lv)
+    end
+end
+
+function FN.ritualClearGate(name)
+    local R = State.ritual
+    if R.failLevel then R.failLevel[name] = nil end
+    if R.levelFails then R.levelFails[name] = nil end
+end
+
 function FN.ritualNextTool()
     local tamed = tostring(LocalPlayer:GetAttribute("TamedShadows") or "")
     local R = State.ritual
@@ -13273,6 +13615,7 @@ function FN.ritualNextTool()
     -- (sets best); otherwise tracks the earliest backoff as the fallback.
     local function consider(name)
         if FN.ritualShadowTamed(name, tamed) then return false end
+        if FN.ritualToolBlock(name) then return false end
         local tool = FN.ritualToolByName(name)
         if not tool then return false end
         local untilAt = tonumber(R.skipUntil and R.skipUntil[name]) or 0
@@ -14050,13 +14393,26 @@ end
 -- Auto-Farm for the ritual and restores them when it ends, so the current job
 -- finishes first and leveling resumes cleanly afterwards).
 function FN.ritualJobActive()
-    local ps = tostring(LocalPlayer:GetAttribute("PhoneState") or "off")
-    if ps == "job" or ps == "call" or ps == "waiting" then return true end
+    -- v1.2.23: any non-off PhoneState means the phone is still in a job/call flow.
+    local ps = string.lower(tostring(LocalPlayer:GetAttribute("PhoneState") or "off"))
+    if ps ~= "" and ps ~= "off" then return true end
     if LocalPlayer:GetAttribute("MissionWith") ~= nil then return true end
     if LocalPlayer:GetAttribute("UnderworldJob") ~= nil then return true end
     if LocalPlayer:GetAttribute("MissionCall") ~= nil then return true end
     local okM, running = pcall(FN.missionRunningNow)
     if okM and running then return true end
+    -- v1.2.23 (user: "again make it so during missions it doesnt do rituals"): 3 s
+    -- post-job grace so a taming session cannot start on the same frame a job
+    -- clears. The phone's next Clock In is ~8 s later, so a 3 s buffer still lets
+    -- the taming session pause the phone first (as v1.2.22 intended); if the phone
+    -- did start a job/call in those 3 s, the checks above keep the gate closed.
+    local now = os.clock()
+    if State.mission then
+        local lastSeen = tonumber(State.mission.lastSeenJobAt) or 0
+        if lastSeen > 0 and (now - lastSeen) < 3 then return true end
+        local doneAt = tonumber(State.mission.jtDoneAt) or 0
+        if doneAt > 0 and (now - doneAt) < 3 then return true end
+    end
     return false
 end
 
@@ -14177,7 +14533,11 @@ end
 
 function FN.chargeLoop()
     while State.running do
-        local ritualHolding = State.ritual and State.ritual.phase == "charging"
+        -- v1.2.23: also respect the Charge hold the ritual loop uses during a
+        -- Great Serpent burrow (R.burrowCharging) — without this the idle
+        -- "stuck Charge key" recovery released the key the ritual had just
+        -- pressed.
+        local ritualHolding = State.ritual and (State.ritual.phase == "charging" or State.ritual.burrowCharging == true)
         local A0 = State.abilities
         local need0 = (CONFIG.AutoChargeForSkills ~= false and CONFIG.AutoAbilities == true) and A0 and A0.chargeNeed or nil
         task.wait((CONFIG.AutoChargeCE or need0 or ritualHolding) and 0.1 or 0.5)
@@ -14734,6 +15094,14 @@ function FN.dangerTick()
         end
     end
     D.activeNow = active ~= nil
+    -- v1.2.23 (user: "it keeps circling around even when its not in burrow"): stay
+    -- out of the red zone until the impact has passed. The attach glue used to step
+    -- back in within ~0.2 s (log 01:03:58-01:04:01: moved 12 studs out, then 3,
+    -- then 9 again) so the char bounced in and out of every telegraph.
+    if active then
+        local holdUntil = math.max((active.hitAt or now) + 0.30, (active.dangerUntil or now) + 0.10)
+        if holdUntil > (D.escapeHoldUntil or 0) then D.escapeHoldUntil = holdUntil end
+    end
     -- v1.1.38: a Telegraph red zone ON YOU is an attack on you too. Ritual
     -- primes (Great Serpent / Max Elephant / Piercing Ox) emit only red-zone
     -- Telegraphs, no Swing/Indicator packets, so the v1.1.33 Auto-Block never
@@ -14741,10 +15109,18 @@ function FN.dangerTick()
     -- landed, knocking the character down at 1 HP (which ends the ritual).
     -- Open/extend the same reactive Block window while a red zone is on you;
     -- it still releases 720 ms after the zone is cleared (not a permanent hold).
-    if active and CONFIG.AutoParry == true then
+    -- v1.2.23 (user: "no make it so it doesnt block i dont want it to block during
+    -- serpant"): no Block window at all during a Great Serpent ritual.
+    local serpentNoBlock = State.ritual and State.ritual.active and State.ritual.name == "Great Serpent"
+    if CONFIG.AutoParry == true and not serpentNoBlock and (active or (D.escapeHoldUntil or 0) > now) then
         local P = State.parry
         local holdMs = clampf(CONFIG.ParryBurstMs, 150, 1500)
         local blockTo = now + holdMs / 1000
+        if active then
+            blockTo = math.max(blockTo, (active.hitAt or now) + 0.35, (active.dangerUntil or now) + 0.15)
+        else
+            blockTo = math.max(blockTo, D.escapeHoldUntil or 0)
+        end
         if blockTo > (P.blockUntil or 0) + 0.15 then
             P.blockTriggered = (P.blockTriggered or 0) + 1
             P.lastBlockTriggerAt = now
@@ -14958,6 +15334,15 @@ function FN.ritualLoop()
         -- cadence through (~4.8 taps/s), or 0.18 s at AttackInterval 0.16.
         task.wait(CONFIG.AutoZeninRitual and (R.active and 0.025 or 0.22) or 0.5)
         local now = os.clock()
+        -- v1.2.23: invariant — Charge is only held by the ritual loop while it is
+        -- pre-charging a start (phase "charging") or charging during a Great
+        -- Serpent burrow (R.burrowCharging + phase "burrow_evade"). Every other
+        -- path (evac, low HP, job override, session end, toggle off) releases it
+        -- here so a held C can never leak.
+        if R.burrowCharging and not (R.burrowEvade == true and R.phase == "burrow_evade") then
+            FN.setChargeKey(false)
+            R.burrowCharging = false
+        end
         -- v1.1.34: Auto Zen'in ritual is allowed even while LastLifeGuard is
         -- active (Lives <= 1). The user can now turn it on at the last life.
         local enabled = CONFIG.AutoZeninRitual == true
@@ -14967,6 +15352,8 @@ function FN.ritualLoop()
             -- v1.2.22: a manual re-enable starts a fresh whole-tree session
             R.attempts = {}
             R.skipUntil = {}
+            R.failLevel = {}
+            R.levelFails = {}
             R.startFails = 0
             R.noToolsStop = false
             R.relocating = false
@@ -15062,6 +15449,34 @@ function FN.ritualLoop()
             continue
         end
 
+        -- v1.2.23: a job ALWAYS wins. If a job starts while a taming ritual is
+        -- live (e.g. leveling automation re-enabled mid-session), drop the
+        -- ritual state and let the job automation take over — walking away
+        -- ends ShadowRitual on the server. A low-HP evac in progress is left
+        -- to the evac block below (it already ends the ritual).
+        if R.sessionActive and not R.evac and R.phase ~= "idle" and R.phase ~= "" and FN.ritualJobActive() then
+            releaseAllVirtual()
+            releaseMove("ritual")
+            FN.setChargeKey(false)
+            R.chargeStartedAt = nil
+            R.phase = "idle"
+            R.active = false
+            R.enemy = nil
+            R.enemyName = ""
+            R.enemyHP = 0
+            R.enemyDist = 0
+            R.cast = nil
+            R.pendingCast = nil
+            R.wantName = ""
+            R.wantSlot = 0
+            FN.ritualEndSession("a job started while the ritual was running")
+            R.nextStartAt = now + 3.0
+            R.status = "A job started — taming stopped so leveling finishes the job first"
+            log("Ritual: job became active mid-ritual — dropping the ritual so Auto-Mission finishes the job")
+            task.wait(0.2)
+            continue
+        end
+
         local maxHP = tonumber(hum.MaxHealth) or 100
         local bailHP = 0
         if CONFIG.RitualBailPercent and CONFIG.RitualBailPercent > 0 then
@@ -15094,6 +15509,10 @@ function FN.ritualLoop()
                 local enm = e.ritualName or R.name
                 local tamedNowEvac = enm ~= nil and enm ~= "" and FN.ritualShadowTamed(enm, tostring(lp:GetAttribute("TamedShadows") or ""))
                 R.evac = nil
+                if R.burrowCharging then
+                    FN.setChargeKey(false)
+                    R.burrowCharging = false
+                end
                 R.active = false
                 FN.ritualEndSession("low-HP evac ended the ritual")
                 R.phase = "idle"
@@ -15121,12 +15540,14 @@ function FN.ritualLoop()
                     State.session.rituals = (State.session.rituals or 0) + 1
                     R.attempts[enm] = nil
                     R.skipUntil[enm] = nil
+                    FN.ritualClearGate(enm)
                     R.nextStartAt = now + 3.0
                     R.status = string.format("Tamed %s — ritual complete (evac ended it after the tame)", tostring(enm))
                     R.lastResult = R.status
                     log("Ten Shadows ritual complete: %s tamed (during low-HP evac)", tostring(enm))
                 else
                     R.attempts[enm] = (tonumber(R.attempts[enm]) or 0) + 1
+                    FN.ritualNoteFail(enm)
                     R.skipUntil[enm] = now + waitS
                     R.nextStartAt = now + waitS
                     R.pausedLowHP = true
@@ -15139,6 +15560,10 @@ function FN.ritualLoop()
                 continue
             end
             releaseAllVirtual()
+            if R.burrowCharging then
+                FN.setChargeKey(false)
+                R.burrowCharging = false
+            end
             R.cast = nil
             local edx, edz = root.Position.X - e.x, root.Position.Z - e.z
             local eflat = math.sqrt(edx * edx + edz * edz)
@@ -15227,6 +15652,7 @@ function FN.ritualLoop()
                     FN.setChargeKey(false)
                     R.chargeStartedAt = nil
                 end
+                R.burrowCharging = false
                 R.active = true
                 R.name = ritualName
                 R.startedAt = now
@@ -15242,8 +15668,11 @@ function FN.ritualLoop()
                 R.critHpBefore = nil
                 R.nextMoveAt = 0
                 R.surfaceY = root.Position.Y
+                R.serpentGroundY = root.Position.Y
                 R.burrowEvade = false
                 R.burrowSince = nil
+                R.burrowUpSince = nil
+                R.serpentReturnAt = nil
                 R.burrowCount = 0
                 R.evadeDirX = nil
                 R.evadeDirZ = nil
@@ -15295,81 +15724,127 @@ function FN.ritualLoop()
                     log("Ritual Critical window done: %s HP %.0f -> %.0f (-%.0f)", tname, before, thum.Health, math.max(0, before - thum.Health))
                 end
                 if CONFIG.RitualAutoFight then
-                    -- v1.1.35: Great Serpent burrow-evade. The snake dives under
-                    -- the ground and hits whatever is standing on the burrow;
-                    -- following it under (old behavior) got the character hit.
-                    -- While it is deeper than 6 studs below the tracked surface,
-                    -- stop gluing/attacking and keep moving away along the
-                    -- surface; once it resurfaces (Y back near the surface),
-                    -- clear the evade and let the normal return/attack logic run.
+                    -- v1.2.23: Great Serpent burrow evade — rewritten for the live
+                    -- feedback ("it keeps going into the burrow instead of out", "it keeps
+                    -- circling around even when its not in burrow", "while the snake is in
+                    -- burrow make it so you charge your cursed energy"). What went wrong
+                    -- in the first rewrite: the surface reference drifted when the serpent
+                    -- moved up a level (-70.3 -> -56.6) and back down; it was then 13.7
+                    -- studs below the stale reference, so the char stayed in burrow-evade
+                    -- for the last 60 s of the 01:03 fight and orbited the snake while it
+                    -- was actually up. And the old orbit point at radius 12 walked the
+                    -- char BACK IN whenever it was >6 studs out.
+                    -- New rules:
+                    --   * Reference = serpent Y while not evading and within 14 studs of
+                    --     the char (R.serpentGroundY). Underground = Y < groundY - 6.
+                    --   * Exit when it has been at/above groundY - 2.5 OR has risen >= 18
+                    --     from its lowest point during the burrow, for 0.30 s (re-anchors
+                    --     groundY so a level change can never stick).
+                    --   * While underground: retreat straight away from the snake to
+                    --     26 studs. At >= 26 studs STOP moving and hold Charge (C) to
+                    --     refill CE for the next Divine Dogs / Nue / Toad summons — no
+                    --     circling. If the snake closes inside 26 studs, retreat again
+                    --     (Charge released while moving).
+                    --   * Release Charge on resurface; hold 0.35 s for the eruption to
+                    --     land, then return and attack.
                     local serpent = ritualName == "Great Serpent"
-                    if type(R.surfaceY) ~= "number" then R.surfaceY = root.Position.Y end
-                    local sy = tonumber(R.surfaceY) or root.Position.Y
-                    if serpent and not R.burrowEvade and math.abs(tpos.Y - root.Position.Y) <= 5 then
-                        R.surfaceY = root.Position.Y
-                        sy = R.surfaceY
+                    if type(R.serpentGroundY) ~= "number" then R.serpentGroundY = tonumber(R.surfaceY) or root.Position.Y end
+                    if serpent and not R.burrowEvade and math.abs(tpos.Y - root.Position.Y) <= 14 then
+                        R.serpentGroundY = tpos.Y
+                        R.surfaceY = tpos.Y
                     end
-                    local underground = serpent and tpos.Y < sy - 6
+                    local groundY = tonumber(R.serpentGroundY) or root.Position.Y
+                    local deepNow = serpent and tpos.Y < groundY - 6
                     local aimPos = tpos
-                    if underground then
-                        -- v1.1.37: go away only for the attack window, then come
-                        -- back even if the snake is still under. It must not wait
-                        -- for the snake to resurface. Return after ≥0.85 s once no
-                        -- red-zone is active on us (or at 1.6 s at the latest), stay
-                        -- at the surface near the snake for 1.4 s, then dodge again
-                        -- if it is still underground.
-                        local elapsed = R.burrowEvade and (now - (R.burrowSince or now)) or 0
-                        local dangerNow = State.danger and State.danger.activeNow == true
-                        local attackOver = R.burrowEvade and elapsed >= 0.85 and (elapsed >= 1.6 or not dangerNow)
-                        local canStart = (not R.burrowEvade) and now >= (R.burrowIgnoreUntil or 0)
-                        if canStart or (R.burrowEvade and not attackOver) then
-                            if not R.burrowEvade then
-                                R.burrowEvade = true
-                                R.burrowSince = now
-                                R.burrowCount = (R.burrowCount or 0) + 1
-                                log("Great Serpent burrowed — moving away; will return after its attack misses")
-                            end
-                            R.phase = "burrow_evade"
-                            local rx, rz = root.Position.X - tpos.X, root.Position.Z - tpos.Z
-                            local rd = math.sqrt(rx * rx + rz * rz)
-                            local evadeGoal
-                            if rd < 6 then
-                                local ax, az = rx, rz
-                                if rd < 0.5 then
-                                    ax, az = R.evadeDirX or 1, R.evadeDirZ or 0
-                                else
-                                    ax, az = ax / rd, az / rd
-                                end
-                                R.evadeDirX, R.evadeDirZ = ax, az
-                                evadeGoal = Vector3.new(root.Position.X + ax * 10, sy, root.Position.Z + az * 10)
-                            else
-                                local theta = math.atan2(rz, rx) + 0.55
-                                R.evadeDirX, R.evadeDirZ = math.cos(theta), math.sin(theta)
-                                evadeGoal = Vector3.new(tpos.X + math.cos(theta) * 12, sy, tpos.Z + math.sin(theta) * 12)
-                            end
-                            R.status = string.format("Ritual Great Serpent — it burrowed; moving away (%.0f studs, returning after it misses)", rd)
-                            if not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
-                                stepToward(evadeGoal, 1.0, "ritual", { face = false, step = 8, delay = 0.08 })
-                                R.nextMoveAt = now + 0.08
-                            end
-                            task.wait(0.06)
-                            continue
-                        elseif attackOver then
+                    if serpent and not R.burrowEvade and deepNow then
+                        R.burrowEvade = true
+                        R.burrowSince = now
+                        R.burrowUpSince = nil
+                        R.burrowMinY = tpos.Y
+                        R.burrowCount = (R.burrowCount or 0) + 1
+                        log("Great Serpent burrowed — moving out of the burrow, then charging CE until it resurfaces")
+                    elseif serpent and R.burrowEvade then
+                        if tpos.Y < (R.burrowMinY or tpos.Y) then R.burrowMinY = tpos.Y end
+                        local upNow = (tpos.Y >= groundY - 2.5) or (tpos.Y >= (R.burrowMinY or tpos.Y) + 18)
+                        if upNow then
+                            R.burrowUpSince = R.burrowUpSince or now
+                        else
+                            R.burrowUpSince = nil
+                        end
+                        if R.burrowUpSince and now - R.burrowUpSince >= 0.30 then
                             R.burrowEvade = false
                             R.burrowSince = nil
+                            R.burrowUpSince = nil
+                            R.burrowMinY = nil
                             R.evadeDirX, R.evadeDirZ = nil, nil
-                            R.burrowIgnoreUntil = now + 1.4
-                            log("Great Serpent attack missed — returning to the snake")
+                            if R.burrowCharging then
+                                FN.setChargeKey(false)
+                                R.burrowCharging = false
+                            end
+                            R.serpentGroundY = tpos.Y
+                            R.surfaceY = tpos.Y
+                            R.serpentReturnAt = now + 0.35
+                            log("Great Serpent resurfaced — released Charge, waiting 0.35s for the eruption, then returning to attack (burrow %d)", R.burrowCount or 0)
                         end
-                        -- Aim at the surface spot above the snake while it is still
-                        -- under, so the return does not dive underground with it.
-                        aimPos = Vector3.new(tpos.X, sy, tpos.Z)
-                    elseif R.burrowEvade then
-                        R.burrowEvade = false
-                        R.burrowSince = nil
-                        R.evadeDirX, R.evadeDirZ = nil, nil
-                        R.burrowIgnoreUntil = 0
-                        log("Great Serpent resurfaced — returning to attack")
+                    end
+                    if serpent and R.burrowEvade then
+                        R.phase = "burrow_evade"
+                        local rx, rz = root.Position.X - tpos.X, root.Position.Z - tpos.Z
+                        local rd = math.sqrt(rx * rx + rz * rz)
+                        local ax, az
+                        if rd < 0.5 then
+                            ax, az = R.evadeDirX or 1, R.evadeDirZ or 0
+                        else
+                            ax, az = rx / rd, rz / rd
+                        end
+                        R.evadeDirX, R.evadeDirZ = ax, az
+                        local safeR = 26
+                        if rd < safeR then
+                            if R.burrowCharging then
+                                FN.setChargeKey(false)
+                                R.burrowCharging = false
+                            end
+                            local out = math.max(4, math.min(14, safeR - rd))
+                            local evadeGoal = Vector3.new(root.Position.X + ax * out, root.Position.Y, root.Position.Z + az * out)
+                            R.status = string.format("Ritual Great Serpent — it burrowed; moving OUT (%.0f studs away) — will charge CE once clear", rd)
+                            if not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
+                                stepToward(evadeGoal, 1.0, "ritual", { face = false, step = 8, delay = 0.05 })
+                                R.nextMoveAt = now + 0.05
+                            end
+                        else
+                            -- Clear of the burrow: stop and charge Cursed Energy for the
+                            -- next Divine Dogs / Nue / Toad summon. No orbiting.
+                            releaseMove("ritual")
+                            local ceB = tonumber(lp:GetAttribute("CursedEnergy")) or 0
+                            local maxCEB = tonumber(lp:GetAttribute("MaxCursedEnergy")) or 0
+                            local charging = lp:GetAttribute("CursedCharging") == true
+                            if maxCEB > 1 and ceB < maxCEB - 0.5 then
+                                if not R.burrowCharging and not charging then
+                                    FN.setChargeKey(true)
+                                    R.burrowCharging = true
+                                    R.burrowChargeAt = now
+                                elseif R.burrowCharging and not charging and now - (R.burrowChargeAt or 0) >= 0.25 then
+                                    FN.setChargeKey(true)
+                                    R.burrowChargeAt = now
+                                end
+                                R.status = string.format("Ritual Great Serpent — it burrowed; charging Cursed Energy at %d studs (CE %.0f/%.0f) until it resurfaces", math.floor(rd), ceB, maxCEB)
+                            else
+                                if R.burrowCharging then
+                                    FN.setChargeKey(false)
+                                    R.burrowCharging = false
+                                end
+                                R.status = string.format("Ritual Great Serpent — it burrowed; waiting at %d studs with full CE (%.0f/%.0f)", math.floor(rd), ceB, maxCEB)
+                            end
+                        end
+                        task.wait(0.05)
+                        continue
+                    elseif serpent and R.serpentReturnAt and now < R.serpentReturnAt then
+                        releaseMove("ritual")
+                        R.status = string.format("Ritual Great Serpent — resurfaced; holding %.2fs for the eruption to land before re-engaging", R.serpentReturnAt - now)
+                        task.wait(0.05)
+                        continue
+                    elseif serpent and R.serpentReturnAt then
+                        R.serpentReturnAt = nil
                     end
                     R.phase = "combat"
                     local engage = clampf(CONFIG.FarmEngage, 4, 14)
@@ -15394,7 +15869,8 @@ function FN.ritualLoop()
                     local ceNow = tonumber(lp:GetAttribute("CursedEnergy")) or 0
                     local maxCENow = tonumber(lp:GetAttribute("MaxCursedEnergy")) or 0
                     local dangerBusy = (State.danger and (State.danger.activeNow == true
-                            or (State.danger.lastEscapeAt and (now - State.danger.lastEscapeAt) < 0.35)))
+                            or (State.danger.lastEscapeAt and (now - State.danger.lastEscapeAt) < 0.35)
+                            or (State.danger.escapeHoldUntil and now < State.danger.escapeHoldUntil)))
                         or (State.dodge and State.dodge.at ~= nil)
                         or (R.dodgeAt ~= nil)
                     if R.cast then
@@ -15410,11 +15886,11 @@ function FN.ritualLoop()
                                     local okS = FN.tapRitualHotkey(C0.slot)
                                     R.m1ResumeAt = now + 0.36
                                     R.summonReadyAt = R.summonReadyAt or {}
-                                    R.summonReadyAt[C0.name] = now + 2.0
+                                    R.summonReadyAt[C0.name] = now + 1.2
                                     R.tamedTools = nil
                                     R.pendingCast = { name = C0.name, before = ceNow, at = now + 1.6 }
                                     if okS then
-                                        log("Ritual assist: tapped %s (slot %s, CE %.0f) [rotating all tamed shikigami]", tostring(C0.name), tostring(C0.slot), ceNow)
+                                        log("Ritual assist: tapped %s (slot %s, CE %.0f) [Divine Dogs / Nue / Toad priority, no Rabbit Escape]", tostring(C0.name), tostring(C0.slot), ceNow)
                                     end
                                 end
                             end
@@ -15429,13 +15905,26 @@ function FN.ritualLoop()
                             if ceNow >= maxCENow * 0.65 then interval = math.max(1.6, interval * 0.5)
                             elseif ceNow < maxCENow * 0.30 then interval = math.min(15, interval * 1.35) end
                         end
+                        -- v1.2.23 (user): "it should be using divine dogs nue and toad
+                        -- more" and "make it so it doesnt use rabbit escape because
+                        -- rabbit escape does no damage". Rabbit Escape is never tapped
+                        -- as an assist any more; Divine Dogs, Nue and Toad are tried
+                        -- first (in that order), other tamed shikigami after them.
+                        local ASSIST_PRIORITY = { ["Divine Dogs"] = 1, ["Nue"] = 2, ["Toad"] = 3 }
                         local readyList = {}
                         for _, t in ipairs(R.tamedTools or {}) do
-                            local readyAt = tonumber(R.summonReadyAt and R.summonReadyAt[t.name]) or 0
-                            if t.ready and now >= readyAt and ceNow >= (tonumber(t.cost) or 16) + 4 then
-                                readyList[#readyList + 1] = t
+                            if t.name ~= "Rabbit Escape" then
+                                local readyAt = tonumber(R.summonReadyAt and R.summonReadyAt[t.name]) or 0
+                                if t.ready and now >= readyAt and ceNow >= (tonumber(t.cost) or 16) + 4 then
+                                    readyList[#readyList + 1] = t
+                                end
                             end
                         end
+                        table.sort(readyList, function(a, b)
+                            local pa, pb = ASSIST_PRIORITY[a.name] or 10, ASSIST_PRIORITY[b.name] or 10
+                            if pa ~= pb then return pa < pb end
+                            return a.name < b.name
+                        end)
                         local critSoonSummon = (R.critUntil and now < R.critUntil)
                             or (CONFIG.FarmUseCritical == true and now >= (R.nextCritAt or 0) - 0.55)
                         if #readyList > 0 then
@@ -15452,7 +15941,7 @@ function FN.ritualLoop()
                         else
                             local cheapest = nil
                             for _, t in ipairs(R.tamedTools or {}) do
-                                if t.ready and (not cheapest or (tonumber(t.cost) or 16) < (tonumber(cheapest.cost) or 16)) then cheapest = t end
+                                if t.name ~= "Rabbit Escape" and t.ready and (not cheapest or (tonumber(t.cost) or 16) < (tonumber(cheapest.cost) or 16)) then cheapest = t end
                             end
                             if cheapest and ceNow < (tonumber(cheapest.cost) or 16) + 4 then
                                 R.nextSummonAt = now + 1.5
@@ -15515,7 +16004,8 @@ function FN.ritualLoop()
                         else
                             R.status = string.format("Ritual %s — approaching %s (%.0f HP, %.0f studs)", ritualName, tname, thum.Health, tdist)
                         end
-                        if not moveBlocked("ritual") and now >= (R.nextMoveAt or 0) then
+                        if not moveBlocked("ritual") and now >= (R.nextMoveAt or 0)
+                            and not (State.danger and State.danger.escapeHoldUntil and now < State.danger.escapeHoldUntil) then
                             -- v1.2.20: the attach worker glues us (smooth capped chase);
                             -- do not CFrame-snap 24 studs while it is handling the same
                             -- target ("it just tps you every few"). Approach with a
@@ -15596,6 +16086,8 @@ function FN.ritualLoop()
             releaseMove("ritual")
             releaseAllVirtual()
             FN.setChargeKey(false)
+            R.burrowCharging = false
+            R.burrowMinY = nil
             R.chargeStartedAt = nil
             R.dodgeAt = nil
             R.enemy = nil
@@ -15635,6 +16127,7 @@ function FN.ritualLoop()
                 State.session.rituals = (State.session.rituals or 0) + 1
                 R.attempts[endedName] = nil
                 R.skipUntil[endedName] = nil
+                FN.ritualClearGate(endedName)
                 R.startFails = 0
                 R.status = string.format("Tamed %s — ritual complete (tamed: %s)", endedName, tamed)
                 R.lastResult = R.status
@@ -15670,6 +16163,7 @@ function FN.ritualLoop()
             else
                 local retry = CONFIG.RitualAutoRetry == true
                 R.attempts[endedName] = (tonumber(R.attempts[endedName]) or 0) + 1
+                FN.ritualNoteFail(endedName)
                 local attemptN = R.attempts[endedName]
                 local delay = retry and FN.ritualRetryDelay(endedName) or 8
                 if retry then
@@ -15905,34 +16399,36 @@ function FN.ritualLoop()
                 task.wait(0.25)
                 continue
             end
-            -- v1.2.22: do not open a taming ritual in the middle of a job or
-            -- mission. Auto-Mission / Auto-Farm (and the JT phone) are paused
-            -- by ritualStopConflicts for the ritual and restored when it ends,
-            -- so finishing the current job first lets leveling and taming
-            -- alternate cleanly (a 220s guard covers a stuck job).
-            if not R.sessionActive and FN.ritualJobActive() then
-                -- v1.2.22: the 220 s stuck-job guard is per JOB. Back-to-back jobs
-                -- (hospital 138 s, then forest immediately) previously summed to
-                -- >220 s and force-started a taming session mid-job.
+            -- v1.2.23: NEVER open a taming ritual while a job / mission / phone
+            -- call is running. The old 220 s "stuck job" guard force-started the
+            -- ritual anyway — live 00:36 item_apartment: the mission was stuck
+            -- at the 3 s "Seal it" prompt, so 220 s later a Great Serpent ritual
+            -- was spawned MID-MISSION, evac'd at HP 1, restored leveling, the
+            -- mission stuck again → repeat (attempt 42). The mission prompt bug
+            -- is fixed (full HoldDuration pulse in the JT objective handler and
+            -- in missionThink), and leveling/jobs now ALWAYS win: taming waits
+            -- until the job really ends, however long it takes.
+            if FN.ritualJobActive() then
+                if R.sessionActive then
+                    FN.ritualEndSession("a job is active")
+                    R.nextStartAt = now + 2.0
+                    R.status = "A job is active — taming session stopped so leveling finishes it first"
+                    task.wait(0.3)
+                    continue
+                end
                 local jtNow = State.mission and State.mission.jt
                 local jobKey = tostring((jtNow and jtNow.id) or lp:GetAttribute("MissionCallId") or lp:GetAttribute("MissionWith") or "?")
                 if R.deferredJobKey ~= jobKey or not R.deferredSince then
                     R.deferredJobKey = jobKey
                     R.deferredSince = now
                 end
-                if not R.deferredSince then R.deferredSince = now end
-                if now - R.deferredSince < 220 then
-                    local tN, nN = FN.ritualNextTool()
-                    R.status = string.format("Taming %s is available — waiting for the current job to finish (%ds) before starting the ritual (Auto-Mission/Farm will resume afterwards)", tostring(nN or "the next shikigami"), math.floor(now - R.deferredSince))
-                    task.wait(0.4)
-                    continue
-                end
-                R.status = "A job has been running for 220s — starting the taming ritual anyway (Auto-Mission/Farm resumes afterwards)"
-                log("Ritual: job gate timed out after 220s — starting the ritual anyway")
-            else
-                R.deferredSince = nil
-                R.deferredJobKey = nil
+                local tN, nN = FN.ritualNextTool()
+                R.status = string.format("Taming %s is available — waiting for the current job %s to finish (running %ds; jobs always come first)", tostring(nN or "the next shikigami"), jobKey ~= "?" and ("(" .. jobKey .. ")") or "", math.floor(now - (R.deferredSince or now)))
+                task.wait(0.4)
+                continue
             end
+            R.deferredSince = nil
+            R.deferredJobKey = nil
             -- A refusal count is per location: once we have been in a wild spot
             -- for a while, the old count no longer triggers a relocation.
             if R.startFails > 0 and not FN.ritualInSafeTown(root.Position) and now - (R.lastStartFailAt or 0) > 20 then
@@ -15972,6 +16468,29 @@ function FN.ritualLoop()
                     R.stopUntilReset = CONFIG.RitualAutoRetry ~= true
                     R.nextStartAt = now + 6.0
                     task.wait(0.35)
+                    continue
+                end
+                -- v1.2.23: show power-gated tools instead of pretending they are
+                -- on a retry backoff. When every available tool is gated, end the
+                -- taming session so Auto-Mission/leveling resumes to gain levels.
+                local gatedTexts = {}
+                for _, nm in ipairs(untamedTools) do
+                    local why = FN.ritualToolBlock(nm)
+                    if why then gatedTexts[#gatedTexts + 1] = string.format("%s (%s)", tostring(nm), why) end
+                end
+                if #gatedTexts >= #untamedTools then
+                    R.status = "Waiting for more power to tame: " .. table.concat(gatedTexts, "; ") .. " — leveling continues; taming retries automatically after a level-up"
+                    R.nextStartAt = now + 8.0
+                    if R.sessionActive then
+                        FN.ritualEndSession("all available tames need more levels")
+                    end
+                    task.wait(0.3)
+                    continue
+                end
+                if #gatedTexts > 0 then
+                    R.status = "Waiting for more power to tame: " .. table.concat(gatedTexts, "; ") .. " — other untamed tools are on retry backoff"
+                    R.nextStartAt = now + 5.0
+                    task.wait(0.3)
                     continue
                 end
                 R.status = "Untamed tools are on retry backoff — waiting"
