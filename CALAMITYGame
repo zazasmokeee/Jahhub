@@ -2500,6 +2500,7 @@ local State = {
         evacCooldownUntil = 0,
         pausedToggles = nil, -- v1.2.22: Auto-Mission/Farm/Pickup/hover paused for the ritual
         deferredSince = nil, -- v1.2.22: job gate timer
+        deferredJobKey = nil, -- v1.2.22: job the gate timer belongs to (reset per job)
         lastRelocateAt = 0,
         sessionActive = false, -- v1.2.22: taming session (leveling/guide paused)
         sessionStartedAt = nil,
@@ -15910,6 +15911,15 @@ function FN.ritualLoop()
             -- so finishing the current job first lets leveling and taming
             -- alternate cleanly (a 220s guard covers a stuck job).
             if not R.sessionActive and FN.ritualJobActive() then
+                -- v1.2.22: the 220 s stuck-job guard is per JOB. Back-to-back jobs
+                -- (hospital 138 s, then forest immediately) previously summed to
+                -- >220 s and force-started a taming session mid-job.
+                local jtNow = State.mission and State.mission.jt
+                local jobKey = tostring((jtNow and jtNow.id) or lp:GetAttribute("MissionCallId") or lp:GetAttribute("MissionWith") or "?")
+                if R.deferredJobKey ~= jobKey or not R.deferredSince then
+                    R.deferredJobKey = jobKey
+                    R.deferredSince = now
+                end
                 if not R.deferredSince then R.deferredSince = now end
                 if now - R.deferredSince < 220 then
                     local tN, nN = FN.ritualNextTool()
@@ -15921,6 +15931,7 @@ function FN.ritualLoop()
                 log("Ritual: job gate timed out after 220s — starting the ritual anyway")
             else
                 R.deferredSince = nil
+                R.deferredJobKey = nil
             end
             -- A refusal count is per location: once we have been in a wild spot
             -- for a while, the old count no longer triggers a relocation.
