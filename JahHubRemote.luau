@@ -400,14 +400,14 @@ pcall(function() if setthreadcaps then setthreadcaps(8) end end)
 -- (limbo) automation: talk to Tengen, pick The Crucible + Face it, Auto-Farm fights the 5
 -- strongest things you put down (faction Ritual) with the attach glue; ritual/boss-hunt paused
 -- in Tengen's Domain.
--- 2.6.102: pins Field Kit v1.2.22 (commit b920f45bbd5185e62005004f182ae0e78f0232fc): Auto Zenin whole-tree taming —
+-- 2.6.102: pins Field Kit v1.2.22 (commit 4fedb7f4f7943044e22a84f8014e6654e51d3002): Auto Zenin whole-tree taming —
 -- auto-retry + cycle every untamed shikigami, auto-learn the 9 Ten Shadows skill-tree taming
 -- nodes (TreeBuy), auto-hotbar loadout (SetHotbar) with restore, rotating summons of ALL tamed
 -- shikigami using their real Behavior cooldowns + cast windows + CE-cost learning, low-HP ritual
 -- evacuation + heal gate + auto-resume, taming sessions that pause/resume leveling & guide and
 -- relocate to proven wild spots, plus guide 'Got it.' choice + kneel/Charge-conflict fixes and
 -- auto-learned Toad/Rabbit Escape/Nue live on the new character (Rabbit Escape tamed 18:53:14).
--- 2.6.103: pins Field Kit v1.2.23 (commit b920f45bbd5185e62005004f182ae0e78f0232fc): mission/ritual fixes —
+-- 2.6.103: pins Field Kit v1.2.23 (commit 4fedb7f4f7943044e22a84f8014e6654e51d3002): mission/ritual fixes —
 -- JT objective prompts (full HoldDuration holds, e.g. 'Seal it' 3.0s) with pulse gaps; hard
 -- no-ritual-during-jobs gate (any non-off PhoneState + 3s post-job grace, 220s force-start
 -- removed); power gate for taming (min level = node Curse+2, stop after 2 fails at the current
@@ -431,7 +431,7 @@ local PIXEL_LEGENDS_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/
 -- menu planner (CALAMITY file) is retired as of 2.6.9 — it kept showing up in
 -- the main menu (stale 2.6.7 autoexec, 12:30 ET) and crashed building its
 -- window before LocalPlayer existed. The pin is Field Kit v1.2.23 (commit
--- b920f45bbd5185e62005004f182ae0e78f0232fc): v1.1.10's panic-retreat fixes,
+-- 4fedb7f4f7943044e22a84f8014e6654e51d3002): v1.1.10's panic-retreat fixes,
 -- v1.1.11's sticky Above/Behind attack hold + get-work walk-close fix,
 -- v1.1.12's option persistence (chosen toggles saved & restored; safety stops
 -- saved as OFF), v1.1.13's face-down Above attach and v1.1.14's stable
@@ -460,7 +460,7 @@ local PIXEL_LEGENDS_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/
 -- heavy-attack window, v1.1.41's Critical landing reliability, v1.1.42's
 -- hold-position Critical window against red zones, and v1.1.43's cooldown
 -- skills / CE charging / Auto Jujutsu Tech phone, plus v1.1.44's fixes.
-local CALAMITY_GAME_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/b920f45bbd5185e62005004f182ae0e78f0232fc/"
+local CALAMITY_GAME_RAW = "https://raw.githubusercontent.com/zazasmokeee/Jahhub/4fedb7f4f7943044e22a84f8014e6654e51d3002/"
 local REGISTRY = {}
 
 REGISTRY[10773648168] = {
