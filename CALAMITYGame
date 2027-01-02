@@ -1832,6 +1832,12 @@
 --        defers sessions within 80 studs of that spot until the char moves (>120
 --        clears it). Counters reset in ritualBeginSession / manual re-enable and on
 --        a successful pre-charge.
+--     4. farmLoop downed check: a PlatformStanding target now only counts as
+--        "downed for gripping" at <= 12 HP or when a grip is already running
+--        (same rule the attach loop got in v1.2.20). Live 05:37 forest: Deadfall
+--        stayed PlatformStanding at 101 HP; farmLoop held still with M1 released
+--        forever ("Finishing downed Deadfall (101 HP) — holding still for
+--        Grip/Execute") and the hunt never progressed.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -8041,7 +8047,19 @@ local function farmLoop()
                     -- attach was moving the character every tick ("flying around
                     -- while gripping") and interrupting the grip. Stand still so
                     -- the Grip/Execute can finish the target.
-                    local downedTgt = entityDowned(target)
+                    -- v1.2.24: a PlatformStanding target is only "downed for gripping"
+                    -- when it is actually low (<= 12 HP) or a grip is already in
+                    -- progress — the same rule the attach loop has used since v1.2.20.
+                    -- Live 05:37 forest: Deadfall stayed PlatformStanding at 101 HP; the
+                    -- old check made farmLoop hold still with M1 released forever
+                    -- ("Finishing downed Deadfall (101 HP) — holding still for
+                    -- Grip/Execute") and the hunt never progressed. Stationary mission
+                    -- curses/bosses now get the normal attack stream instead.
+                    local gripAttemptsF = (State.farm and (State.farm.executeAttempts or 0)) or 0
+                    local targetHpNow = (thum and thum.Health) or 0
+                    local downedTgt = entityDowned(target) and (
+                        targetHpNow <= 12 or gripAttemptsF > 0
+                        or LocalPlayer:GetAttribute("Gripped") == true)
                     if downedTgt then
                         State.farm.reason = string.format("Finishing downed %s (%.0f HP) — holding still for Grip/Execute", tostring(name), (thum and thum.Health) or 0)
                         if State.moveLock and State.moveLock.owner == "farm" then State.moveLock = nil end
